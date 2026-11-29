@@ -15,7 +15,8 @@
     "prebuild:icons": "node scripts/generate-icons.js",
     "prebuild:buildinfo": "node scripts/generate-build-info.js",
     "prebuild:clangd": "node scripts/download-clangd.js",
-    "build": "npm run prebuild:buildinfo && npm run prebuild:icons && npm run prebuild:clangd && electron-builder"
+    "prebuild:tsc": "tsc -p tsconfig.build.json",
+    "build": "npm run prebuild:buildinfo && npm run prebuild:icons && npm run prebuild:clangd && npm run prebuild:tsc && electron-builder"
   },
   "devDependencies": {
     "electron": "^37.2.0",
@@ -25,6 +26,7 @@
     "monaco-editor-webpack-plugin": "^7.1.0",
     "sharp": "^0.33.5",
     "webpack": "^5.101.0",
+    "typescript": "^5.6.0",
     "webpack-cli": "^6.0.1"
   },
   "dependencies": {
