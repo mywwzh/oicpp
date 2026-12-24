@@ -3465,17 +3465,7 @@ class MonacoEditorManager {
                         }
                     }
                 } catch (_) {}
-                if (window.tabManager) {
-                    let uniqueKey = fileName;
-                    if (filePath) {
-                        uniqueKey = filePath.replace(/\\/g, '/');
-                    }
-                    if (window.tabManager.markTabAsModifiedByUniqueKey && filePath) {
-                        window.tabManager.markTabAsModifiedByUniqueKey(uniqueKey);
-                    } else {
-                        window.tabManager.markTabAsModified(fileName);
-                    }
-                }
+                this.markEditorModified(tabId);
             });
 
             window.addEventListener('resize', () => {
@@ -4043,6 +4033,13 @@ class MonacoEditorManager {
         try {
             if (filePath) {
                 const normalized = filePath.replace(/\\/g, '/');
+                // 已移动的编辑器保留原 tabId；按当前路径定位，防止重新打开旧路径时复用错误的编辑器。
+                for (const [id, currentPath] of this.tabIdToFilePath) {
+                    const editor = this.editors.get(id);
+                    if (editor && !editor.__isDiffEditor && currentPath?.replace(/\\/g, '/') === normalized) {
+                        return id;
+                    }
+                }
                 let hash = 0x811c9dc5;
                 for (let i = 0; i < normalized.length; i++) {
                     hash ^= normalized.charCodeAt(i);
@@ -4056,7 +4053,13 @@ class MonacoEditorManager {
                     .trim()
                     .replace(/["'`<>]/g, '_')
                     .slice(0, 40);
-                return `${readable}__${hex}`;
+                const baseId = `${readable}__${hex}`;
+                let id = baseId;
+                let suffix = 1;
+                while (this.editors.has(id) || this.tabIdToFilePath.has(id)) {
+                    id = `${baseId}_${suffix++}`;
+                }
+                return id;
             }
             const rand = Math.random().toString(36).slice(2, 8);
             const safeName = (fileName || 'untitled')
@@ -4069,6 +4072,13 @@ class MonacoEditorManager {
         } catch (_) { return fileName || 'untitled'; }
     }
 
+    markEditorModified(tabId) {
+        const manager = window.tabManager;
+        // tabId 在移动和重命名后不变，不能使用创建编辑器时捕获的旧文件路径。
+        const tab = manager?.getTabDataByTabId?.(tabId);
+        if (tab) manager.markTabAsModifiedByUniqueKey(tab.uniqueKey);
+    }
+
     updateTabFilePath(tabId, newPath) {
         try {
             if (!tabId || !newPath) return;
@@ -4076,6 +4086,7 @@ class MonacoEditorManager {
             const ed = this.editors.get(tabId);
             if (ed) {
                 ed.filePath = newPath;
+                ed.fileName = this.getFileNameFromPath(newPath);
                 ed.getFilePath = () => ed.filePath || newPath;
                 try {
                     const model = ed.getModel ? ed.getModel() : null;
@@ -4088,7 +4099,7 @@ class MonacoEditorManager {
                 } catch (_) {}
                 this.updateMarkdownPreviewContextKey(ed, newPath, ed.fileName);
             }
-            if (this.currentEditor === ed) {
+            if (ed && this.currentEditor === ed) {
                 this.currentFilePath = newPath;
                 this.currentFileName = this.getFileNameFromPath(newPath);
             }
@@ -4115,11 +4126,12 @@ class MonacoEditorManager {
 
     async saveFile(fileName) {
         if (this.currentEditor) {
-            const content = this.currentEditor.getValue();
-            const filePath = this.currentEditor.filePath || this.currentFilePath;
+            const editor = this.currentEditor;
+            const content = editor.getValue();
+            let filePath = editor.filePath || this.currentFilePath;
             if (filePath && window.electronIPC) {
                 try {
-                    const model = this.currentEditor.getModel ? this.currentEditor.getModel() : null;
+                    const model = editor.getModel ? editor.getModel() : null;
                     const uri = model ? await this.getDocumentUriForModel(model, filePath, this.currentFileName) : '';
                     if (uri && this.lspClient) {
                         await this.lspClient.notify('textDocument/didSave', {
@@ -4128,7 +4140,8 @@ class MonacoEditorManager {
                         });
                     }
                 } catch (_) {}
-                window.electronIPC.send('save-file', filePath, content);
+                // LSP 通知等待期间可能移动了文件，写入前使用该编辑器当前的路径。
+                filePath = editor.filePath || filePath;
                 return await new Promise((resolve) => {
                     let settled = false;
                     let offFileSaved = null;
@@ -4155,6 +4168,7 @@ class MonacoEditorManager {
                         logWarn('等待保存确认超时:', filePath);
                         finish({ success: false, timeout: true, error: '保存确认超时' });
                     }, 10000);
+                    window.electronIPC.send('save-file', filePath, content);
                 });
             } else {
                 logWarn('无法保存: 无文件路径或非Electron环境');
@@ -4167,7 +4181,7 @@ class MonacoEditorManager {
     markFileSaved(filePath) {
         if (window.tabManager) {
             const key = String(filePath || '').replace(/\\/g, '/');
-            if (key && typeof window.tabManager.markTabAsSavedByUniqueKey === 'function' && window.tabManager.tabs?.has?.(key)) {
+            if (key && typeof window.tabManager.markTabAsSavedByUniqueKey === 'function') {
                 window.tabManager.markTabAsSavedByUniqueKey(key);
                 return;
             }

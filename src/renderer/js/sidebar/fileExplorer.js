@@ -1156,8 +1156,8 @@ class FileExplorer {
 
                             if (operation === 'cut' && window.tabManager) {
                                 try {
-                                    if (file.type === 'folder' && typeof window.tabManager.updateTabPathsUnderDirectory === 'function') {
-                                        window.tabManager.updateTabPathsUnderDirectory(sourcePath, destPath);
+                                    if (file.type === 'folder') {
+                                        window.tabManager.updateTabPathsUnderDirectory?.(sourcePath, destPath);
                                     } else {
                                         window.tabManager.updateTabPathBySource(sourcePath, destPath);
                                     }
@@ -1237,8 +1237,8 @@ class FileExplorer {
                                 this.refresh();
 
                                 if (window.tabManager) {
-                                    if (file.type === 'folder' && typeof window.tabManager.updateTabPathsUnderDirectory === 'function') {
-                                        window.tabManager.updateTabPathsUnderDirectory(oldPath, newPath);
+                                    if (file.type === 'folder') {
+                                        window.tabManager.updateTabPathsUnderDirectory?.(oldPath, newPath);
                                     } else {
                                         const sep = newPath.includes('\\') ? '\\' : '/';
                                         const newTitle = newPath.substring(newPath.lastIndexOf(sep) + 1);
@@ -1413,21 +1413,32 @@ class FileExplorer {
         }
 
         try {
-            const isSameLocation = files.some(file => {
-                const fileDir = file.path.substring(0, file.path.lastIndexOf('\\') || file.path.lastIndexOf('/'));
-                return fileDir === targetPath;
-            });
+            const norm = (p) => {
+                const normalized = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+                return navigator.platform?.toLowerCase().includes('win') ? normalized.toLowerCase() : normalized;
+            };
+            const separator = targetPath.includes('\\') ? '\\' : '/';
+            const moves = files.map(file => ({
+                file,
+                newPath: targetPath.replace(/[\\/]+$/, '') + separator + file.name
+            })).filter(({ file, newPath }) => norm(file.path) !== norm(newPath));
 
-            if (isSameLocation) {
-                logInfo('文件已在目标位置，无需移动');
-                return;
-            }
-
-            for (const file of files) {
-                const separator = targetPath.includes('\\') ? '\\' : '/';
-                const newPath = targetPath + separator + file.name;
+            for (const { file, newPath } of moves) {
+                if (file.type === 'folder' && norm(newPath).startsWith(norm(file.path) + '/')) {
+                    this.showError('不能把文件夹移动到自身或其子目录');
+                    return;
+                }
 
                 const exists = await window.electronIPC.invoke('check-file-exists', newPath);
+                const destination = norm(newPath);
+                const openTarget = Array.from(window.tabManager?.tabs?.values() || []).some(tab => {
+                    const tabPath = norm(tab.filePath);
+                    return tabPath === destination || (file.type === 'folder' && tabPath.startsWith(destination + '/'));
+                });
+                if (openTarget) {
+                    this.showError('目标位置存在已打开的文件，请先关闭相应标签页再移动');
+                    return;
+                }
 
                 if (exists) {
                     const shouldOverwrite = await this.confirmOperation('覆盖文件确认', `文件 "${file.name}" 已存在于目标位置。是否要覆盖？`);
@@ -1438,10 +1449,7 @@ class FileExplorer {
                 }
             }
 
-            for (const file of files) {
-                const separator = targetPath.includes('\\') ? '\\' : '/';
-                const newPath = targetPath + separator + file.name;
-
+            for (const { file, newPath } of moves) {
                 logInfo(`移动文件: ${file.path} -> ${newPath}`);
 
                 await new Promise((resolve, reject) => {
@@ -1453,7 +1461,13 @@ class FileExplorer {
                             window.electronIPC.ipcRenderer.removeListener('file-moved', successHandler);
                             window.electronIPC.ipcRenderer.removeListener('file-move-error', errorHandler);
                             logInfo(`文件移动成功: ${oldPath} -> ${movedNewPath}`);
-                            try { window.tabManager?.updateTabPathBySource?.(oldPath, movedNewPath); } catch (e) { logWarn('移动后更新标签页路径失败:', e); }
+                            try {
+                                if (file.type === 'folder') {
+                                    window.tabManager?.updateTabPathsUnderDirectory?.(oldPath, movedNewPath);
+                                } else {
+                                    window.tabManager?.updateTabPathBySource?.(oldPath, movedNewPath);
+                                }
+                            } catch (e) { logWarn('移动后更新标签页路径失败:', e); }
                             try {
                                 const samplePanel = window.sidebarManager?.panels?.samples;
                                 if (samplePanel && typeof samplePanel.handleFileRenamed === 'function') {

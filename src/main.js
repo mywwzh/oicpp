@@ -1584,6 +1584,11 @@ async function handleWatcherEvent(key, eventType) {
         return;
     }
 
+    // 异步读文件期间可能已经执行了移动/重命名或取消了监听，不再推送过期事件。
+    if (fileWatchRegistry.get(key) !== entry || (entry.lastLocalSave && entry.lastLocalSave >= now)) {
+        return;
+    }
+
     let changeType = 'modified';
     if (!exists) {
         changeType = 'deleted';
@@ -4853,6 +4858,7 @@ function setupIPC() {
     });
 
     ipcMain.on('rename-file', async (event, oldPath, newName) => {
+        let previousWatchStates = [];
         try {
             // Validate the new file name
             const validation = validateFileName(newName);
@@ -4870,10 +4876,12 @@ function setupIPC() {
                 newPath = getUniquePath(dir, newName);
             }
 
+            previousWatchStates = markLocalDeletion(oldPath);
             fs.renameSync(oldPath, newPath);
             event.reply('file-renamed', oldPath, newPath, null);
             logInfo('文件重命名成功:', oldPath, '->', newPath);
         } catch (error) {
+            restoreFileWatchStates(previousWatchStates);
             logError('重命名文件失败:', error);
             event.reply('file-renamed', oldPath, null, error.message);
         }
@@ -4989,6 +4997,7 @@ function setupIPC() {
     });
 
     ipcMain.on('paste-file', async (event, sourcePath, targetDir, operation) => {
+        let previousWatchStates = [];
         try {
             const fileName = path.basename(sourcePath);
             let targetPath = path.join(targetDir, fileName);
@@ -5008,12 +5017,14 @@ function setupIPC() {
                     fs.copyFileSync(sourcePath, targetPath);
                 }
             } else if (operation === 'cut') {
+                previousWatchStates = markLocalDeletion(sourcePath);
                 fs.renameSync(sourcePath, targetPath);
             }
 
             event.reply('file-pasted', sourcePath, targetPath, operation, null);
             logInfo(`文件${operation === 'copy' ? '复制' : '移动'}成功:`, sourcePath, '->', targetPath);
         } catch (error) {
+            restoreFileWatchStates(previousWatchStates);
             logError(`${operation === 'copy' ? '复制' : '移动'}文件失败:`, error);
             event.reply('file-pasted', sourcePath, null, operation, error.message);
         }
@@ -5021,6 +5032,7 @@ function setupIPC() {
 
 
     ipcMain.on('move-file', async (event, sourcePath, targetPath) => {
+        let previousWatchStates = [];
         try {
             if (!fs.existsSync(sourcePath)) {
                 throw new Error('源文件不存在');
@@ -5034,11 +5046,13 @@ function setupIPC() {
                 fs.mkdirSync(targetDir, { recursive: true });
             }
 
+            previousWatchStates = markLocalDeletion(sourcePath);
             fs.renameSync(sourcePath, targetPath);
 
             event.reply('file-moved', sourcePath, targetPath);
             logInfo('文件移动成功:', sourcePath, '->', targetPath);
         } catch (error) {
+            restoreFileWatchStates(previousWatchStates);
             logError('移动文件失败:', error);
             event.reply('file-move-error', sourcePath, error.message);
         }

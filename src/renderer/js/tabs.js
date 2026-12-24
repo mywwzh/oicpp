@@ -1679,7 +1679,7 @@ class TabManager {
     }
 
     handleTabFileWatchRebind(oldPath, newPath, tabData) {
-        if (!tabData || tabData.viewType === 'pdf') {
+        if (!tabData || tabData.viewType === 'pdf' || tabData.viewType === 'markdown-preview') {
             return;
         }
         try {
@@ -5342,40 +5342,45 @@ void hello() {
     updateTabPathBySource(oldPath, newPath, newFileName = null, targetUniqueKey = null) {
         try {
             if (!newPath) return;
-            const norm = (p) => String(p).replace(/\\/g, '/');
-            const oldKey = oldPath ? norm(oldPath) : '';
-            const newKey = norm(newPath);
+            const norm = (p) => String(p || '').replace(/\\/g, '/');
+            const oldKey = norm(oldPath);
+            const newPathKey = norm(newPath);
 
             let tabData = null;
             let actualOldKey = oldKey;
-            const targetKey = targetUniqueKey ? norm(targetUniqueKey) : '';
-            if (targetKey && this.tabs.has(targetKey)) {
-                tabData = this.tabs.get(targetKey);
-                actualOldKey = targetKey;
-            }
-            if (!tabData && oldKey) {
-                tabData = this.tabs.get(oldKey) || null;
-                if (!tabData) {
-                    for (const [k, v] of this.tabs.entries()) {
-                        if (norm(v.filePath || '') === oldKey) { tabData = v; actualOldKey = k; break; }
+            if (targetUniqueKey != null) {
+                actualOldKey = norm(targetUniqueKey);
+                tabData = this.tabs.get(actualOldKey) || null;
+            } else if (oldKey) {
+                // 移动/重命名必须匹配源文件，未打开的文件不能影响当前标签页。
+                const sourceKey = this.normalizeWatchKey(oldPath);
+                const exactTab = this.tabs.get(oldKey);
+                if (exactTab && exactTab.viewType !== 'markdown-preview' && this.normalizeWatchKey(exactTab.filePath) === sourceKey) {
+                    tabData = exactTab;
+                } else {
+                    for (const [key, tab] of this.tabs.entries()) {
+                        if (tab.viewType !== 'markdown-preview' && this.normalizeWatchKey(tab.filePath) === sourceKey) {
+                            tabData = tab;
+                            actualOldKey = key;
+                            break;
+                        }
                     }
                 }
-            }
-            if (!tabData) {
-                // 未命名标签另存为时 oldPath 为 null，此时按当前激活标签定位。
-                const activeKey = this.activeTabKey || this.findUniqueKeyByFileName(this.activeTab);
-                if (activeKey && this.tabs.has(activeKey)) {
-                    tabData = this.tabs.get(activeKey);
-                    actualOldKey = activeKey;
+            } else if (oldPath === null) {
+                // 仅未命名文件另存为允许按当前激活标签定位。
+                actualOldKey = this.activeTabKey;
+                const active = this.tabs.get(actualOldKey);
+                if (active && !active.filePath && !this.isNonFileTab(active)) {
+                    tabData = active;
                 }
             }
-            if (!tabData) {
-                logWarn('未找到需要更新路径的标签页，oldPath=', oldPath);
-                return;
-            }
+            if (!tabData) return;
 
+            const isPreview = tabData.viewType === 'markdown-preview';
+            const newKey = isPreview ? newPathKey + '::preview' : newPathKey;
             if (!newFileName || typeof newFileName !== 'string') {
-                newFileName = newKey.split('/').pop() || tabData.fileName;
+                newFileName = newPathKey.split('/').pop() || tabData.fileName;
+                if (isPreview) newFileName += ' (预览)';
             }
 
             if (this.tabs.has(newKey) && newKey !== actualOldKey) {
@@ -5390,7 +5395,6 @@ void hello() {
 
             this.tabs.delete(actualOldKey);
             const previousPath = tabData.filePath;
-            const previousFileName = tabData.fileName;
             tabData.filePath = newPath;
             tabData.uniqueKey = newKey;
             if (newFileName && typeof newFileName === 'string') {
@@ -5427,6 +5431,7 @@ void hello() {
                 }
                 if (tabEl) {
                     tabEl.dataset.uniqueKey = newKey;
+                    tabEl.dataset.filePath = newPath;
                     if (newFileName && typeof newFileName === 'string') {
                         tabEl.dataset.file = newFileName;
                     }
@@ -5439,10 +5444,6 @@ void hello() {
             } catch (e) { logWarn('同步分组标签失败:', e); }
 
             if (newFileName && typeof newFileName === 'string') {
-                const tabOrderIndex = this.tabOrder.indexOf(previousFileName);
-                if (tabOrderIndex !== -1) {
-                    this.tabOrder[tabOrderIndex] = newFileName;
-                }
                 if (this.activeTabKey === newKey || this.activeTabKey === actualOldKey) {
                     this.activeTab = newFileName;
                 }
@@ -5453,13 +5454,19 @@ void hello() {
                 // depending on initialization order. Keep the active editor in sync in
                 // both cases so subsequent saves and compiles use the renamed file.
                 const editorManager = this.monacoEditorManager || window.monacoEditorManager || window.editorManager;
-                if (editorManager && tabData.tabId) {
+                if (editorManager && tabData.tabId && !isPreview) {
                     if (typeof editorManager.updateTabFilePath === 'function') {
                         editorManager.updateTabFilePath(tabData.tabId, newPath);
                     } else {
                         const mm = editorManager;
                         try { mm.tabIdToFilePath && mm.tabIdToFilePath.set(tabData.tabId, newPath); } catch (_) { }
-                        try { const ed = mm.editors && mm.editors.get(tabData.tabId); if (ed) ed.filePath = newPath; } catch (_) { }
+                        try {
+                            const ed = mm.editors && mm.editors.get(tabData.tabId);
+                            if (ed) {
+                                ed.filePath = newPath;
+                                ed.fileName = newFileName;
+                            }
+                        } catch (_) { }
                     }
                 }
             } catch (e) { logWarn('同步 Monaco 文件路径失败:', e); }
@@ -5467,6 +5474,16 @@ void hello() {
             logInfo('标签页路径已重新绑定:', { oldPath, newPath, tabId: tabData.tabId, uniqueKey: newKey });
             this.refreshTabLabels();
             this.handleTabFileWatchRebind(previousPath, newPath, tabData);
+
+            // Markdown 预览与源文件共用路径，但拥有独立的标签 key。
+            if (!isPreview) {
+                const previewKey = actualOldKey + '::preview';
+                const preview = this.tabs.get(previewKey);
+                if (preview && preview.viewType === 'markdown-preview') {
+                    preview.sourceTabKey = newKey;
+                    this.updateTabPathBySource(previousPath, newPath, null, previewKey);
+                }
+            }
         } catch (err) {
             logError('updateTabPathBySource 失败:', err);
         }
@@ -5475,15 +5492,17 @@ void hello() {
 
 
     updateTabPathsUnderDirectory(oldDir, newDir) {
-        const norm = (p) => String(p || '').replace(/\\/g, '/');
-        const oldPrefix = norm(oldDir).replace(/\/+$/, '') + '/';
-        const newPrefix = norm(newDir).replace(/\/+$/, '') + '/';
+        if (!oldDir || !newDir) return;
+        const oldPrefix = this.normalizePathSlashes(oldDir).replace(/\/+$/, '') + '/';
+        const newPrefix = this.normalizePathSlashes(newDir).replace(/\/+$/, '') + '/';
+        const matchPrefix = this.normalizeWatchKey(oldPrefix);
         const entries = Array.from(this.tabs.entries());
-        for (const [, tab] of entries) {
-            const oldPath = norm(tab.filePath || '');
-            if (!oldPath.startsWith(oldPrefix)) continue;
+        for (const [key, tab] of entries) {
+            if (tab.viewType === 'markdown-preview') continue;
+            const oldPath = this.normalizePathSlashes(tab.filePath);
+            if (!this.normalizeWatchKey(oldPath).startsWith(matchPrefix)) continue;
             const newPath = newPrefix + oldPath.slice(oldPrefix.length);
-            this.updateTabPathBySource(oldPath, newPath, newPath.split('/').pop());
+            this.updateTabPathBySource(tab.filePath, newPath, null, key);
         }
     }
 

@@ -637,6 +637,7 @@
                 try { logInfo('[渲染进程] 收到 file-saved:', { filePath, error }); } catch (_) {}
                 if (error) {
                     this.showMessage(this.t('message.saveFailed', { error }, `Save failed: ${error}`), 'error');
+                    return;
                 }
                 this.onFileSaved(filePath);
             });
@@ -2226,9 +2227,9 @@
 
     async saveFile() {
         if (this.editorManager && this.editorManager.currentEditor) {
-            const content = this.editorManager.currentEditor.getValue();
-            const filePath = this.editorManager.currentEditor.getFilePath ? 
-                            this.editorManager.currentEditor.getFilePath() : null;
+            const editor = this.editorManager.currentEditor;
+            const content = editor.getValue();
+            const filePath = editor.getFilePath ? editor.getFilePath() : null;
             
             logInfo('保存文件 - 文件路径:', filePath, '内容长度:', content ? content.length : 'undefined');
             if (window.electronAPI) {
@@ -2257,14 +2258,18 @@
                 } else {
                     logInfo('调用 electronAPI.saveAsFile 另存为新文件');
                     try {
+                        const manager = window.tabManager;
+                        const sourceTab = Array.from(manager?.tabs?.values() || []).find(tab =>
+                            this.editorManager.editors?.get(tab.tabId) === editor);
                         const newPath = await window.electronAPI.saveAsFile(content);
                         if (newPath) {
-                            try {
-                                const ed = this.editorManager.currentEditor;
-                                ed.filePath = newPath;
-                                ed.getFilePath = () => ed.filePath;
-                            } catch (_) {}
-                            try { window.tabManager?.updateTabPathBySource(null, newPath); } catch (_) {}
+                            // 对话框打开期间可能切换标签页，另存为只绑定发起保存的编辑器。
+                            if (sourceTab && manager.getTabDataByTabId(sourceTab.tabId) === sourceTab) {
+                                manager.updateTabPathBySource(null, newPath, null, sourceTab.uniqueKey);
+                            } else if (!sourceTab) {
+                                editor.filePath = newPath;
+                                editor.getFilePath = () => editor.filePath;
+                            }
                             if (window.tabManager) {
                                 if (window.tabManager.markTabAsSavedByUniqueKey) {
                                     window.tabManager.markTabAsSavedByUniqueKey(newPath.replace(/\\/g, '/'));
