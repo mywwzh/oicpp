@@ -3446,6 +3446,9 @@ class TabManager {
      * @param {string} [options.title] - 标签标题
      */
     async openBrowserTab(options = {}) {
+        if (this.tabs.has('Welcome')) {
+            this.closeWelcomePage();
+        }
         const url = options.url || '';
         const targetGroupId = options.groupId || this.activeGroupId || this.groupOrder[0] || 'group-1';
         const title = options.title || (window.i18n ? window.i18n.t('browser.newTab') : '新建浏览器标签页');

@@ -142,6 +142,7 @@ class BrowserManager {
             canGoBack: false,
             canGoForward: false,
             isLoading: false,
+            zoomFactor: 1,
             currentUrl: initialUrl,
             history: [],
             // 标记是否已显示过；首次显示时强制重载，确保 guest 以正确视口重新布局
@@ -152,8 +153,12 @@ class BrowserManager {
         const syncWebviewSize = () => {
             const width = frameWrapper.clientWidth;
             const height = frameWrapper.clientHeight;
-            if (width > 0) webview.style.width = `${width}px`;
-            if (height > 0) webview.style.height = `${height}px`;
+            // Chromium 原生页面缩放按域名共享。调整本标签的 guest 视口并缩放其显示，
+            // 同一网站的不同标签也能独立缩放，同时保留共享的登录状态。
+            const factor = state.zoomFactor;
+            if (width > 0) webview.style.width = `${width / factor}px`;
+            if (height > 0) webview.style.height = `${height / factor}px`;
+            webview.style.transform = factor === 1 ? 'none' : `scale(${factor})`;
             const internalFrame = webview.shadowRoot?.querySelector('iframe');
             if (internalFrame) {
                 internalFrame.style.width = '100%';
@@ -219,6 +224,26 @@ class BrowserManager {
         urlInput.setAttribute('spellcheck', 'false');
         urlInput.setAttribute('autocomplete', 'off');
         navBar.appendChild(urlInput);
+
+        const zoomSelect = document.createElement('select');
+        zoomSelect.className = 'browser-zoom-select';
+        zoomSelect.title = window.i18n ? window.i18n.t('browser.pageZoom') : '页面缩放';
+        zoomSelect.setAttribute('data-i18n-title', 'browser.pageZoom');
+        zoomSelect.setAttribute('aria-label', zoomSelect.title);
+        for (const percent of [20, 30, 40, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]) {
+            const option = document.createElement('option');
+            option.value = String(percent);
+            option.textContent = `${percent}%`;
+            zoomSelect.appendChild(option);
+        }
+        zoomSelect.value = '100';
+        zoomSelect.addEventListener('change', () => {
+            const state = this.browserTabs.get(uniqueKey);
+            if (!state) return;
+            state.zoomFactor = Number(zoomSelect.value) / 100;
+            state.syncWebviewSize?.();
+        });
+        navBar.appendChild(zoomSelect);
 
         // 在新标签页中打开的按钮
         const openNewTabBtn = document.createElement('button');

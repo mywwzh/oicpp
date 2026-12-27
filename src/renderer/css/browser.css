@@ -21,6 +21,7 @@
 .browser-nav-bar {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     padding: 6px 8px;
     background-color: var(--card-bg, #2d2d30);
     border-bottom: 1px solid var(--border-color, #3c3c3c);
@@ -101,6 +102,24 @@
     color: var(--text-muted, #6a6a6a);
 }
 
+.browser-zoom-select {
+    flex-shrink: 0;
+    height: 28px;
+    width: 68px;
+    padding: 0 4px;
+    border: 1px solid var(--border-color, #3c3c3c);
+    border-radius: 4px;
+    background-color: var(--editor-bg, #1e1e1e);
+    color: var(--text-color, #cccccc);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.browser-zoom-select:focus-visible {
+    outline: 1px solid var(--primary-color, #007acc);
+}
+
 /* 在新标签页中打开按钮 */
 .browser-nav-action {
     display: flex;
@@ -136,6 +155,7 @@
     height: 100%;
     border: none;
     display: block;
+    transform-origin: top left;
 }
 
 /* 加载进度条 */

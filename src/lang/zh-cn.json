@@ -1036,6 +1036,7 @@
     "openBrowser": "打开内置浏览器",
     "newBrowserTab": "新建浏览器标签页",
     "urlPlaceholder": "输入网址或搜索...",
+    "pageZoom": "页面缩放",
     "go": "前往",
     "back": "后退",
     "forward": "前进",
