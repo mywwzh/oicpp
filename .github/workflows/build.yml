@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version to release (with or without leading v, e.g., 1.6.1)"
+        description: "Version to release (with or without leading v, e.g., 1.6.2)"
         required: true
 
 permissions:
