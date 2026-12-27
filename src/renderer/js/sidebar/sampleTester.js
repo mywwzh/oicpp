@@ -35,6 +35,10 @@ class SampleTester {
             defaultMemoryLimit: 0
         };
         this.globalSettingsPanelHeight = this.loadGlobalSettingsPanelHeight();
+        this.globalSettingsCollapsed = true;
+        try {
+            this.globalSettingsCollapsed = window.localStorage?.getItem('oicpp.sampleTester.globalSettingsCollapsed') !== 'false';
+        } catch (_) {}
 
         this.setupEventListeners();
 
@@ -392,6 +396,29 @@ class SampleTester {
         }
 
         this.setupGlobalSettingsResizer();
+        const toggle = document.getElementById('global-settings-toggle');
+        toggle?.addEventListener('click', () => {
+            this.globalSettingsCollapsed = !this.globalSettingsCollapsed;
+            try {
+                window.localStorage?.setItem('oicpp.sampleTester.globalSettingsCollapsed', String(this.globalSettingsCollapsed));
+            } catch (_) {}
+            this.updateGlobalSettingsPanel();
+        });
+    }
+
+    updateGlobalSettingsPanel() {
+        const settings = document.getElementById('global-settings');
+        const toggle = document.getElementById('global-settings-toggle');
+        const resizer = document.getElementById('global-settings-resizer');
+        if (!settings) return;
+        settings.classList.toggle('is-collapsed', this.globalSettingsCollapsed);
+        toggle?.setAttribute('aria-expanded', String(!this.globalSettingsCollapsed));
+        if (resizer) resizer.style.display = this.currentFile && !this.globalSettingsCollapsed ? 'block' : 'none';
+        if (this.globalSettingsCollapsed) {
+            settings.style.removeProperty('height');
+        } else if (this.currentFile && this.globalSettingsPanelHeight) {
+            this.applyGlobalSettingsPanelHeight(this.globalSettingsPanelHeight);
+        }
     }
 
     loadGlobalSettingsPanelHeight() {
@@ -413,7 +440,7 @@ class SampleTester {
         const panel = document.getElementById('samples-panel');
         const settings = document.getElementById('global-settings');
         const resizer = document.getElementById('global-settings-resizer');
-        if (!panel || !settings || !resizer) return null;
+        if (!panel || !settings || !resizer || !this.currentFile || this.globalSettingsCollapsed || !panel.getClientRects().length) return null;
 
         const panelRect = panel.getBoundingClientRect();
         const settingsRect = settings.getBoundingClientRect();
@@ -785,10 +812,7 @@ class SampleTester {
 
         noFileMessage.style.display = 'none';
         globalSettings.style.display = 'flex';
-        if (globalSettingsResizer) globalSettingsResizer.style.display = 'block';
-        if (this.globalSettingsPanelHeight) {
-            this.applyGlobalSettingsPanelHeight(this.globalSettingsPanelHeight);
-        }
+        this.updateGlobalSettingsPanel();
         addBtn.disabled = false;
         runAllBtn.disabled = this.samples.length === 0;
 

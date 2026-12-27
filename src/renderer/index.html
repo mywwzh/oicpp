@@ -281,11 +281,12 @@
                         </div>
                     </div>
                     <div class="samples-summary" id="samples-summary" style="display: none;"></div>
-                    <div class="global-settings" id="global-settings" style="display: none;">
-                        <div class="global-settings-header">
+                    <div class="global-settings is-collapsed" id="global-settings" style="display: none;">
+                        <button type="button" class="global-settings-header" id="global-settings-toggle" aria-expanded="false" aria-controls="global-settings-content">
+                            <svg class="global-settings-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
                             <span class="settings-title" data-i18n="menu.globalSettings">全局设置</span>
-                        </div>
-                        <div class="global-settings-content">
+                        </button>
+                        <div class="global-settings-content" id="global-settings-content">
                             <div class="global-settings-pair">
                                 <div class="setting-group">
                                     <label class="setting-checkbox">
@@ -333,8 +334,8 @@
                             <div class="setting-group global-bulk-row global-fileio-row">
                                 <span class="setting-label" data-i18n="menu.fileIO">文件IO</span>
                                 <div class="global-fileio-controls">
-                                    <input type="text" class="setting-input setting-input-wide" id="global-freopen-input-file" data-i18n-placeholder="menu.sampleInputPlaceholder" placeholder="Input file name, e.g. sample.in">
-                                    <input type="text" class="setting-input setting-input-wide" id="global-freopen-output-file" data-i18n-placeholder="menu.sampleOutputPlaceholder" placeholder="Output file name, e.g. sample.out">
+                                    <input type="text" class="setting-input setting-input-wide" id="global-freopen-input-file" data-i18n-placeholder="menu.sampleInputPlaceholder" data-i18n-title="menu.sampleInputPlaceholder" placeholder="Input file name, e.g. sample.in">
+                                    <input type="text" class="setting-input setting-input-wide" id="global-freopen-output-file" data-i18n-placeholder="menu.sampleOutputPlaceholder" data-i18n-title="menu.sampleOutputPlaceholder" placeholder="Output file name, e.g. sample.out">
                                     <button class="bulk-apply-btn" id="apply-fileio-all-btn" type="button" title="将文件IO设置应用到全部样例" data-i18n="menu.apply">应用</button>
                                 </div>
                             </div>
