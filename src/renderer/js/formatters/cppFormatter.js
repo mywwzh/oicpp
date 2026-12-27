@@ -321,7 +321,8 @@
                     i++; continue;
                 }
 
-                if ((ch === '-' || ch === '+') && /[0-9.]?[eE]$/.test(out.replace(/\s+$/g, ''))) {
+                if ((ch === '-' || ch === '+') && /[0-9]/.test(next) && !pendingSpace &&
+                    /(?:^|[^\w.])(?:(?:\d+(?:\.\d*)?|\.\d+)[eE]|0[xX](?:[\da-fA-F]+(?:\.[\da-fA-F]*)?|\.[\da-fA-F]+)[pP])$/.test(out)) {
                     pendingSpace = false;
                     out = out.replace(/[ ]+$/g, '');
                     out += ch;
@@ -331,7 +332,9 @@
 
                 if ('=+-*/%<>&|^'.includes(ch)) {
                     const prev = out.replace(/\s+$/g, '').slice(-1);
-                    const unary = (ch === '*' || ch === '&' || ch === '+' || ch === '-') && (!prev || '([,{;=+-*/%&|^!~?:<>'.includes(prev));
+                    const afterPrefixKeyword = /\b(?:return|co_return|throw|case)$/.test(out.trimEnd());
+                    const afterPostfixOperator = /(?:[\w)\]}]|\u0002)(?:\+\+|--)$/.test(out.trimEnd());
+                    const unary = (ch === '*' || ch === '&' || ch === '+' || ch === '-') && !afterPostfixOperator && (!prev || '([,{;=+-*/%&|^!~?:<>'.includes(prev) || afterPrefixKeyword);
                     const isTemplateStart = () => {
                         if (ch !== '<') return false;
                         const prevNonSpace = out.replace(/\s+$/g, '').slice(-1);
@@ -374,10 +377,14 @@
                     }
                     if (unary) {
                         emitPendingSpaceIfNeeded('op');
-                        out = out.replace(/[ ]+$/g, '');
-                        // 避免 "a / *&b" 被拼成 "a /*&b" 而变成块注释
-                        if (ch === '*' && out.slice(-1) === '/') out += ' ';
-                        out += ch; i++; continue;
+                        // 保留二元运算符后的空格，不把 - -、+ +、/ * 等合并为其他记号。
+                        if ((afterPrefixKeyword || (ch === '*' && prev === '/')) && !out.endsWith(' ')) out += ' ';
+                        out += ch;
+                        i++;
+                        let operandStart = i;
+                        while (operandStart < s.length && isSpace(s[operandStart])) operandStart++;
+                        if (!'+-&*/'.includes(s[operandStart] || ' ')) i = operandStart;
+                        continue;
                     }
                     emitPendingSpaceIfNeeded('op');
                     out = out.replace(/[ ]+$/g, '');
