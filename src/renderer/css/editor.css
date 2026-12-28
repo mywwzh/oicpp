@@ -182,6 +182,15 @@
     position: relative;
 }
 
+/* 隐藏非活动编辑器但保留其可测量尺寸，避免 Monaco 缓存错误的行宽。 */
+.monaco-editor-container.monaco-editor-inactive {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+}
+
 body.theme-light .monaco-editor-container,
 body[data-theme="light"] .monaco-editor-container,
 body[data-editor-theme="light"] .monaco-editor-container {

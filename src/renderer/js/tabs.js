@@ -3357,7 +3357,11 @@ class TabManager {
         }
         const panes = editorArea.querySelectorAll('.monaco-editor-container, .pdf-viewer-container, .markdown-preview-container, .browser-container');
         panes.forEach((pane) => {
-            pane.style.display = 'none';
+            if (pane.classList.contains('monaco-editor-container') && this.monacoEditorManager) {
+                this.monacoEditorManager.setEditorContainerVisible(pane, false);
+            } else {
+                pane.style.display = 'none';
+            }
             pane.classList.remove('active');
         });
         // 隐藏该分组的全部浏览器容器

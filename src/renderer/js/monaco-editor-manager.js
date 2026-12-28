@@ -2710,6 +2710,14 @@ class MonacoEditorManager {
         return null;
     }
 
+    setEditorContainerVisible(container, visible) {
+        if (!container) return;
+        // Monaco 会异步测量行宽，display:none 会使隐藏期间测得的宽度为 0，
+        // 重新显示并 layout() 后仍可能命中错误的行末位置。
+        container.classList.toggle('monaco-editor-inactive', !visible);
+        container.inert = !visible;
+    }
+
     moveEditorToGroup(tabId, targetGroupId) {
         try {
             if (!tabId || !targetGroupId) return;
@@ -2728,7 +2736,7 @@ class MonacoEditorManager {
                 this.groupActiveTab.set(currentGroupId, null);
             }
 
-            container.style.display = 'none';
+            this.setEditorContainerVisible(container, false);
 
             const activeInTarget = this.groupActiveTab.get(targetGroupId);
             if (!activeInTarget) {
@@ -2863,7 +2871,7 @@ class MonacoEditorManager {
             }
 
             const containers = editorArea.querySelectorAll('.monaco-editor-container');
-            containers.forEach(c => c.style.display = 'none');
+            containers.forEach(c => this.setEditorContainerVisible(c, false));
             
             const monacoContainer = document.createElement('div');
             monacoContainer.className = 'monaco-editor-container';
@@ -3988,7 +3996,7 @@ class MonacoEditorManager {
         if (!editorArea) return;
 
         const containers = editorArea.querySelectorAll('.monaco-editor-container');
-        containers.forEach(c => (c.style.display = 'none'));
+        containers.forEach(c => this.setEditorContainerVisible(c, false));
 
         let targetContainer = this.tabIdToContainer.get(tabId) || null;
         if (targetContainer && targetContainer.parentElement !== editorArea) {
@@ -4002,7 +4010,7 @@ class MonacoEditorManager {
         }
 
         if (targetContainer) {
-            targetContainer.style.display = 'block';
+            this.setEditorContainerVisible(targetContainer, true);
             const editor = this.editors.get(tabId);
             if (editor) {
                 const isDiff = !!editor.__isDiffEditor;
@@ -4253,7 +4261,7 @@ class MonacoEditorManager {
                 return null;
             }
 
-            editorArea.querySelectorAll('.monaco-editor-container').forEach(c => (c.style.display = 'none'));
+            editorArea.querySelectorAll('.monaco-editor-container').forEach(c => this.setEditorContainerVisible(c, false));
 
             container = document.createElement('div');
             container.className = 'monaco-editor-container diff-editor-container';
@@ -4366,14 +4374,14 @@ class MonacoEditorManager {
                 return null;
             }
 
-            editorArea.querySelectorAll('.monaco-editor-container').forEach(c => (c.style.display = 'none'));
+            editorArea.querySelectorAll('.monaco-editor-container').forEach(c => this.setEditorContainerVisible(c, false));
 
             const container = this.tabIdToContainer.get(tabId) || null;
             if (container) {
                 if (container.parentElement !== editorArea) {
                     editorArea.appendChild(container);
                 }
-                container.style.display = 'block';
+                this.setEditorContainerVisible(container, true);
             }
 
             editor.layout();
