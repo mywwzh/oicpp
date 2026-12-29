@@ -398,11 +398,6 @@ class CompilerManager {
     async cloudCompileCurrentFile() {
         let runId = null;
         try {
-            if (!this.isWindowsPlatform()) {
-                this.showMessage(this.t('message.cloudCompileWindowsOnly', null, 'Cloud compilation is currently available only on Windows'), 'warning');
-                return;
-            }
-
             const currentEditor = window.editorManager?.getCurrentEditor();
             if (!currentEditor) {
                 this.showMessage(this.t('message.noOpenFile', null, 'No file is open'), 'error');
@@ -837,14 +832,6 @@ class CompilerManager {
         if (!filePath) return '';
         const segments = filePath.split(/[\\/]/);
         return segments.pop() || '';
-    }
-
-    isWindowsPlatform() {
-        try {
-            return !!(window.process && window.process.platform === 'win32');
-        } catch (_) {
-            return false;
-        }
     }
 
     switchOutputPane(pane) {

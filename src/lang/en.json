@@ -251,7 +251,6 @@
     "setCompilerFirst": "Please configure the compiler first",
     "noOpenFile": "No file is open",
     "saveFileFirst": "Please save the file first",
-    "cloudCompileWindowsOnly": "Cloud compilation is currently available only on Windows",
     "cloudCompileCppOnly": "Cloud compilation currently supports only .cpp files",
     "compileBeforeRun": "Please compile the program first (not found: {file})",
     "runFailed": "Failed to run: {error}",

@@ -85,7 +85,7 @@
             }
             
             this.setupEventListeners();
-            this.updatePlatformSpecificMenu();
+            this.updateCheckUpdateMenuItem();
             this.setupIPC();
             await this.initAccountMenu();
             await this.loadSettings();
@@ -448,23 +448,6 @@
                 try { window.electronAPI.openExternal('https://auth.mywwzh.top/logout'); } catch (_) { }
             }
         }
-    }
-
-    updatePlatformSpecificMenu() {
-        try {
-            const isWindows = !!(window.process && window.process.platform === 'win32');
-            const cloudMenuItem = document.querySelector('.menu-dropdown-item[data-action="cloud-compile"]');
-            if (cloudMenuItem) {
-                cloudMenuItem.style.display = isWindows ? '' : 'none';
-                if (!isWindows) {
-                    cloudMenuItem.setAttribute('title', '云编译目前仅在 Windows 版本提供');
-                }
-            }
-        } catch (error) {
-            logWarn('更新平台特定菜单失败:', error);
-        }
-
-        this.updateCheckUpdateMenuItem();
     }
 
     updateCheckUpdateMenuItem(state = this.updateDownloadState) {

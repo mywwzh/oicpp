@@ -234,7 +234,6 @@
     "setCompilerFirst": "请先设置编译器路径",
     "noOpenFile": "没有打开的文件",
     "saveFileFirst": "请先保存文件",
-    "cloudCompileWindowsOnly": "云编译功能目前仅在 Windows 版本提供",
     "cloudCompileCppOnly": "云编译目前仅支持 .cpp 文件",
     "compileBeforeRun": "请先编译程序（未找到：{file}）",
     "runFailed": "运行失败：{error}",
