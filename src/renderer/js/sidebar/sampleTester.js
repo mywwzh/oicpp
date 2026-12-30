@@ -1995,6 +1995,7 @@ class SampleTester {
         const runSamples = this.samples;
         const runSamplesFilePath = this.samplesFilePath;
         const runCurrentFile = this.currentFile;
+        const globalSettings = { ...this.globalSettings };
         const sample = this.samples.find(s => s.id === id);
         if (!sample) return;
 
@@ -2005,9 +2006,8 @@ class SampleTester {
         button.disabled = true;
         button.classList.add('running');
 
-        await this.autoSaveCurrentFile();
-
         try {
+            const source = this.captureSampleSource(runCurrentFile);
             button.textContent = window.i18n ? window.i18n.t('tester.compileStatus') : '编译中';
             const result = await this.executeSample(sample, (status) => {
                 if (status === 'compiling') {
@@ -2021,10 +2021,10 @@ class SampleTester {
                 } else if (status === 'running') {
                     button.textContent = window.i18n ? window.i18n.t('tester.running') : '运行中';
                 }
-            });
+            }, source, globalSettings);
             sample.result = result;
             const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
-            await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, this.globalSettings);
+            await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, globalSettings);
             if (this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile)) {
                 this.updateSampleResult(id, result, sample);
             }
@@ -2036,7 +2036,7 @@ class SampleTester {
                 time: 0
             };
             const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
-            await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, this.globalSettings);
+            await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, globalSettings);
             if (this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile)) {
                 this.updateSampleResult(id, sample.result);
             }
@@ -2058,6 +2058,7 @@ class SampleTester {
         const runSamples = this.samples;
         const runSamplesFilePath = this.samplesFilePath;
         const runCurrentFile = this.currentFile;
+        const globalSettings = { ...this.globalSettings };
 
         if (runSamples.length === 0) {
             this.isRunningAll = false;
@@ -2084,11 +2085,11 @@ class SampleTester {
         this.deferSpjTempCleanup = true;
 
         try {
-            await this.autoSaveCurrentFile();
-            const useTestlib = this.globalSettings.useTestlib;
-            const useInteractive = !!this.globalSettings.useInteractive;
-            const spjPath = this.globalSettings.spjPath;
-            const graderPath = this.globalSettings.graderPath;
+            const source = this.captureSampleSource(runCurrentFile);
+            const useTestlib = globalSettings.useTestlib;
+            const useInteractive = !!globalSettings.useInteractive;
+            const spjPath = globalSettings.spjPath;
+            const graderPath = globalSettings.graderPath;
 
             runSamples.forEach(sample => {
                 const button = document.getElementById(`run-btn-${sample.id}`);
@@ -2097,7 +2098,7 @@ class SampleTester {
                 }
             });
 
-            const compileResult = await this.compileCurrentFile(useTestlib);
+            const compileResult = await this.compileCurrentFile(useTestlib, source);
             if (!compileResult.success) {
                 for (const sample of runSamples) {
                     sample.result = {
@@ -2110,7 +2111,7 @@ class SampleTester {
                     }
                 }
                 const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
-                await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, this.globalSettings);
+                await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, globalSettings);
                 return;
             }
 
@@ -2139,7 +2140,7 @@ class SampleTester {
                         }
                     }
                     const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
-                    await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, this.globalSettings);
+                    await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, globalSettings);
                     return;
                 }
 
@@ -2156,7 +2157,7 @@ class SampleTester {
                         }
                     }
                     const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
-                    await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, this.globalSettings);
+                    await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, globalSettings);
                     return;
                 }
 
@@ -2184,7 +2185,7 @@ class SampleTester {
                         }
                     }
                     const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
-                    await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, this.globalSettings);
+                    await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, globalSettings);
                     return;
                 }
 
@@ -2221,7 +2222,7 @@ class SampleTester {
 
                     const sample = runSamples[index];
                     try {
-                        const result = await this.executeSampleWithCompiledProgram(sample, executablePath, spjExecutablePath, graderExecutablePath);
+                        const result = await this.executeSampleWithCompiledProgram(sample, executablePath, spjExecutablePath, graderExecutablePath, source, globalSettings);
                         sample.result = result;
                         if (this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile)) {
                             this.updateSampleResult(sample.id, result, sample);
@@ -2244,7 +2245,7 @@ class SampleTester {
             await Promise.all(workers);
 
             const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
-            await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, this.globalSettings);
+            await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, globalSettings);
 
         } catch (error) {
             logError('[样例测试器] 运行所有样例失败:', error);
@@ -2257,7 +2258,7 @@ class SampleTester {
             }
             try {
                 const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
-                await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, this.globalSettings);
+                await this.saveSamplesToPath(runSamplesFilePath, samplesToPersist, globalSettings);
             } catch (_) { }
             this.showCompileOutputForResult('样例运行', { success: false, stderr: message });
         } finally {
@@ -2283,7 +2284,7 @@ class SampleTester {
         }
     }
 
-    async executeInteractiveSample(sample, executablePath, graderExecutablePath) {
+    async executeInteractiveSample(sample, executablePath, graderExecutablePath, filePath, graderPath) {
         if (!graderExecutablePath) {
             return {
                 status: 'CE',
@@ -2316,12 +2317,8 @@ class SampleTester {
         );
 
         try {
-            const contestantWorkingDirectory = this.currentFile
-                ? await window.electronAPI.pathDirname(this.currentFile)
-                : null;
-            const graderWorkingDirectory = this.globalSettings.graderPath
-                ? await window.electronAPI.pathDirname(this.globalSettings.graderPath)
-                : null;
+            const contestantWorkingDirectory = await window.electronAPI.pathDirname(filePath);
+            const graderWorkingDirectory = graderPath ? await window.electronAPI.pathDirname(graderPath) : null;
             const runResult = await window.electronAPI.runInteractive({
                 contestantExecutablePath: executablePath,
                 graderExecutablePath,
@@ -2374,14 +2371,14 @@ class SampleTester {
         }
     }
 
-    async executeSampleWithCompiledProgram(sample, executablePath, spjExecutablePath = null, graderExecutablePath = null) {
-        const useInteractive = !!this.globalSettings.useInteractive;
+    async executeSampleWithCompiledProgram(sample, executablePath, spjExecutablePath, graderExecutablePath, source, settings) {
+        const useInteractive = !!settings.useInteractive;
         if (useInteractive) {
-            return await this.executeInteractiveSample(sample, executablePath, graderExecutablePath);
+            return await this.executeInteractiveSample(sample, executablePath, graderExecutablePath, source.filePath, settings.graderPath);
         }
 
-        const useTestlib = this.globalSettings.useTestlib;
-        const spjPath = this.globalSettings.spjPath;
+        const useTestlib = settings.useTestlib;
+        const spjPath = settings.spjPath;
 
         try {
             let inputData = '';
@@ -2490,22 +2487,22 @@ class SampleTester {
         }
     }
 
-    async executeSample(sample, statusCallback = null) {
-        const useInteractive = !!this.globalSettings.useInteractive;
-        const useTestlib = sample.useTestlib !== undefined ? sample.useTestlib : this.globalSettings.useTestlib;
+    async executeSample(sample, statusCallback, source, settings) {
+        const useInteractive = !!settings.useInteractive;
+        const useTestlib = sample.useTestlib !== undefined ? sample.useTestlib : settings.useTestlib;
 
-        const spjPath = sample.spjPath || this.globalSettings.spjPath;
-        const graderPath = this.globalSettings.graderPath;
+        const spjPath = sample.spjPath || settings.spjPath;
+        const graderPath = settings.graderPath;
 
         logInfo('[样例测试器] 执行样例调试信息:');
         logInfo('- 样例ID:', sample.id);
         logInfo('- 使用testlib:', useTestlib);
         logInfo('- SPJ路径:', spjPath);
-        logInfo('- 全局设置:', this.globalSettings);
+        logInfo('- 全局设置:', settings);
 
         if (statusCallback) statusCallback('compiling');
 
-        const compileResult = await this.compileCurrentFile(useTestlib);
+        const compileResult = await this.compileCurrentFile(useTestlib, source);
         if (!compileResult.success) {
             return {
                 status: 'CE',
@@ -2579,7 +2576,7 @@ class SampleTester {
 
             if (useInteractive) {
                 if (statusCallback) statusCallback('running');
-                return await this.executeInteractiveSample(sample, executablePath, graderExecutablePath);
+                return await this.executeInteractiveSample(sample, executablePath, graderExecutablePath, source.filePath, settings.graderPath);
             }
 
             let expectedOutput = '';
@@ -2764,46 +2761,27 @@ class SampleTester {
         } catch (_) { }
     }
 
-    async compileCurrentFile(useTestlib = false) {
-        if (!this.currentFile) {
-            throw new Error(window.i18n ? window.i18n.t('tester.noActiveCppFile') : '没有活动的C++文件');
+    captureSampleSource(filePath) {
+        const editor = window.editorManager?.currentEditor;
+        const editorPath = editor?.getFilePath?.() || editor?.filePath;
+        const normalize = value => String(value || '').replace(/\\/g, '/');
+        if (!filePath || normalize(editorPath) !== normalize(filePath)) {
+            throw new Error('当前编辑器文件已切换，请等待样例面板刷新后重试');
         }
-
-        // this.currentFile 依靠 1 秒轮询更新；切换标签后立刻运行会把新文件内容写进旧路径。
-        // 这里以编辑器的真实路径为准，发现不一致就拒绝，避免跨文件覆盖。
-        try {
-            const editorMgr = window.editorManager || window.monacoEditorManager;
-            const editorPath = editorMgr?.currentEditor?.getFilePath?.() || editorMgr?.currentEditor?.filePath || null;
-            const normPath = (p) => String(p || '').replace(/\\/g, '/');
-            if (editorPath && !String(editorPath).startsWith('untitled') && /\.(cpp|cc|cxx|c)$/i.test(String(editorPath))) {
-                if (normPath(editorPath) !== normPath(this.currentFile)) {
-                    this.refresh().catch((e) => logWarn('[样例测试器] 刷新当前文件失败:', e));
-                    throw new Error('当前编辑器文件已切换，请等待样例面板刷新后重试');
-                }
-            }
-        } catch (error) {
-            if (error && /已切换/.test(error.message || '')) throw error;
-            logWarn('[样例测试器] 校验当前文件路径失败:', error);
-        }
-
-        const content = window.editorManager?.getCurrentContent() || '';
-        logInfo('[样例测试器] 获取到的文件内容长度:', content.length);
+        const content = editor.getValue();
         if (!content.trim()) {
             throw new Error(window.i18n ? window.i18n.t('tester.fileEmpty') : '文件内容为空');
         }
+        return { filePath, editorPath, editor, content };
+    }
 
-        // Keep this path consistent with F11.  The tester compiles currentFile
-        // from disk, while the editor content above is only in memory.  Relying
-        // on the periodic auto-save means a busy renderer can compile an older
-        // (occasionally empty) version and report its output as this sample's.
-        if (!window.electronAPI?.saveFile) {
-            throw new Error('保存文件接口不可用');
+    async compileCurrentFile(useTestlib = false, source = this.captureSampleSource(this.currentFile)) {
+        const { filePath, editorPath, editor, content } = source;
+        if (!window.electronAPI?.saveFile) throw new Error('保存文件接口不可用');
+        await window.electronAPI.saveFile(filePath, content);
+        if ((editor.getFilePath?.() || editor.filePath) === editorPath && editor.getValue() === content) {
+            window.tabManager?.markTabAsSavedByUniqueKey?.(filePath.replace(/\\/g, '/'));
         }
-        await window.electronAPI.saveFile(this.currentFile, content);
-        try {
-            const uniqueKey = String(this.currentFile).replace(/\\/g, '/');
-            window.tabManager?.markTabAsSavedByUniqueKey?.(uniqueKey);
-        } catch (_) { }
 
         const settings = await window.electronAPI.getAllSettings();
         const compilerPath = settings.compilerPath;
@@ -2827,7 +2805,7 @@ class SampleTester {
 
         const cacheKey = this.buildMainCompileCacheKey({
             content,
-            currentFile: this.currentFile,
+            currentFile: filePath,
             compilerPath,
             compilerArgs,
             useTestlib,
@@ -2855,13 +2833,13 @@ class SampleTester {
             };
         }
 
-        const currentFilePathInfo = await window.electronAPI.getPathInfo(this.currentFile);
+        const currentFilePathInfo = await window.electronAPI.getPathInfo(filePath);
         const tempDir = await window.electronAPI.pathJoin(await window.electronAPI.getUserHome(), '.oicpp', 'codeTemp');
         await window.electronAPI.ensureDirectory(tempDir);
         const executableFile = await window.electronAPI.pathJoin(tempDir, cachedExeName);
 
         const result = await window.electronAPI.compileFile({
-            inputFile: this.currentFile,
+            inputFile: filePath,
             outputFile: executableFile,
             compilerPath: compilerPath,
             compilerArgs,
@@ -2869,15 +2847,6 @@ class SampleTester {
         });
 
             if (result.success) {
-                if (
-                    this.mainCompileCache.executablePath &&
-                    this.mainCompileCache.executablePath !== executableFile
-                ) {
-                    try {
-                        await window.electronAPI.deleteTempFile(this.mainCompileCache.executablePath);
-                    } catch (_) { }
-                }
-
                 this.mainCompileCache = {
                     key: cacheKey,
                     executablePath: executableFile
@@ -3261,58 +3230,6 @@ class SampleTester {
         result.outputExpanded = true;
         this.updateSampleResult(sampleId, result, sample);
         this.saveSamples();
-    }
-
-    async autoSaveCurrentFile() {
-        try {
-            const currentEditor = window.editorManager?.getCurrentEditor();
-            if (!currentEditor) {
-                logInfo('[样例测试器-自动保存] 没有当前编辑器');
-                return;
-            }
-
-            const filePath = currentEditor.filePath || (currentEditor.getFilePath && currentEditor.getFilePath());
-            if (!filePath || filePath.startsWith('untitled')) {
-                logInfo('[样例测试器-自动保存] 文件未保存或为临时文件，跳过自动保存');
-                return;
-            }
-
-            const content = currentEditor.getValue();
-            if (content === null || content === undefined) {
-                logInfo('[样例测试器-自动保存] 无法获取文件内容');
-                return;
-            }
-
-            if (window.tabManager) {
-                const fileName = filePath.split(/[\\/]/).pop();
-                const tab = window.tabManager.getTabByFileName && window.tabManager.getTabByFileName(fileName);
-                if (tab && !tab.modified) {
-                    logInfo('[样例测试器-自动保存] 文件未修改，跳过保存');
-                    return;
-                }
-            }
-
-            logInfo('[样例测试器-自动保存] 开始保存文件:', filePath);
-
-            if (window.electronAPI && window.electronAPI.saveFile) {
-                await window.electronAPI.saveFile(filePath, content);
-                logInfo('[样例测试器-自动保存] 文件保存成功');
-
-                if (window.tabManager) {
-                    const fileName = filePath.split(/[\\/]/).pop();
-                    if (window.tabManager.markTabAsSaved) {
-                        window.tabManager.markTabAsSaved(fileName);
-                    }
-                    if (window.tabManager.markTabAsSavedByUniqueKey) {
-                        window.tabManager.markTabAsSavedByUniqueKey(filePath);
-                    }
-                }
-            } else {
-                logWarn('[样例测试器-自动保存] electronAPI 不可用');
-            }
-        } catch (error) {
-            logError('[样例测试器-自动保存] 保存文件失败:', error);
-        }
     }
 
     async compileSpjFile(spjPath) {
