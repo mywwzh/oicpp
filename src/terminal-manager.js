@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const { openDebuggerTerminal } = require('./debugger-terminal');
 
 let pty = null;
 let ptyLoadError = null;
@@ -69,6 +70,11 @@ class IntegratedTerminalManager {
 
     isAvailable() {
         return !!pty || this._isInteractiveFallbackAvailable();
+    }
+
+    createDebuggerTerminal(onOutput, onError) {
+        if (!pty?.native?.open) throw new Error('无法打开独立的调试终端，请检查内置终端组件。');
+        return openDebuggerTerminal(pty.native.open, onOutput, onError, pty.native.resize);
     }
 
     getStatus() {

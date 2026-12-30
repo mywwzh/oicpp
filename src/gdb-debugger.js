@@ -23,6 +23,7 @@ const rePendingFound1 = /^Breakpoint[ \t]+(\d+),.*/;
 const reTempBreakFound = /^[Tt]emporary[ \t]breakpoint[ \t](\d+),.*/;
 const reChildPid1 = /Thread[ \t]+[xA-Fa-f0-9-]+[ \t]+\(LWP (\d+)\)\]/;
 const reChildPid2 = /\[New [tT]hread[ \t]+\d+\.[xA-Fa-f0-9-]+\]/;
+const reSignalStop = /^(?:Program|Thread \d+(?: "[^"]*")?) received signal (SIG[A-Z0-9]+)/;
 const reInferiorExited = /^\[Inferior[ \t].+[ \t]exited normally\]$/;
 const reInferiorExitedWithCode = /^\[[Ii]nferior[ \t].+[ \t]exited[ \t]with[ \t]code[ \t](\d+)\]$/;
 class GDBDebugger extends EventEmitter {
@@ -103,20 +104,26 @@ class GDBDebugger extends EventEmitter {
         this._queueBusy = false;
         const relaxedInit = !!options.relaxedInit;
         const env = options.env ? { ...process.env, ...options.env } : { ...process.env };
-        const gdbExe = options.gdbPath || 'gdb';
+        const gdbExe = options.debuggerPath || options.gdbPath || 'gdb';
         const args = ['-fullname', '-quiet'];
         if (options.disableInit) args.unshift('-nx');
-        this.gdbProcess = spawn(gdbExe, args, { stdio: ['pipe', 'pipe', 'pipe'], env, windowsHide: false });
-        this.gdbProcess.stdout.on('data', (d) => this._onData(d.toString()));
+        this.gdbProcess = spawn(gdbExe, args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd: options.cwd, windowsHide: false });
+        this.gdbProcess.stdout.setEncoding('utf8');
+        this.gdbProcess.stdout.on('data', data => this._onData(data));
+        this.privateTerminal = !!options.privateTerminal;
         this.gdbProcess.stderr.on('data', (d) => {
             const text = d.toString();
             if (text.includes('Failed to set controlling terminal')) return;
+            if (process.platform === 'darwin' && /Mach task port|task_for_pid|not (?:properly )?code[- ]signed/i.test(text)) {
+                this.emit('error', new Error('GDB 无法取得 macOS 调试权限。请检查 GDB 代码签名，或在编译器设置中改用系统 LLDB。'));
+            }
             try { global.logWarn?.('[GDB-STDERR]', text); } catch (_) { }
         });
         this.gdbProcess.on('exit', (code, signal) => {
             if (this._buffer) { this._parseOutput(this._buffer); this._buffer = ''; }
             this.isRunning = false; this.programExited = true;
             this._programStopped = true; this._inferiorRunning = false;
+            this.rejectPending(new Error('GDB 进程已退出'));
             this.emit('exited', { code, signal });
         });
         // spawn 失败（gdb 不存在/无权限）只会异步 emit 'error'。没有监听器时它是未捕获异常，
@@ -166,7 +173,7 @@ class GDBDebugger extends EventEmitter {
             await runInit('set print array-indexes on');
             if (process.platform === 'win32') {
                 await runInit(`set new-console ${options.noNewConsole ? 'off' : 'on'}`);
-            } else if (process.platform === 'linux') {
+            } else if (process.platform === 'linux' || process.platform === 'darwin') {
                 this._linuxTTYOptions = {
                     inferiorTTY: typeof options.inferiorTTY === 'string' ? options.inferiorTTY : undefined,
                     noNewConsole: !!options.noNewConsole,
@@ -182,9 +189,17 @@ class GDBDebugger extends EventEmitter {
             clearTimeout(initWatchdog);
         }
     }
+    rejectPending(error) {
+        const pending = this._cmdQueue.splice(0);
+        this._queueBusy = false;
+        this._currentCmd = null;
+        for (const entry of pending) entry.reject(error);
+    }
+
     async stop() {
         if (!this.gdbProcess) return;
         try {
+            this.rejectPending(new Error('调试会话已停止'));
             if (this._inferiorRunning) {
                 try { process.kill(this.gdbProcess.pid, 'SIGINT'); } catch (_) { }
                 await new Promise(r => setTimeout(r, 200));
@@ -196,8 +211,7 @@ class GDBDebugger extends EventEmitter {
         this.isRunning = false;
         this._programStopped = true;
         this._inferiorRunning = false;
-        this._queueBusy = false;
-        this._cmdQueue = [];
+        this.rejectPending(new Error('调试会话已停止'));
         await this._cleanupLinuxTTY();
     }
     // gdb 收到 quit 会立即退出、不会打印自定义提示符，因此不能依赖 _send('quit')
@@ -225,7 +239,7 @@ class GDBDebugger extends EventEmitter {
         if (this.programExited) throw new Error('Program has exited');
         if (this._inferiorRunning) throw new Error('The program is already running');
         if (this._isStarted && !this.programExited) return this.continue();
-        if (process.platform === 'linux') {
+        if (process.platform === 'linux' || this._ttyPath) {
             try {
                 const tty = await this._ensureLinuxTTY();
                 if (tty && tty.ttyPath) await this._send(`set inferior-tty ${tty.ttyPath}`);
@@ -233,7 +247,7 @@ class GDBDebugger extends EventEmitter {
         }
         this._isStarted = true;
         this._sendContinue('run').catch(e => global.logWarn?.('[GDB] run 失败:', e?.message || e));
-        if ((process.platform === 'linux' || process.platform === 'darwin') && this._ttyPath) {
+        if (!this.privateTerminal && this._ttyPath) {
             this.emit('inferior-started', { pid: 0, ttyPath: this._ttyPath });
         }
     }
@@ -372,6 +386,10 @@ class GDBDebugger extends EventEmitter {
         return { name, scope, path: options.path, data: current };
     }
     async collapseVariable() { return {}; }
+    interrupt() {
+        if (this._inferiorRunning && this.gdbProcess?.pid) process.kill(this.gdbProcess.pid, 'SIGINT');
+    }
+
     async sendInput(input) {
         if (!this.gdbProcess || !this.gdbProcess.stdin || !this._inferiorRunning) return false;
         try { const t = String(input ?? '').replace(/\r/g, '\n'); if (t) { this.gdbProcess.stdin.write(t); return true; } } catch (_) { }
@@ -432,7 +450,7 @@ class GDBDebugger extends EventEmitter {
         const t = line.trim();
         if (!t) return false;
         if (reInferiorExited.test(t) || reInferiorExitedWithCode.test(t)) return true;
-        if (/^Program received signal /.test(t)) return true;
+        if (reSignalStop.test(t)) return true;
         if (/^Program (exited|terminated with signal) /.test(t)) return true;
         if (/^During startup program exited/.test(t)) return true;
         if (/^Thread \d+ hit (Breakpoint|Catchpoint) \d+/.test(t)) return true;
@@ -455,6 +473,7 @@ class GDBDebugger extends EventEmitter {
         this._detectChildPid(output);
         const lines = output.split('\n');
         const targetLines = [];
+        let stoppedSignal;
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
             if (line.startsWith('>>>>>>') || line === GDB_PROMPT) continue;
@@ -470,10 +489,11 @@ class GDBDebugger extends EventEmitter {
                 continue;
             }
             if (line.includes('(no debugging symbols found)')) continue;
-            if (line.startsWith('Program received signal SIG')) {
+            const signalStop = reSignalStop.exec(line);
+            if (signalStop) {
+                stoppedSignal = signalStop[1];
                 this._programStopped = true; this._queueBusy = false; this._inferiorRunning = false;
-                if (!line.startsWith('Program received signal SIGINT') && !line.startsWith('Program received signal SIGTRAP') && !line.startsWith('Program received signal SIGSTOP'))
-                    this.emit('signal-received', { signal: line });
+                if (!['SIGINT', 'SIGTRAP', 'SIGSTOP'].includes(stoppedSignal)) this.emit('signal-received', { signal: line });
                 continue;
             }
             if (line.startsWith('Error ') || line.startsWith('No such') || line.startsWith('Cannot evaluate')) continue;
@@ -491,12 +511,13 @@ class GDBDebugger extends EventEmitter {
         if (this._cmdQueue.length === 0 && !this._programStopped && !this._cursor.changed) {
             this._programStopped = true; this._inferiorRunning = false;
         }
-        if (this._cursor.changed) {
+        if (this._cursor.changed || stoppedSignal) {
             this._programStopped = true; this._inferiorRunning = false; this._queueBusy = false;
+            const location = this._cursor.changed ? this._cursor : { file: '', line: -1, function: '', address: '' };
             this.emit('stopped', {
-                reason: this._cursor.line >= 0 ? 'breakpoint-hit' : 'signal-received',
-                file: this._normalizePath(this._cursor.file),
-                line: this._cursor.line, function: this._cursor.function, address: this._cursor.address
+                reason: stoppedSignal || location.line < 0 ? 'signal-received' : 'breakpoint-hit',
+                file: this._normalizePath(location.file),
+                line: location.line, function: location.function, address: location.address
             });
             this._cursor.changed = false;
         } else if (this._programStopped) { this._inferiorRunning = false; }
@@ -513,7 +534,7 @@ class GDBDebugger extends EventEmitter {
                 if (p > 0) {
                     this.emit('child-pid', p);
                     const ttyPath = this._ttyPath || '';
-                    if (ttyPath) {
+                    if (ttyPath && !this.privateTerminal) {
                         this.emit('inferior-started', { pid: p, ttyPath: ttyPath });
                     }
                 }
