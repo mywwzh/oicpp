@@ -100,3 +100,33 @@ test('freopen runs with the same sample ID keep separate files and clean their o
     await tester.cleanupFreopenContext(first);
     assert.deepEqual(removed, [first.workingDirectory]);
 });
+
+test('Markdown preview scrolls and reconnects live updates after being reopened', () => {
+    const manager = Object.create(renderer('tabs.js', 'TabManager'));
+    const handlers = {};
+    const listen = event => callback => {
+        handlers[event] = callback;
+        return { dispose: () => { delete handlers[event]; } };
+    };
+    const editor = {
+        getValue: () => '# test',
+        onDidChangeModelContent: listen('content'),
+        onDidScrollChange: listen('scroll')
+    };
+    manager.monacoEditorManager = { editors: new Map([['editor', editor]]) };
+    const renders = [];
+    manager.updateMarkdownPreview = container => renders.push(container);
+    function open() {
+        const tab = { previewContainer: { style: {}, scrollHeight: 500, clientHeight: 100 } };
+        manager.setupMarkdownPreviewSync('editor', tab);
+        return tab;
+    }
+    const old = open();
+    handlers.scroll({ scrollTop: 100, scrollHeight: 300, viewHeight: 100 });
+    assert.equal(old.previewContainer.scrollTop, 200);
+    old.disposePreviewSync();
+    assert.equal(handlers.content, undefined);
+    const reopened = open();
+    handlers.content();
+    assert.deepEqual(renders, [reopened.previewContainer]);
+});

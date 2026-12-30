@@ -2441,6 +2441,7 @@ class TabManager {
             if (tabData.previewContainer && tabData.previewContainer.parentNode) {
                 tabData.previewContainer.parentNode.removeChild(tabData.previewContainer);
             }
+            tabData.disposePreviewSync?.();
             tabData.previewContainer = null;
         } else if (tabData.viewType === 'browser') {
             // 清理浏览器标签页
@@ -3688,6 +3689,7 @@ class TabManager {
                         existingPreviewTab.previewContainer.parentNode.removeChild(existingPreviewTab.previewContainer);
                     }
                 } catch (_) { }
+                existingPreviewTab.disposePreviewSync?.();
                 this.tabs.delete(previewUniqueKey);
             } else {
                 this.closeTabByUniqueKey(previewUniqueKey);
@@ -3771,25 +3773,24 @@ class TabManager {
     }
 
     setupMarkdownPreviewSync(sourceTabId, previewTabData) {
-        if (!this.monacoEditorManager) return;
-        const editor = this.monacoEditorManager.editors.get(sourceTabId);
-        if (editor && !editor._markdownPreviewSyncAttached) {
-            editor.onDidChangeModelContent(() => {
-                if (previewTabData.previewContainer) {
-                    const val = editor.getValue();
-                    this.updateMarkdownPreview(previewTabData.previewContainer, val, previewTabData.filePath);
-                }
-            });
-            editor._markdownPreviewSyncAttached = true;
-
-            editor.onDidScrollChange((e) => {
-                if (!previewTabData.previewContainer || previewTabData.previewContainer.style.display === 'none') return;
-                const percentage = e.scrollTop / (e.scrollHeight - e.viewHeight);
-                if (!isNaN(percentage)) {
-                    previewTabData.previewContainer.scrollTop = percentage * (previewTabData.previewContainer.scrollHeight - previewTabData.clientHeight);
-                }
-            });
-        }
+        const editor = this.monacoEditorManager?.editors.get(sourceTabId);
+        if (!editor) return;
+        previewTabData.disposePreviewSync?.();
+        const content = editor.onDidChangeModelContent(() => {
+            const container = previewTabData.previewContainer;
+            if (container) this.updateMarkdownPreview(container, editor.getValue(), previewTabData.filePath);
+        });
+        const scroll = editor.onDidScrollChange(({ scrollTop, scrollHeight, viewHeight }) => {
+            const container = previewTabData.previewContainer;
+            if (!container || container.style.display === 'none') return;
+            const maxScroll = scrollHeight - viewHeight;
+            const fraction = maxScroll > 0 ? scrollTop / maxScroll : 0;
+            container.scrollTop = fraction * Math.max(0, container.scrollHeight - container.clientHeight);
+        });
+        previewTabData.disposePreviewSync = () => {
+            content.dispose();
+            scroll.dispose();
+        };
     }
 
     async openFile(fileName, content = '', isNew = false, filePath = null) {
