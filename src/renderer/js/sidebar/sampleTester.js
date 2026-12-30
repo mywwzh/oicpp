@@ -86,12 +86,10 @@ class SampleTester {
                                 this.currentFile = targetPath;
                                 await this.updateSamplesFilePath();
                                 let existing = [];
-                                if (this.samplesFilePath && await window.electronAPI.checkFileExists(this.samplesFilePath)) {
-                                    try {
-                                        const oldData = JSON.parse(await window.electronAPI.readFileContent(this.samplesFilePath));
-                                        existing = Array.isArray(oldData.samples) ? oldData.samples : [];
-                                    } catch (_) { }
-                                }
+                                try {
+                                    const oldData = await this.readSamplesData(this.samplesFilePath, targetPath);
+                                    existing = Array.isArray(oldData?.samples) ? oldData.samples : [];
+                                } catch (_) { }
                                 const baseId = existing.length;
                                 const newSamples = data.samples.map((s, idx) => ({
                                     id: baseId + idx + 1,
@@ -543,33 +541,10 @@ class SampleTester {
         }
 
         try {
-            const fileExplorer = window.sidebarManager?.panels?.files;
-            if (!fileExplorer || !fileExplorer.workspacePath) {
-                logError('[样例测试器] 无法获取工作区路径');
-                this.samplesFilePath = null;
-                return;
-            }
-
-            const workspaceRoot = fileExplorer.workspacePath;
-
-            let relativePath;
-            if (this.currentFile.startsWith(workspaceRoot)) {
-                relativePath = this.currentFile.substring(workspaceRoot.length);
-                if (relativePath.startsWith('\\') || relativePath.startsWith('/')) {
-                    relativePath = relativePath.substring(1);
-                }
-            } else {
-                relativePath = this.currentFile.replace(/[:\\]/g, '_');
-            }
-
-            const oicppDir = await window.electronAPI.pathJoin(workspaceRoot, '.oicpp');
-            const sampleTesterDir = await window.electronAPI.pathJoin(oicppDir, 'sampleTester');
-
-            await window.electronAPI.ensureDirectory(oicppDir);
-            await window.electronAPI.ensureDirectory(sampleTesterDir);
-
-            const safeRelativePath = relativePath.replace(/[\\\/]/g, '_').replace(/[<>:"|?*]/g, '_');
-            this.samplesFilePath = await window.electronAPI.pathJoin(sampleTesterDir, `${safeRelativePath}.json`);
+            const filePath = this.currentFile;
+            const samplesPath = await this.computeSamplesFilePathForFile(filePath);
+            if (this.currentFile !== filePath) return;
+            this.samplesFilePath = samplesPath;
 
             logInfo('[样例测试器] 样例文件路径:', this.samplesFilePath);
         } catch (error) {
@@ -578,7 +553,7 @@ class SampleTester {
         }
     }
 
-    async computeSamplesFilePathForFile(filePath) {
+    async computeSamplesFilePathForFile(filePath, { legacy = false } = {}) {
         if (!filePath) return null;
         const fileExplorer = window.sidebarManager?.panels?.files;
         if (!fileExplorer || !fileExplorer.workspacePath) {
@@ -586,6 +561,22 @@ class SampleTester {
         }
 
         const workspaceRoot = fileExplorer.workspacePath;
+        if (!legacy) {
+            const normalize = value => {
+                const pathname = window.process?.platform === 'win32' ? value.replace(/\\/g, '/').toLowerCase() : value;
+                return pathname.replace(/\/$/, '');
+            };
+            const root = normalize(workspaceRoot) + '/';
+            const normalized = normalize(filePath);
+            const identity = normalized.startsWith(root)
+                ? JSON.stringify(['workspace', normalized.slice(root.length)]) : JSON.stringify(['absolute', normalized]);
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(identity));
+            const key = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+            const directory = await window.electronAPI.pathJoin(workspaceRoot, '.oicpp', 'sampleTester', 'by-source');
+            await window.electronAPI.ensureDirectory(directory);
+            return window.electronAPI.pathJoin(directory, key + '.json');
+        }
+
         let relativePath;
         if (filePath.startsWith(workspaceRoot)) {
             relativePath = filePath.substring(workspaceRoot.length);
@@ -613,21 +604,26 @@ class SampleTester {
             const newSamplesPath = await this.computeSamplesFilePathForFile(newPath);
             if (!oldSamplesPath || !newSamplesPath) return;
 
-            const exists = await window.electronAPI.checkFileExists(oldSamplesPath);
-            if (exists) {
-                const sep = newSamplesPath.includes('\\') ? '\\' : '/';
-                const newFileName = newSamplesPath.substring(newSamplesPath.lastIndexOf(sep) + 1);
-                await new Promise((resolve) => {
-                    const handleRenameResult = (event, renamedOldPath, renamedNewPath, error) => {
-                        if (renamedOldPath === oldSamplesPath) {
+            if (oldSamplesPath !== newSamplesPath && !await window.electronAPI.checkFileExists(newSamplesPath)) {
+                if (await window.electronAPI.checkFileExists(oldSamplesPath)) {
+                    const newFileName = newSamplesPath.split(/[\\/]/).pop();
+                    await new Promise((resolve, reject) => {
+                        const handleRenameResult = (_event, renamedOldPath, _renamedNewPath, error) => {
+                            if (renamedOldPath !== oldSamplesPath) return;
                             window.electronIPC.ipcRenderer.removeListener('file-renamed', handleRenameResult);
-                            resolve({ renamedNewPath, error });
-                        }
-                    };
-                    window.electronIPC.on('file-renamed', handleRenameResult);
-                    window.electronIPC.send('rename-file', oldSamplesPath, newFileName);
-                });
-                logInfo('[样例测试器] 样例配置已重命名:', oldSamplesPath, '->', newSamplesPath);
+                            if (error) reject(new Error(error));
+                            else resolve();
+                        };
+                        window.electronIPC.on('file-renamed', handleRenameResult);
+                        window.electronIPC.send('rename-file', oldSamplesPath, newFileName);
+                    });
+                } else {
+                    const legacyPath = await this.computeSamplesFilePathForFile(oldPath, { legacy: true });
+                    if (legacyPath && legacyPath !== newSamplesPath && await window.electronAPI.checkFileExists(legacyPath)) {
+                        const data = await window.electronAPI.readFileContent(legacyPath);
+                        await window.electronAPI.saveFile(newSamplesPath, data);
+                    }
+                }
             }
 
             if (this.currentFile === oldPath) {
@@ -645,13 +641,12 @@ class SampleTester {
             const samplesPath = await this.computeSamplesFilePathForFile(filePath);
             if (!samplesPath) return;
 
-            const exists = await window.electronAPI.checkFileExists(samplesPath);
-            if (!exists) return;
-
-            const result = await window.electronAPI.deleteFile(samplesPath);
-            if (result && result.success === false) {
-                logWarn('[样例测试器] 删除样例配置失败:', samplesPath, result.error || '未知错误');
-                return;
+            const legacyPath = await this.computeSamplesFilePathForFile(filePath, { legacy: true });
+            if (legacyPath && legacyPath !== samplesPath && await window.electronAPI.checkFileExists(legacyPath)) {
+                await window.electronAPI.saveFile(samplesPath, JSON.stringify({ samples: [] }));
+            } else if (await window.electronAPI.checkFileExists(samplesPath)) {
+                const result = await window.electronAPI.deleteFile(samplesPath);
+                if (!result?.success) throw new Error(result?.error || '删除样例配置失败');
             }
 
             if (this.currentFile === filePath) {
@@ -669,6 +664,16 @@ class SampleTester {
         }
     }
 
+    async readSamplesData(samplesPath, filePath) {
+        if (!samplesPath) return null;
+        let source = samplesPath;
+        if (!await window.electronAPI.checkFileExists(source)) {
+            source = await this.computeSamplesFilePathForFile(filePath, { legacy: true });
+            if (!source || !await window.electronAPI.checkFileExists(source)) return null;
+        }
+        return JSON.parse(await window.electronAPI.readFileContent(source));
+    }
+
     async loadSamples() {
         if (!this.samplesFilePath) {
             this.samples = [];
@@ -676,12 +681,13 @@ class SampleTester {
             return;
         }
 
+        const samplesPath = this.samplesFilePath;
+        const filePath = this.currentFile;
         try {
-            const fileExists = await window.electronAPI.checkFileExists(this.samplesFilePath);
-            if (fileExists) {
-                logInfo('[样例测试器] 从文件加载样例:', this.samplesFilePath);
-                const data = await window.electronAPI.readFileContent(this.samplesFilePath);
-                const parsed = JSON.parse(data);
+            const parsed = await this.readSamplesData(samplesPath, filePath);
+            if (!this.isCurrentSamplesContext(samplesPath, filePath)) return;
+            if (parsed) {
+                logInfo('[样例测试器] 加载样例:', samplesPath);
                 this.samples = parsed.samples || [];
 
                 this.loadGlobalSettings(parsed);
@@ -738,7 +744,7 @@ class SampleTester {
             }
         } catch (error) {
             logError('加载样例失败:', error);
-            this.samples = [];
+            if (this.isCurrentSamplesContext(samplesPath, filePath)) this.samples = [];
         }
     }
 

@@ -53,3 +53,33 @@ test('sample compilation keeps the captured file and preserves edits made while 
     assert.equal(compiledFile, '/workspace/a.cpp');
     assert.equal(markedFile, undefined);
 });
+
+test('old sample settings are readable while colliding source paths save independently', async () => {
+    const files = new Map([['/workspace/.oicpp/sampleTester/a_b.cpp.json', '{"samples":[{"input":"legacy"}]}']]);
+    const window = {
+        sidebarManager: { panels: { files: { workspacePath: '/workspace' } } },
+        electronAPI: {
+            ensureDirectory: async () => {},
+            pathJoin: async (...parts) => path.join(...parts),
+            checkFileExists: async file => files.has(file),
+            readFileContent: async file => files.get(file),
+            saveFile: async (file, value) => { files.set(file, value); return true; }
+        }
+    };
+    const tester = Object.create(renderer('sidebar/sampleTester.js', 'SampleTester', window));
+    tester.currentFile = '/workspace/a/b.cpp';
+    await tester.updateSamplesFilePath();
+    const first = tester.samplesFilePath;
+    await tester.loadSamples();
+    assert.equal(tester.samples[0].input, 'legacy');
+    tester.samples[0].input = 'nested';
+    await tester.saveSamples();
+    tester.currentFile = '/workspace/a_b.cpp';
+    await tester.updateSamplesFilePath();
+    assert.notEqual(tester.samplesFilePath, first);
+    await tester.loadSamples();
+    assert.equal(tester.samples[0].input, 'legacy');
+    tester.samples[0].input = 'flat';
+    await tester.saveSamples();
+    assert.equal(JSON.parse(files.get(first)).samples[0].input, 'nested');
+});
