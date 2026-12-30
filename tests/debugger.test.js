@@ -115,6 +115,41 @@ test('an editor reopened during a session restores breakpoint decorations withou
     assert.equal(manager.getAllBreakpoints().length, 0);
 });
 
+test('the toolbar follows debugger state and a recoverable panel error keeps terminal input connected', () => {
+    const Panel = loadRenderer('sidebar/debugPanel.js', 'DebugPanel', { window: {} });
+    const controls = new Map();
+    const panel = Object.create(Panel.prototype);
+    panel.root = { querySelector(id) {
+        if (!controls.has(id)) controls.set(id, {});
+        return controls.get(id);
+    } };
+    for (const [state, start, resume, step, stop] of [
+        ['idle', true, false, false, false],
+        ['starting', false, false, false, true],
+        ['ready', false, true, false, true],
+        ['running', false, false, false, true],
+        ['paused', false, true, true, true]
+    ]) {
+        panel._setToolbarState(state);
+        assert.deepEqual(['#dbg-start', '#dbg-continue', '#dbg-step-into', '#dbg-stop']
+            .map(id => !controls.get(id).disabled), [start, resume, step, stop]);
+    }
+
+    const App = loadRenderer('main.js', 'OICPPApp', { window: {} });
+    let unbound = 0;
+    const app = Object.assign(Object.create(App.prototype), {
+        _debugPhase: 'paused', isDebugging: true,
+        unbindDebugTerminalBridge() { unbound++; },
+        updateDebugControlsState() {}, showMessage() {}, t(_key, _args, fallback) { return fallback; }
+    });
+    app.onDebugError('变量已经失效');
+    assert.equal(unbound, 0);
+    assert.equal(app.isDebugging, true);
+    app.onDebugError({ message: '调试器连接已结束', fatal: true });
+    assert.equal(unbound, 1);
+    assert.equal(app.isDebugging, false);
+});
+
 const eventAfter = async (session, name, action) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 7000);

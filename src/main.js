@@ -10880,7 +10880,11 @@ function runCommandVersionProbe(command, args = [], options = {}) {
     }
 }
 
-async function checkDebuggerAvailability(debuggerPath = settings.debuggerPath) {
+function configuredDebuggerPath() {
+    return process.platform === 'darwin' ? settings.debuggerPath : '';
+}
+
+async function checkDebuggerAvailability(debuggerPath = configuredDebuggerPath()) {
     try {
         const config = await resolveDebugger({ debuggerPath, compilerPath: settings.compilerPath });
         return { available: true, debugger: config.kind, version: config.version, message: config.version };
@@ -11063,11 +11067,12 @@ async function startDebugSession(filePath, options = {}) {
             throw new Error(`可执行文件不存在: ${executablePath}。请先编译代码（需要包含 -g 参数）。`);
         }
 
-        const config = await resolveDebugger({ debuggerPath: settings.debuggerPath, compilerPath: settings.compilerPath });
+        const config = await resolveDebugger({ debuggerPath: configuredDebuggerPath(), compilerPath: settings.compilerPath });
         signal.throwIfAborted();
         const privateTerminal = process.platform === 'darwin' || config.kind === 'lldb';
-        if (privateTerminal && (!useInputBridge || !options.terminalId)) {
-            throw new Error('无法连接内置调试终端。');
+        if (privateTerminal && (!useInputBridge
+            || !terminalManager.listSessions().some(terminal => terminal.terminalId === options.terminalId))) {
+            throw new Error('内置调试终端已关闭，请重新启动调试。');
         }
 
         const session = config.kind === 'lldb' ? new LLDBDebugger() : new GDBDebugger();
@@ -11091,6 +11096,7 @@ async function startDebugSession(filePath, options = {}) {
             env: config.env,
             cwd: path.dirname(executablePath),
             noNewConsole: shouldUseIntegratedTerminal,
+            disableInit: process.platform === 'darwin',
             privateTerminal,
             inferiorTTY: session.debugTerminal?.path || (!useInputBridge ? requestedInferiorTTY : ''),
             ...(process.platform === 'linux' ? { consoleTerminalTemplate: resolveLinuxConsoleTerminalTemplate() } : {})
