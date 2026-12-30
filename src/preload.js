@@ -591,6 +591,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     createFolder: (folderPath) => ipcRenderer.invoke('create-folder', folderPath),
     checkFileExists: (filePath) => ipcRenderer.invoke('check-file-exists', filePath),
     getPathInfo: (filePath) => ipcRenderer.invoke('get-path-info', filePath),
+    createSampleRunDirectory: () => ipcRenderer.invoke('create-sample-run-directory'),
+    removeSampleRunDirectory: (dirPath) => ipcRenderer.invoke('remove-sample-run-directory', dirPath),
     ensureDirectory: (dirPath) => ipcRenderer.invoke('ensure-directory', dirPath),
     watchFile: (filePath) => ipcRenderer.invoke('watch-file', filePath),
     unwatchFile: (filePath) => ipcRenderer.invoke('unwatch-file', filePath),

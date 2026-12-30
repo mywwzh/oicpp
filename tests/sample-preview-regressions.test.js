@@ -83,3 +83,20 @@ test('old sample settings are readable while colliding source paths save indepen
     await tester.saveSamples();
     assert.equal(JSON.parse(files.get(first)).samples[0].input, 'nested');
 });
+
+test('freopen runs with the same sample ID keep separate files and clean their own directory', async () => {
+    const removed = [];
+    let sequence = 0;
+    const window = { electronAPI: {
+        createSampleRunDirectory: async () => '/tmp/run-' + (++sequence),
+        removeSampleRunDirectory: async dir => { removed.push(dir); },
+        pathJoin: async (...parts) => path.join(...parts),
+        writeFile: async () => {}
+    } };
+    const tester = Object.create(renderer('sidebar/sampleTester.js', 'SampleTester', window));
+    const sample = { id: 1, freopenInputFile: 'task.in', freopenOutputFile: 'task.out' };
+    const [first, second] = await Promise.all([tester.prepareFreopenContext(sample, '1'), tester.prepareFreopenContext(sample, '2')]);
+    assert.notEqual(first.outputFilePath, second.outputFilePath);
+    await tester.cleanupFreopenContext(first);
+    assert.deepEqual(removed, [first.workingDirectory]);
+});

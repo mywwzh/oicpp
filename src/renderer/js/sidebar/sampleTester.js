@@ -1770,50 +1770,27 @@ class SampleTester {
             return {
                 runInput: inputData,
                 workingDirectory: null,
-                outputFilePath: null,
-                cleanupFiles: []
+                outputFilePath: null
             };
         }
 
-        const userHome = await window.electronAPI.getUserHome();
-        const baseDir = await window.electronAPI.pathJoin(userHome, '.oicpp', 'sampleTester', 'freopen_runs');
-        const runDirName = `sample_${sample?.id || 'x'}`;
-        const runDir = await window.electronAPI.pathJoin(baseDir, runDirName);
-
-        await window.electronAPI.ensureDirectory(baseDir);
-        await window.electronAPI.ensureDirectory(runDir);
-
-        const cleanupFiles = [];
-        let outputFilePath = null;
-
-        if (inputFileName) {
-            const inputFilePath = await window.electronAPI.pathJoin(runDir, inputFileName);
-            await window.electronAPI.writeFile(inputFilePath, inputData || '');
-            cleanupFiles.push(inputFilePath);
+        const runDir = await window.electronAPI.createSampleRunDirectory();
+        try {
+            if (inputFileName) {
+                const inputFilePath = await window.electronAPI.pathJoin(runDir, inputFileName);
+                await window.electronAPI.writeFile(inputFilePath, inputData || '');
+            }
+            const outputFilePath = outputFileName ? await window.electronAPI.pathJoin(runDir, outputFileName) : null;
+            return { runInput: inputFileName ? '' : inputData, workingDirectory: runDir, outputFilePath };
+        } catch (error) {
+            await this.cleanupFreopenContext({ workingDirectory: runDir });
+            throw error;
         }
-
-        if (outputFileName) {
-            outputFilePath = await window.electronAPI.pathJoin(runDir, outputFileName);
-            cleanupFiles.push(outputFilePath);
-        }
-
-        return {
-            runInput: inputFileName ? '' : inputData,
-            workingDirectory: runDir,
-            outputFilePath,
-            cleanupFiles
-        };
     }
 
     async cleanupFreopenContext(context) {
-        if (!context || !Array.isArray(context.cleanupFiles)) return;
-        for (const filePath of context.cleanupFiles) {
-            try {
-                const exists = await window.electronAPI.checkFileExists(filePath);
-                if (exists) {
-                    await window.electronAPI.deleteFile(filePath);
-                }
-            } catch (_) { }
+        if (context?.workingDirectory) {
+            await window.electronAPI.removeSampleRunDirectory(context.workingDirectory).catch(logWarn);
         }
     }
 

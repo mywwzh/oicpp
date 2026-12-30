@@ -5879,6 +5879,20 @@ function setupIPC() {
         }
     });
 
+    const sampleRunRoot = path.join(os.homedir(), '.oicpp', 'sampleTester', 'freopen_runs');
+    ipcMain.handle('create-sample-run-directory', async () => {
+        await fs.promises.mkdir(sampleRunRoot, { recursive: true });
+        return fs.promises.mkdtemp(path.join(sampleRunRoot, 'run-'));
+    });
+
+    ipcMain.handle('remove-sample-run-directory', async (_event, dirPath) => {
+        if (typeof dirPath !== 'string' || path.dirname(dirPath) !== sampleRunRoot
+            || !/^run-[A-Za-z0-9]{6}$/.test(path.basename(dirPath))) {
+            throw new Error('无效的样例运行目录');
+        }
+        await fs.promises.rm(dirPath, { recursive: true, force: true });
+    });
+
     ipcMain.handle('delete-file', async (event, filePath) => {
         let previousWatchStates = [];
         try {
