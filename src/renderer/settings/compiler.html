@@ -29,6 +29,17 @@
                         <div class="hint" data-i18n="compiler.compilerPathDesc">选择 MinGW-w64 或其他 GCC 编译器的 g++.exe 文件</div>
                     </div>
 
+                    <div class="setting-group" id="mac-debugger-settings" hidden>
+                        <label for="debugger-path" data-i18n="compiler.debuggerPath">调试器路径</label>
+                        <div class="input-group">
+                            <input type="text" id="debugger-path" data-i18n-placeholder="compiler.debuggerAuto" placeholder="自动检测" readonly>
+                            <button id="browse-debugger" class="btn btn-secondary" data-i18n="compiler.browseLocal">浏览本地</button>
+                            <button id="reset-debugger" class="btn btn-secondary" data-i18n="compiler.debuggerAuto">自动检测</button>
+                        </div>
+                        <div class="hint" data-i18n="compiler.debuggerPathDesc">留空时优先使用 macOS 系统 LLDB。也可以选择 LLDB 或 GNU GDB。</div>
+                        <output id="debugger-selection-status" class="hint" aria-live="polite"></output>
+                    </div>
+
                     <div class="setting-group">
                         <label for="compiler-options" data-i18n="compiler.compilerArgs">编译选项</label>
                         <input type="text" id="compiler-options" value="-std=c++14 -O2 -static" data-i18n-placeholder="compiler.compilerArgsPlaceholder" placeholder="例如: -std=c++14 -O2 -Wall">

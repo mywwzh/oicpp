@@ -13,6 +13,7 @@ if (!self.MonacoEnvironment) {
 class MonacoEditorManager {
     constructor() {
         this.currentEditor = null;
+        this.debugBreakpointsByFile = new Map();
         this.editors = new Map();
         this.isInitialized = false;
         this.currentFilePath = null;
@@ -3522,23 +3523,33 @@ class MonacoEditorManager {
         } catch (_) {}
     }
 
+    breakpointFile(editor, tabId) {
+        const file = editor.getFilePath?.() || editor.filePath || this.tabIdToFilePath.get(tabId);
+        if (!file || !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(file)) return null;
+        return window.process?.platform === 'win32' ? file.replace(/\\/g, '/') : file;
+    }
+
+    rememberEditorBreakpoints(editor, tabId) {
+        const file = this.breakpointFile(editor, tabId);
+        const model = editor.getModel?.();
+        if (!file || !model || !Array.isArray(editor.__breakpointDecos)) return;
+        this.debugBreakpointsByFile ||= new Map();
+        const lines = editor.__breakpointDecos
+            .map(id => model.getDecorationRange(id)?.startLineNumber)
+            .filter(Number.isInteger);
+        if (lines.length) this.debugBreakpointsByFile.set(file, new Set(lines));
+        else this.debugBreakpointsByFile.delete(file);
+    }
+
     getAllBreakpoints() {
-        const results = [];
-        try {
-            for (const [tabId, ed] of this.editors.entries()) {
-                if (!ed || !ed.getModel) continue;
-                const file = ed.filePath || this.tabIdToFilePath.get(tabId) || ed.fileName || null;
-                if (!file) continue;
-                const decos = Array.isArray(ed.__breakpointDecos) ? ed.__breakpointDecos : [];
-                for (const decoId of decos) {
-                    const range = ed.getModel().getDecorationRange(decoId);
-                    if (range && Number.isFinite(range.startLineNumber)) {
-                        results.push({ file, line: range.startLineNumber });
-                    }
-                }
-            }
-        } catch (e) { logWarn('getAllBreakpoints 失败:', e); }
-        return results;
+        for (const [tabId, editor] of this.editors.entries()) {
+            if (editor) this.rememberEditorBreakpoints(editor, tabId);
+        }
+        const points = [];
+        for (const [file, lines] of this.debugBreakpointsByFile) {
+            for (const line of lines) points.push({ file, line });
+        }
+        return points;
     }
 
     applyDiagnostics(diagnostics = []) {
@@ -3812,42 +3823,38 @@ class MonacoEditorManager {
         editor.__breakpointDecos = [];
         editor.__execDeco = null;
 
-        const toggleAt = (line) => {
+        const decoration = line => ({
+            range: new monaco.Range(line, 1, line, 1),
+            options: { isWholeLine: true, glyphMarginClassName: 'breakpoint-glyph', glyphMargin: true }
+        });
+        const file = this.breakpointFile(editor, tabId);
+        const saved = file && this.debugBreakpointsByFile?.get(file);
+        if (saved) {
+            const count = editor.getModel().getLineCount();
+            editor.__breakpointDecos = editor.deltaDecorations([], [...saved].filter(line => line <= count).map(decoration));
+        }
+        editor.onDidChangeModelContent?.(() => this.rememberEditorBreakpoints(editor, tabId));
+
+        const toggleAt = line => {
             try {
-                if (!Number.isFinite(line) || line <= 0) return;
+                if (!Number.isInteger(line) || line <= 0) return;
                 const model = editor.getModel();
                 if (!model) return;
-                const idx = editor.__breakpointDecos.findIndex(id => {
-                    const r = model.getDecorationRange(id);
-                    return r && r.startLineNumber === line;
-                });
-                const file = editor.filePath || this.currentFilePath || editor.fileName;
-                const sendIPC = (channel, payload) => {
-                    try {
-                        if (typeof require !== 'undefined' && window.app?.isDebugging) {
-                            const { ipcRenderer } = require('electron');
-                            ipcRenderer.send(channel, payload);
-                        }
-                    } catch (_) {}
-                };
-                if (idx >= 0) {
-                    const removeId = editor.__breakpointDecos[idx];
-                    editor.__breakpointDecos.splice(idx, 1);
-                    editor.deltaDecorations([removeId], []);
-                    sendIPC('debug-remove-breakpoint', { file, line });
+                const index = editor.__breakpointDecos.findIndex(id => model.getDecorationRange(id)?.startLineNumber === line);
+                if (index >= 0) {
+                    editor.deltaDecorations(editor.__breakpointDecos.splice(index, 1), []);
                 } else {
-                    const [newId] = editor.deltaDecorations([], [{
-                        range: new monaco.Range(line, 1, line, 1),
-                        options: {
-                            isWholeLine: true,
-                            glyphMarginClassName: 'breakpoint-glyph',
-                            glyphMargin: true
-                        }
-                    }]);
-                    editor.__breakpointDecos.push(newId);
-                    sendIPC('debug-add-breakpoint', { file, line });
+                    editor.__breakpointDecos.push(...editor.deltaDecorations([], [decoration(line)]));
                 }
-            } catch (e) { logWarn('切换断点失败:', e); }
+                this.rememberEditorBreakpoints(editor, tabId);
+                const filePath = this.breakpointFile(editor, tabId);
+                if (filePath && typeof require !== 'undefined' && (window.oicppApp || window.app)?.isDebugging) {
+                    const { ipcRenderer } = require('electron');
+                    ipcRenderer.send(index >= 0 ? 'debug-remove-breakpoint' : 'debug-add-breakpoint', { file: filePath, line });
+                }
+            } catch (error) {
+                logWarn('切换断点失败:', error);
+            }
         };
 
         editor.onMouseDown((e) => {
@@ -4090,12 +4097,17 @@ class MonacoEditorManager {
     updateTabFilePath(tabId, newPath) {
         try {
             if (!tabId || !newPath) return;
-            this.tabIdToFilePath.set(tabId, newPath);
             const ed = this.editors.get(tabId);
+            const previousFile = ed && this.breakpointFile(ed, tabId);
+            this.tabIdToFilePath.set(tabId, newPath);
             if (ed) {
                 ed.filePath = newPath;
                 ed.fileName = this.getFileNameFromPath(newPath);
                 ed.getFilePath = () => ed.filePath || newPath;
+                if (previousFile && previousFile !== this.breakpointFile(ed, tabId)) {
+                    this.debugBreakpointsByFile?.delete(previousFile);
+                }
+                this.rememberEditorBreakpoints(ed, tabId);
                 try {
                     const model = ed.getModel ? ed.getModel() : null;
                     if (model) {

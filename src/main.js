@@ -20,6 +20,9 @@ const CONSOLE_PAUSER_SOURCE = require('./utils/consolepauser-source');
 const IntegratedTerminalManager = require('./terminal-manager');
 
 const GDBDebugger = require('./gdb-debugger');
+const LLDBDebugger = require('./lldb-debugger');
+const { resolveDebugger } = require('./debugger-launch');
+const { breakpointKey, breakpointSnapshot, synchronizeBreakpoints } = require('./debug-breakpoints');
 const MultiThreadDownloader = require('./utils/multi-thread-downloader');
 
 // 版本号必须跟随 package.json（发版时只改 package.json / version.txt）。
@@ -156,7 +159,7 @@ function getPublicSettingsSnapshot() {
 }
 
 const SETTINGS_ALLOWED_KEYS = new Set([
-    'compilerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font',
+    'compilerPath', 'debuggerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font',
     'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight',
     'theme', 'syntaxColorsByTheme', 'syntaxFontStyles', 'unifiedPreprocessorColor', 'syntaxColors',
     'enableAutoCompletion', 'foldingEnabled', 'stickyScrollEnabled', 'fontLigaturesEnabled',
@@ -1737,6 +1740,7 @@ function getDefaultSettings() {
 
     return {
         compilerPath: '',
+        debuggerPath: '',
         pythonInterpreterPath: '',
         compilerArgs,
         runMode: normalizeRunModeForPlatform('popup'),
@@ -3777,10 +3781,15 @@ function setupIPC() {
 
     ipcMain.handle('terminal-resize', (_event, terminalId, cols, rows) => {
         const ok = terminalManager.resize(terminalId, cols, rows);
+        if (ok && gdbDebugger?.terminalId === terminalId) gdbDebugger.debugTerminal?.resize(cols, rows);
         return { ok };
     });
 
-    ipcMain.handle('terminal-kill', (_event, terminalId) => {
+    ipcMain.handle('terminal-kill', async (_event, terminalId) => {
+        if (terminalId && gdbDebugger?.terminalId === terminalId) {
+            await stopDebugSession();
+            mainWindow?.webContents.send('debug-stopped', { success: true });
+        }
         const ok = terminalManager.kill(terminalId);
         return { ok };
     });
@@ -4039,11 +4048,21 @@ function setupIPC() {
         }
     });
 
-    ipcMain.on('start-debug', (event, filePath, options) => {
-        startDebugSession(filePath, options).then(result => {
-            event.reply('debug-started', result);
-        }).catch(error => {
-            event.reply('debug-error', error.message);
+    ipcMain.handle('start-debug', (event, filePath, options) => {
+        if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+            throw new Error('请在 IDE 主窗口启动调试。');
+        }
+        return startDebugSession(filePath, options);
+    });
+
+    ipcMain.handle('debug-sync-breakpoints', (event, points) => {
+        if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+            throw new Error('请在 IDE 主窗口管理断点。');
+        }
+        const desired = breakpointSnapshot(points, currentOpenFile);
+        return enqueueBreakpointChange(async session => {
+            const failed = await synchronizeBreakpoints(session, desired);
+            if (failed.length) throw new Error(`部分断点无法同步：${failed.join('；')}`);
         });
     });
 
@@ -5992,8 +6011,12 @@ function setupIPC() {
         checkForUpdates(true); // true 表示手动检查
     });
 
-    ipcMain.handle('check-gdb-availability', async () => {
-        return checkGDBAvailability();
+    ipcMain.handle('check-gdb-availability', (_event) => checkDebuggerAvailability());
+    ipcMain.handle('check-debugger-selection', (event, debuggerPath) => {
+        if (event.sender !== compilerSettingsWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
+            throw new Error('请在编译器设置中选择调试器。');
+        }
+        return checkDebuggerAvailability(debuggerPath);
     });
 
     ipcMain.handle('get-platform', async () => {
@@ -8142,7 +8165,7 @@ function loadSettings() {
 
         if (fs.existsSync(settingsPath)) {
             const savedSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-            const validKeys = ['compilerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font', 'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight', 'theme', 'syntaxColorsByTheme', 'syntaxFontStyles', 'unifiedPreprocessorColor', 'syntaxColors', 'tabSize', 'formatterIndentStyle', 'clangFormatStyle', 'clangFormatRaw', 'fontLigaturesEnabled', 'enableAutoCompletion', 'foldingEnabled', 'stickyScrollEnabled', 'autoSave', 'autoSaveInterval', 'language', 'autoBackupSettings', 'receiveBetaUpdates', 'markdownMode', 'cppTemplate', 'codeSnippets', 'lastOpen', 'recentFiles', 'fileHistory', 'lastOpenTabs', 'lastUpdateCheck', 'pendingUpdate', 'postInstallNotice', 'windowOpacity', 'glassEffectEnabled', 'backgroundImage', 'keybindings', 'autoOpenLastWorkspace', 'account', 'runAllSamples'];
+            const validKeys = ['compilerPath', 'debuggerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font', 'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight', 'theme', 'syntaxColorsByTheme', 'syntaxFontStyles', 'unifiedPreprocessorColor', 'syntaxColors', 'tabSize', 'formatterIndentStyle', 'clangFormatStyle', 'clangFormatRaw', 'fontLigaturesEnabled', 'enableAutoCompletion', 'foldingEnabled', 'stickyScrollEnabled', 'autoSave', 'autoSaveInterval', 'language', 'autoBackupSettings', 'receiveBetaUpdates', 'markdownMode', 'cppTemplate', 'codeSnippets', 'lastOpen', 'recentFiles', 'fileHistory', 'lastOpenTabs', 'lastUpdateCheck', 'pendingUpdate', 'postInstallNotice', 'windowOpacity', 'glassEffectEnabled', 'backgroundImage', 'keybindings', 'autoOpenLastWorkspace', 'account', 'runAllSamples'];
             let needsSaveAfterMigration = false;
 
             for (const key of validKeys) {
@@ -8251,7 +8274,7 @@ function loadSettings() {
 
 function mergeSettings(defaultSettings, userSettings) {
     const result = JSON.parse(JSON.stringify(defaultSettings));
-    const validKeys = ['compilerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font', 'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight', 'theme', 'syntaxColorsByTheme', 'syntaxFontStyles', 'unifiedPreprocessorColor', 'syntaxColors', 'tabSize', 'formatterIndentStyle', 'clangFormatStyle', 'clangFormatRaw', 'fontLigaturesEnabled', 'enableAutoCompletion', 'foldingEnabled', 'stickyScrollEnabled', 'autoSave', 'autoSaveInterval', 'language', 'autoBackupSettings', 'receiveBetaUpdates', 'markdownMode', 'cppTemplate', 'codeSnippets', 'windowOpacity', 'glassEffectEnabled', 'backgroundImage', 'keybindings', 'autoOpenLastWorkspace', 'account', 'runAllSamples'];
+    const validKeys = ['compilerPath', 'debuggerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font', 'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight', 'theme', 'syntaxColorsByTheme', 'syntaxFontStyles', 'unifiedPreprocessorColor', 'syntaxColors', 'tabSize', 'formatterIndentStyle', 'clangFormatStyle', 'clangFormatRaw', 'fontLigaturesEnabled', 'enableAutoCompletion', 'foldingEnabled', 'stickyScrollEnabled', 'autoSave', 'autoSaveInterval', 'language', 'autoBackupSettings', 'receiveBetaUpdates', 'markdownMode', 'cppTemplate', 'codeSnippets', 'windowOpacity', 'glassEffectEnabled', 'backgroundImage', 'keybindings', 'autoOpenLastWorkspace', 'account', 'runAllSamples'];
 
     for (const key of validKeys) {
         if (userSettings[key] !== undefined) {
@@ -8280,7 +8303,7 @@ function updateSettings(settingsType, newSettings) {
     try {
 
         const validKeys = [
-            'compilerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font', 'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight', 'theme',
+            'compilerPath', 'debuggerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font', 'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight', 'theme',
             'syntaxColorsByTheme', 'syntaxFontStyles', 'unifiedPreprocessorColor', 'syntaxColors', 'enableAutoCompletion', 'foldingEnabled', 'stickyScrollEnabled', 'fontLigaturesEnabled', 'cppTemplate', 'tabSize', 'formatterIndentStyle', 'clangFormatStyle', 'clangFormatRaw', 'autoSave', 'autoSaveInterval',
             'codeSnippets', 'windowOpacity', 'glassEffectEnabled', 'backgroundImage', 'markdownMode', 'keybindings',
             'fileHistory', 'lastOpenTabs', 'autoOpenLastWorkspace', 'language', 'autoBackupSettings', 'receiveBetaUpdates',
@@ -8358,7 +8381,7 @@ function updateSettings(settingsType, newSettings) {
 
 function getResettableSettingsKeys() {
     return [
-        'compilerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath',
+        'compilerPath', 'debuggerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath',
         'font', 'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight', 'theme', 'syntaxColorsByTheme', 'syntaxFontStyles', 'unifiedPreprocessorColor', 'syntaxColors',
         'tabSize', 'fontLigaturesEnabled', 'enableAutoCompletion', 'foldingEnabled', 'stickyScrollEnabled',
         'autoSave', 'autoSaveInterval', 'language', 'autoBackupSettings', 'receiveBetaUpdates', 'markdownMode', 'cppTemplate', 'codeSnippets',
@@ -10857,111 +10880,21 @@ function runCommandVersionProbe(command, args = [], options = {}) {
     }
 }
 
-function resolveDebuggerLaunchConfig() {
-    if (process.platform === 'darwin') {
-        throw new Error('macOS 暂不支持调试功能。');
+async function checkDebuggerAvailability(debuggerPath = settings.debuggerPath) {
+    try {
+        const config = await resolveDebugger({ debuggerPath, compilerPath: settings.compilerPath });
+        return { available: true, debugger: config.kind, version: config.version, message: config.version };
+    } catch (error) {
+        return { available: false, message: error.message };
     }
-
-    return {
-        kind: 'gdb',
-        command: 'gdb',
-        relaxedInit: false
-    };
 }
-
-
-async function checkGDBAvailability() {
-    if (process.platform === 'darwin') {
-        logInfo('[主进程] macOS 暂不支持调试功能');
-        return {
-            available: false,
-            debugger: 'unsupported',
-            message: 'macOS 暂不支持调试功能。'
-        };
-    }
-
-    return new Promise((resolve) => {
-        logInfo('[主进程] 检查GDB可用性...');
-
-        const { spawn } = require('child_process');
-
-        let gdbEnv = { ...process.env };
-        const compilerPath = settings.compilerPath || '';
-        if (compilerPath && fs.existsSync(compilerPath)) {
-            const compilerDir = path.dirname(compilerPath);
-            const compilerRoot = path.dirname(compilerDir);
-
-            const mingwBinPaths = [
-                compilerDir,
-                path.join(compilerRoot, 'bin'),
-                path.join(compilerRoot, 'mingw64', 'bin'),
-                path.join(compilerRoot, 'mingw32', 'bin')
-            ].filter(p => fs.existsSync(p));
-
-            if (mingwBinPaths.length > 0) {
-                const envPath = [...mingwBinPaths, process.env.PATH].join(path.delimiter);
-                gdbEnv.PATH = envPath;
-                logInfo('[主进程] GDB检查已添加环境变量，PATH:', envPath);
-            }
-        }
-
-        const testProcess = spawn('gdb', ['--version'], {
-            stdio: ['pipe', 'pipe', 'pipe'],
-            env: gdbEnv
-        });
-
-        let output = '';
-        let hasError = false;
-
-        testProcess.stdout.on('data', (data) => {
-            output += data.toString();
-        });
-
-        testProcess.stderr.on('data', (data) => {
-            hasError = true;
-        });
-
-        testProcess.on('close', (code) => {
-            if (code === 0 && output.includes('GNU gdb') && !hasError) {
-                const versionLine = output.split('\n')[0];
-                logInfo('[主进程] GDB可用，版本:', versionLine);
-                resolve({
-                    available: true,
-                    version: versionLine,
-                    message: `GDB可用: ${versionLine}`
-                });
-            } else {
-                logInfo('[主进程] GDB不可用，退出码:', code);
-                resolve({
-                    available: false,
-                    message: 'GDB调试器未安装或不可用。请安装GDB调试器以使用调试功能。'
-                });
-            }
-        });
-
-        testProcess.on('error', (error) => {
-            logInfo('[主进程] GDB检查出错:', error.message);
-            resolve({
-                available: false,
-                message: `GDB调试器不可用: ${error.message}。请安装GDB调试器以使用调试功能。`
-            });
-        });
-
-        setTimeout(() => {
-            testProcess.kill();
-            resolve({
-                available: false,
-                message: 'GDB检查超时。请确保GDB调试器已正确安装。'
-            });
-        }, 5000);
-    });
-}
-
 
 let gdbDebugger = null;
+let debugStartController = null;
+let debugStopTask = Promise.resolve();
+let breakpointChanges = Promise.resolve();
 let pendingWatchExprs = new Set();
 let lastDebugInputRejectedNoticeTs = 0;
-let autoStoppingOnProgramExit = false;
 
 function buildPendingWatchPayload(message = '(等待调试开始)') {
     const watchesObj = {};
@@ -11046,6 +10979,10 @@ async function killConsolePauserForTargetWindows(targetExePath) {
 }
 
 async function startDebugSession(filePath, options = {}) {
+    if (debugStartController) throw new Error('正在启动调试，请稍候。');
+    const controller = new AbortController();
+    debugStartController = controller;
+    const { signal } = controller;
     try {
         logInfo('[主进程] 开始调试会话:', filePath);
         logInfo('[主进程] 调试选项:', options);
@@ -11085,13 +11022,10 @@ async function startDebugSession(filePath, options = {}) {
             throw new Error(errorMsg);
         }
 
-        if (isDebugging || (gdbDebugger && gdbDebugger.isRunning)) {
-            logInfo('[主进程] 停止当前调试会话...');
-            await stopDebugSession();
-            await new Promise(resolve => setTimeout(resolve, 1000));
-        }
+        await stopDebugSession({ cancelStart: false });
+        signal.throwIfAborted();
 
-        if (!fs.existsSync(filePath)) {
+        if (typeof filePath !== 'string' || !path.isAbsolute(filePath) || !fs.existsSync(filePath)) {
             throw new Error(`源文件不存在: ${filePath}`);
         }
 
@@ -11129,164 +11063,72 @@ async function startDebugSession(filePath, options = {}) {
             throw new Error(`可执行文件不存在: ${executablePath}。请先编译代码（需要包含 -g 参数）。`);
         }
 
-        try {
-            const { spawn } = require('child_process');
-
-            let debugEnv = { ...process.env };
-            const compilerPath = settings.compilerPath || '';
-            if (compilerPath && fs.existsSync(compilerPath)) {
-                const compilerDir = path.dirname(compilerPath);
-                const compilerRoot = path.dirname(compilerDir);
-
-                const mingwBinPaths = [
-                    compilerDir,
-                    path.join(compilerRoot, 'bin'),
-                    path.join(compilerRoot, 'mingw64', 'bin'),
-                    path.join(compilerRoot, 'mingw32', 'bin')
-                ].filter(p => fs.existsSync(p));
-
-                if (mingwBinPaths.length > 0) {
-                    const envPath = [process.env.PATH, ...mingwBinPaths].join(path.delimiter);
-                    debugEnv.PATH = envPath;
-                }
-            }
-
-            const objdumpProcess = spawn('objdump', ['-h', executablePath], {
-                stdio: 'pipe',
-                env: debugEnv
-            });
-            let hasDebugInfo = false;
-
-            objdumpProcess.stdout.on('data', (data) => {
-                const output = data.toString();
-                if (output.includes('.debug_info') || output.includes('.debug_line')) {
-                    hasDebugInfo = true;
-                }
-            });
-
-            await new Promise((resolve) => {
-                objdumpProcess.on('close', resolve);
-                setTimeout(resolve, 2000); // 2秒超时
-            });
-
-            if (!hasDebugInfo) {
-                logWarn('[主进程] 警告：可执行文件可能不包含调试信息');
-            }
-        } catch (error) {
-            logWarn('[主进程] 无法检查调试信息:', error.message);
+        const config = await resolveDebugger({ debuggerPath: settings.debuggerPath, compilerPath: settings.compilerPath });
+        signal.throwIfAborted();
+        const privateTerminal = process.platform === 'darwin' || config.kind === 'lldb';
+        if (privateTerminal && (!useInputBridge || !options.terminalId)) {
+            throw new Error('无法连接内置调试终端。');
         }
 
-        const debuggerConfig = resolveDebuggerLaunchConfig();
-        logInfo('[主进程] 使用 GDB 调试器');
-        gdbDebugger = new GDBDebugger();
-
+        const session = config.kind === 'lldb' ? new LLDBDebugger() : new GDBDebugger();
+        gdbDebugger = session;
+        session.terminalId = options.terminalId || null;
+        breakpointChanges = Promise.resolve();
         setupDebuggerEvents();
-
-        logInfo('[主进程] 启动调试器...');
-        let gdbEnv = { ...process.env };
-        try {
-            const compilerPath = settings.compilerPath || '';
-            if (compilerPath && fs.existsSync(compilerPath)) {
-                const compilerDir = path.dirname(compilerPath);
-                const compilerRoot = path.dirname(compilerDir);
-                const mingwBinPaths = [
-                    compilerDir,
-                    path.join(compilerRoot, 'bin'),
-                    path.join(compilerRoot, 'mingw64', 'bin'),
-                    path.join(compilerRoot, 'mingw32', 'bin')
-                ].filter(p => fs.existsSync(p));
-                if (mingwBinPaths.length > 0) {
-                    const envPath = [...mingwBinPaths, process.env.PATH].join(path.delimiter);
-                    gdbEnv.PATH = envPath;
-                    logInfo('[主进程] 调试启动已注入 PATH，包含编译器目录数量:', mingwBinPaths.length);
+        if (privateTerminal) {
+            session.debugTerminal = terminalManager.createDebuggerTerminal(text => {
+                if (gdbDebugger === session && mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('debug-terminal-output', {
+                        terminalId: session.terminalId, data: text, raw: true
+                    });
                 }
-            }
-        } catch (e) { logWarn('[主进程] 构造 GDB 环境失败:', e?.message || String(e)); }
-        try {
-            const startOptions = {
-                env: gdbEnv,
-                noNewConsole: shouldUseIntegratedTerminal,
-                ...((requestedInferiorTTY && !useInputBridge)
-                    ? { inferiorTTY: requestedInferiorTTY }
-                    : {}),
-                ...(process.platform === 'linux'
-                    ? { consoleTerminalTemplate: resolveLinuxConsoleTerminalTemplate() }
-                    : {})
-            };
-
-            await gdbDebugger.start(executablePath, filePath, startOptions);
-        } catch (err) {
-            logError('[主进程] 调试器启动失败:', err);
-            throw err;
-        }
-
-        let hasBreakpoints = false;
-        if (options.breakpoints && options.breakpoints.length > 0) {
-            logInfo('[主进程] 设置断点:', options.breakpoints);
-            for (const breakpoint of options.breakpoints) {
-                try {
-                    if (typeof breakpoint === 'object' && breakpoint.line) {
-                        await gdbDebugger.setBreakpoint(filePath, breakpoint.line);
-                        logInfo(`[主进程] 断点设置成功: ${filePath}:${breakpoint.line}`);
-                        hasBreakpoints = true;
-                    } else if (typeof breakpoint === 'number') {
-                        await gdbDebugger.setBreakpoint(filePath, breakpoint);
-                        logInfo(`[主进程] 断点设置成功: ${filePath}:${breakpoint}`);
-                        hasBreakpoints = true;
-                    }
-                } catch (error) {
-                    logWarn('[主进程] 设置断点失败:', error.message);
-                }
-            }
-        }
-
-        logInfo('[主进程] 调试器已就绪，等待用户操作...');
-        logInfo(`[主进程] 已设置断点数量: ${hasBreakpoints ? '有断点' : '无断点'}`);
-
-        if (mainWindow) {
-            mainWindow.webContents.send('debug-ready-waiting', {
-                hasBreakpoints: hasBreakpoints,
-                message: hasBreakpoints ?
-                    '调试器已启动，程序已加载断点，点击继续执行开始调试' :
-                    '调试器已启动，程序已准备就绪，点击继续执行开始运行'
+            }, error => {
+                if (gdbDebugger === session) session.emit('error', error);
             });
         }
+        await session.start(executablePath, filePath, {
+            debuggerPath: config.command,
+            env: config.env,
+            cwd: path.dirname(executablePath),
+            noNewConsole: shouldUseIntegratedTerminal,
+            privateTerminal,
+            inferiorTTY: session.debugTerminal?.path || (!useInputBridge ? requestedInferiorTTY : ''),
+            ...(process.platform === 'linux' ? { consoleTerminalTemplate: resolveLinuxConsoleTerminalTemplate() } : {})
+        });
 
+        signal.throwIfAborted();
+        const failedBreakpoints = await synchronizeBreakpoints(session, breakpointSnapshot(options.breakpoints, filePath));
+        signal.throwIfAborted();
+
+        if (gdbDebugger !== session || !session.isRunning) throw new Error('调试会话已结束。');
         isDebugging = true;
         currentOpenFile = filePath;
         debugSessionRootDir = path.dirname(filePath);
         autoSkipInternalCounter = 0;
         lastDebugCommand = null;
+        mainWindow?.webContents.send('debug-started', { executable: executablePath, sourceFile: filePath, debugger: config.kind });
+        if (failedBreakpoints.length) {
+            mainWindow?.webContents.send('debug-error', `部分断点无法设置：${failedBreakpoints.join('；')}`);
+        }
+        const hasBreakpoints = session.getBreakpoints().length > 0;
+        mainWindow?.webContents.send('debug-ready-waiting', { hasBreakpoints });
 
         logInfo('[主进程] 调试会话启动成功');
         return {
             success: true,
             file: filePath,
             executable: executablePath,
-            process: gdbDebugger.gdbProcess ? gdbDebugger.gdbProcess.pid : null,
+            process: (session.process || session.gdbProcess)?.pid || null,
             mode: normalizedRunMode
         };
 
     } catch (error) {
         logError('[主进程] 启动调试会话失败:', error);
-        isDebugging = false;
-        if (gdbDebugger) {
-            try {
-                await gdbDebugger.stop();
-            } catch (stopError) {
-                logError('[主进程] 停止调试器失败:', stopError);
-            }
-        }
-        gdbDebugger = null;
-        debugSessionRootDir = null;
-        lastDebugCommand = null;
-        autoSkipInternalCounter = 0;
-
-        if (mainWindow) {
-            mainWindow.webContents.send('debug-error', error.message);
-        }
-
+        await stopDebugSession({ cancelStart: false }).catch(logWarn);
+        if (signal.aborted) throw new Error('已取消启动调试。');
         throw error;
+    } finally {
+        debugStartController = null;
     }
 }
 
@@ -11352,61 +11194,57 @@ function _restoreTTYShell() {
     }
 }
 
-async function stopDebugSession() {
-    try {
-        logInfo('停止调试会话');
-        autoStoppingOnProgramExit = false;
-
-        // 恢复被暂停的终端 shell（macOS TTY 接管恢复）
-        _restoreTTYShell();
-
-        if (gdbDebugger && gdbDebugger.isRunning) {
-            await gdbDebugger.stop();
-            await new Promise(r => setTimeout(r, 200));
-        }
-
-        isDebugging = false;
-        gdbDebugger = null;
-        currentOpenFile = null;
-        debugSessionRootDir = null;
-        lastDebugCommand = null;
-        autoSkipInternalCounter = 0;
-        broadcastPendingWatchSnapshot();
-
-        logInfo('调试会话已停止');
-        return { success: true };
-
-    } catch (error) {
-        logError('停止调试会话失败:', error);
-        autoStoppingOnProgramExit = false;
-        isDebugging = false;
-        gdbDebugger = null;
-        debugSessionRootDir = null;
-        lastDebugCommand = null;
-        autoSkipInternalCounter = 0;
-        throw error;
+async function stopDebugSession({ cancelStart = true } = {}) {
+    if (cancelStart) debugStartController?.abort();
+    const session = gdbDebugger;
+    gdbDebugger = null;
+    isDebugging = false;
+    currentOpenFile = null;
+    debugSessionRootDir = null;
+    lastDebugCommand = null;
+    autoSkipInternalCounter = 0;
+    breakpointChanges = Promise.resolve();
+    _restoreTTYShell();
+    if (session) {
+        const task = debugStopTask.then(async () => {
+            try {
+                await session.stop();
+            } finally {
+                session.debugTerminal?.close();
+            }
+        });
+        debugStopTask = task.catch(() => {});
+        await task;
+    } else {
+        await debugStopTask;
     }
+    if (!gdbDebugger) broadcastPendingWatchSnapshot();
+    return { success: true };
 }
 
 function setupDebuggerEvents() {
-    if (!gdbDebugger) return;
+    const session = gdbDebugger;
+    if (!session) return;
+    const on = (name, handler) => session.on(name, data => {
+        if (gdbDebugger === session) handler(data);
+    });
 
     logInfo('[主进程] 设置调试器事件监听...');
 
-    gdbDebugger.on('started', (data) => {
+    on('started', (data) => {
         logInfo('[主进程] 调试器已启动:', data);
-        if (mainWindow) {
-            mainWindow.webContents.send('debug-started', data);
-        }
         if (pendingWatchExprs && pendingWatchExprs.size > 0) {
             const toApply = Array.from(pendingWatchExprs);
             (async () => {
                 for (const expr of toApply) {
-                    try { await gdbDebugger.addWatchVariable(expr); } catch (e) { try { logWarn('[主进程] 应用缓冲监视失败:', expr, e?.message || String(e)); } catch (_) { } }
+                    if (gdbDebugger !== session) return;
+                    try { await session.addWatchVariable(expr); } catch (e) { try { logWarn('[主进程] 应用缓冲监视失败:', expr, e?.message || String(e)); } catch (_) { } }
                 }
                 try {
-                    await gdbDebugger.updateVariables();
-                    const vars = gdbDebugger.getVariables();
+                    if (gdbDebugger !== session) return;
+                    await session.updateVariables();
+                    if (gdbDebugger !== session) return;
+                    const vars = session.getVariables();
                     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('debug-variables-updated', vars);
                 } catch (_) { }
             })();
@@ -11430,6 +11268,7 @@ function setupDebuggerEvents() {
             if (delay > 0) {
                 await new Promise(resolve => setTimeout(resolve, delay));
             }
+            if (targetDebugger !== gdbDebugger || targetDebugger._inferiorRunning) return;
             lastUpdateAt = Date.now();
             let variables = null;
             try {
@@ -11437,6 +11276,7 @@ function setupDebuggerEvents() {
             } catch (e) {
                 logWarn('[主进程] 获取变量失败:', e);
             }
+            if (targetDebugger !== gdbDebugger || targetDebugger._inferiorRunning) return;
             if (variables) {
                 if (mainWindow && !mainWindow.isDestroyed()) {
                     try { mainWindow.webContents.send('debug-variables-updated', variables); } catch (_) { }
@@ -11450,7 +11290,7 @@ function setupDebuggerEvents() {
             } catch (e) {
                 logWarn('[主进程] 获取调用栈失败:', e);
             }
-            if (callStack && mainWindow && !mainWindow.isDestroyed()) {
+            if (targetDebugger === gdbDebugger && !targetDebugger._inferiorRunning && callStack && mainWindow && !mainWindow.isDestroyed()) {
                 try { mainWindow.webContents.send('debug-callstack-updated', callStack); } catch (_) { }
             }
         }).catch((err) => {
@@ -11458,7 +11298,7 @@ function setupDebuggerEvents() {
         });
     };
 
-    gdbDebugger.on('stopped', (data) => {
+    on('stopped', (data) => {
         logInfo('[主进程] 程序已停止:', data);
         const reason = String(data?.reason || '').toLowerCase();
         const frameFile = data?.frame?.file || '';
@@ -11471,7 +11311,7 @@ function setupDebuggerEvents() {
             autoSkipInternalCounter += 1;
             logInfo(`[主进程] 检测到内部暂停(${reason})，frame=${frameFile || '未知'}，自动重试 ${retryCommand} (${autoSkipInternalCounter}/${AUTO_SKIP_INTERNAL_LIMIT})`);
             setTimeout(() => {
-                if (!gdbDebugger || !gdbDebugger.isRunning || gdbDebugger.programExited) {
+                if (gdbDebugger !== session || !session.isRunning || session.programExited) {
                     return;
                 }
                 sendDebugCommand(retryCommand).catch((err) => {
@@ -11500,14 +11340,14 @@ function setupDebuggerEvents() {
         }
     });
 
-    gdbDebugger.on('running', () => {
+    on('running', () => {
         logInfo('[主进程] 程序正在运行...');
         if (mainWindow) {
             mainWindow.webContents.send('debug-running');
         }
     });
 
-    gdbDebugger.on('target-output', (text) => {
+    on('target-output', (text) => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
         try {
             mainWindow.webContents.send('debug-terminal-output', {
@@ -11521,9 +11361,9 @@ function setupDebuggerEvents() {
     _debugInferiorPid = 0;
     _debugTTYPath = '';
 
-    gdbDebugger.on('inferior-started', async (data) => {
+    on('inferior-started', async (data) => {
         // Linux / macOS TTY 接管：将被调试进程设为终端前台进程组
-        if (process.platform !== 'linux' && process.platform !== 'darwin') return;
+        if (session.debugTerminal || process.platform !== 'linux') return;
         const ttyPath = data?.ttyPath;
         if (!ttyPath) return;
         let inferiorPid = data?.pid || 0;
@@ -11538,6 +11378,7 @@ function setupDebuggerEvents() {
             const beforePids = _resolvePidsOnTTY(ttyPath);
             // 短暂延迟等待 inferior 启动
             await new Promise(r => setTimeout(r, 120));
+            if (gdbDebugger !== session) return;
             const afterPids = _resolvePidsOnTTY(ttyPath);
             // 找出新出现的 PID
             for (const pid of afterPids) {
@@ -11592,50 +11433,34 @@ function setupDebuggerEvents() {
         }
     });
 
-    gdbDebugger.on('error', (error) => {
+    on('error', error => {
         logError('[主进程] 调试器错误:', error);
-        if (mainWindow) {
-            mainWindow.webContents.send('debug-error', error);
-        }
+        if (debugStartController) return;
+        mainWindow?.webContents.send('debug-error', { message: error.message, fatal: true });
+        void stopDebugSession().catch(logWarn);
     });
 
-    gdbDebugger.on('exited', (data) => {
-        logInfo('[主进程] 调试器进程退出:', data);
-        isDebugging = false;
-        debugSessionRootDir = null;
-        lastDebugCommand = null;
-        autoSkipInternalCounter = 0;
-        try {
-            if (gdbDebugger && typeof gdbDebugger.getVariables === 'function') {
-                const vars = gdbDebugger.getVariables() || {};
-                pendingWatchExprs = new Set(Object.keys(vars.watches || {}));
-            }
-        } catch (_) { }
-        broadcastPendingWatchSnapshot();
-        if (mainWindow) {
-            mainWindow.webContents.send('debug-stopped', {
-                exitCode: data.code,
-                signal: data.signal,
-                reason: 'exited'
-            });
-        }
+    on('exited', ({ code, signal }) => {
+        if (debugStartController) return;
+        mainWindow?.webContents.send('debug-stopped', { reason: 'program-exited', exitCode: code, signal });
+        void stopDebugSession().catch(logWarn);
     });
 
-    gdbDebugger.on('breakpoint-set', (data) => {
+    on('breakpoint-set', (data) => {
         logInfo('[主进程] 断点已设置:', data);
         if (mainWindow) {
             mainWindow.webContents.send('debug-breakpoint-set', data);
         }
     });
 
-    gdbDebugger.on('breakpoint-removed', (data) => {
+    on('breakpoint-removed', (data) => {
         logInfo('[主进程] 断点已移除:', data);
         if (mainWindow) {
             mainWindow.webContents.send('debug-breakpoint-removed', data);
         }
     });
 
-    gdbDebugger.on('breakpoint-hit', (data) => {
+    on('breakpoint-hit', (data) => {
         logInfo('[主进程] 断点命中:', data);
         if (mainWindow) {
             mainWindow.webContents.send('debug-breakpoint-hit', data);
@@ -11652,42 +11477,27 @@ function setupDebuggerEvents() {
         }
     });
 
-    gdbDebugger.on('variables-updated', (data) => {
+    on('variables-updated', (data) => {
         logInfo('[主进程] 变量已更新');
         if (mainWindow) {
             mainWindow.webContents.send('debug-variables-updated', data);
         }
     });
 
-    gdbDebugger.on('callstack-updated', (data) => {
+    on('callstack-updated', (data) => {
         logInfo('[主进程] 调用栈已更新');
         if (mainWindow) {
             mainWindow.webContents.send('debug-callstack-updated', data);
         }
     });
 
-    gdbDebugger.on('program-exited', (data) => {
+    on('program-exited', data => {
         logInfo('[主进程] 程序退出事件:', data);
-        if (mainWindow) {
-            mainWindow.webContents.send('debug-program-exited', data);
-            setTimeout(() => {
-                mainWindow.webContents.send('debug-stopped', {
-                    reason: 'program-exited',
-                    exitCode: data.exitCode
-                });
-            }, 100);
-        }
-
-        if (!autoStoppingOnProgramExit) {
-            autoStoppingOnProgramExit = true;
-            setTimeout(() => {
-                stopDebugSession().catch((err) => {
-                    logWarn('[主进程] 程序退出后自动停止调试失败:', err?.message || String(err));
-                }).finally(() => {
-                    autoStoppingOnProgramExit = false;
-                });
-            }, 150);
-        }
+        mainWindow?.webContents.send('debug-program-exited', data);
+        // Let the final PTY output reach the terminal before closing it.
+        setTimeout(() => {
+            if (gdbDebugger === session) void stopDebugSession().catch(logWarn);
+        }, 100);
     });
 
     logInfo('[主进程] 调试器事件监听已设置完成');
@@ -11700,26 +11510,21 @@ async function sendDebugCommand(command) {
     if (gdbDebugger.programExited) {
         throw new Error('程序已结束');
     }
-    lastDebugCommand = command;
     try {
+        const session = gdbDebugger;
+        if (session._inferiorRunning) return { success: true };
+        await breakpointChanges;
+        if (gdbDebugger !== session || !session.isRunning || session.programExited || session._inferiorRunning) {
+            return { success: false };
+        }
+        lastDebugCommand = command;
         logInfo(`[主进程] 执行调试命令: ${command}`);
 
         switch (command) {
             case 'continue':
                 try { await gdbDebugger.run(); logInfo('[主进程] 程序已启动'); }
                 catch (error) {
-                    const msg = String(error?.message || error || '').toLowerCase();
-                    if (/running|already\s*running|already\s*started|not\s*stopped/.test(msg)) {
-                        logInfo('[主进程] 程序已在运行（run 报 running），忽略错误');
-                    } else {
-                        try { await gdbDebugger.continue(); }
-                        catch (err2) {
-                            const msg2 = String(err2?.message || err2 || '').toLowerCase();
-                            if (/running|not\s*stopped/.test(msg2)) {
-                                logInfo('[主进程] 程序处于 running/非暂停状态（continue 报错），忽略');
-                            } else { throw err2; }
-                        }
-                    }
+                    if (!gdbDebugger?._inferiorRunning) throw error;
                 }
                 break;
             case 'step':
@@ -11750,7 +11555,16 @@ async function sendDebugInput(input) {
     }
 
     try {
-        const accepted = await gdbDebugger.sendInput(input);
+        const session = gdbDebugger;
+        if (session.debugTerminal) {
+            if (input === '\x03' && session._inferiorRunning) {
+                await session.interrupt();
+                return { success: true, accepted: true };
+            }
+            const accepted = !session.programExited && await session.debugTerminal.write(input);
+            return { success: accepted, accepted };
+        }
+        const accepted = await session.sendInput(input);
         if (!accepted && mainWindow && !mainWindow.isDestroyed()) {
             const now = Date.now();
             if (now - lastDebugInputRejectedNoticeTs > 1200) {
@@ -11770,77 +11584,36 @@ async function sendDebugInput(input) {
     }
 }
 
-async function addBreakpoint(breakpoint) {
-    logInfo('[主进程] 添加断点:', breakpoint);
-
-    if (!gdbDebugger || !gdbDebugger.isRunning) {
-        throw new Error('调试器未运行');
-    }
-
-    try {
-        if (!breakpoint.file || !breakpoint.line) {
-            throw new Error('断点参数不完整');
+function enqueueBreakpointChange(change) {
+    const session = gdbDebugger;
+    const task = breakpointChanges.then(() => {
+        if (!session || session !== gdbDebugger || !session.isRunning || session.programExited) {
+            throw new Error('调试器未运行');
         }
-
-        await gdbDebugger.setBreakpoint(breakpoint.file, breakpoint.line);
-
-        const breakpointKey = `${breakpoint.file}:${breakpoint.line}`;
-        breakpoints.set(breakpointKey, {
-            file: breakpoint.file,
-            line: breakpoint.line,
-            enabled: true
-        });
-
-        logInfo('[主进程] 断点添加成功:', breakpointKey);
-        return { success: true, file: breakpoint.file, line: breakpoint.line };
-
-    } catch (error) {
-        logError('[主进程] 添加断点失败:', error);
-        throw error;
-    }
+        return change(session);
+    });
+    breakpointChanges = task.catch(() => {});
+    return task;
 }
 
-async function removeBreakpoint(breakpoint) {
-    logInfo('[主进程] 移除断点:', breakpoint);
-
-    if (!gdbDebugger || !gdbDebugger.isRunning) {
-        throw new Error('调试器未运行');
+function changeDebugBreakpoint(breakpoint, add) {
+    const { file, line } = breakpoint || {};
+    if (typeof file !== 'string' || !path.isAbsolute(file) || !Number.isSafeInteger(line) || line <= 0) {
+        return Promise.reject(new Error('无效的断点位置。'));
     }
-
-    try {
-        if (!breakpoint.file || !breakpoint.line) {
-            throw new Error('断点参数不完整');
+    return enqueueBreakpointChange(async session => {
+        const key = breakpointKey(file, line);
+        const active = session.getBreakpoints().filter(point => breakpointKey(point.file, point.line) === key);
+        if (add && !active.length) await session.setBreakpoint(file, line);
+        if (!add) {
+            for (const point of active) await session.removeBreakpoint(point.number);
         }
-
-        const breakpointKey = `${breakpoint.file}:${breakpoint.line}`;
-
-        const gdbBreakpoints = gdbDebugger.getBreakpoints();
-        let breakpointNumber = null;
-
-        for (const bp of gdbBreakpoints) {
-            if (bp.file === breakpoint.file && bp.line === breakpoint.line) {
-                breakpointNumber = bp.number;
-                break;
-            }
-        }
-
-        if (breakpointNumber) {
-            await gdbDebugger.removeBreakpoint(breakpointNumber);
-            logInfo(`[主进程] 移除断点 #${breakpointNumber}: ${breakpointKey}`);
-        } else {
-            logWarn(`[主进程] 未找到断点: ${breakpointKey}`);
-        }
-
-        breakpoints.delete(breakpointKey);
-
-        logInfo('[主进程] 断点移除成功:', breakpointKey);
-        return { success: true, file: breakpoint.file, line: breakpoint.line };
-
-    } catch (error) {
-        logError('[主进程] 移除断点失败:', error);
-        throw error;
-    }
+        return { success: true, file, line };
+    });
 }
+
+function addBreakpoint(breakpoint) { return changeDebugBreakpoint(breakpoint, true); }
+function removeBreakpoint(breakpoint) { return changeDebugBreakpoint(breakpoint, false); }
 
 async function getDebugVariables() {
     if (!gdbDebugger || !gdbDebugger.isRunning) {

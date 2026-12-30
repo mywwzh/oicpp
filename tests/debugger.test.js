@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
+const vm = require('node:vm');
 
 const { resolveDebugger } = require('../src/debugger-launch');
 const { breakpointSnapshot, synchronizeBreakpoints } = require('../src/debug-breakpoints');
@@ -66,6 +67,52 @@ test('breakpoint synchronization preserves separate source files and is idempote
     assert.deepEqual(points.map(point => [point.number, point.file, point.line]), [[1, a, 8], [4, b, 8]]);
     assert.deepEqual(await synchronizeBreakpoints(session, desired), []);
     assert.equal(sequence, 4);
+});
+
+function loadRenderer(file, className, globals) {
+    const context = vm.createContext({
+        ...globals, self: { MonacoEnvironment: {} }, logInfo() {}, logWarn() {}, logError() {},
+        document: { addEventListener() {} }
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/renderer/js', file), 'utf8'), context);
+    return vm.runInContext(className, context);
+}
+
+test('an editor reopened during a session restores breakpoint decorations without confusing execution highlights', () => {
+    const range = class { constructor(line) { this.startLineNumber = line; } };
+    const mouse = { GUTTER_GLYPH_MARGIN: 1 };
+    const Manager = loadRenderer('monaco-editor-manager.js', 'MonacoEditorManager', {
+        window: { process: { platform: 'darwin' } }, monaco: { Range: range, editor: { MouseTargetType: mouse } }
+    });
+    const manager = Object.assign(Object.create(Manager.prototype), {
+        debugBreakpointsByFile: new Map(), tabIdToFilePath: new Map(), editors: new Map()
+    });
+    function open(file, tabId) {
+        const decorations = new Map();
+        let sequence = 0;
+        let click;
+        const model = { getLineCount: () => 10, getDecorationRange: id => decorations.get(id) };
+        const editor = {
+            getModel: () => model, getFilePath: () => file, filePath: file,
+            onMouseDown: handler => { click = line => handler({ target: { type: 1, position: { lineNumber: line } } }); },
+            deltaDecorations(remove, add) {
+                remove.forEach(id => decorations.delete(id));
+                return add.map(entry => { decorations.set(++sequence, entry.range); return sequence; });
+            }
+        };
+        manager.editors.set(tabId, editor);
+        manager._initBreakpointSupport(editor, null, tabId);
+        return { click, editor };
+    }
+    const file = '/tmp/test.cpp';
+    const first = open(file, 'first');
+    first.click(4);
+    first.editor.highlightLine(6);
+    manager.editors.delete('first');
+    const second = open(file, 'second');
+    assert.deepEqual(Array.from(second.editor.getBreakpoints(), point => point.line), [4]);
+    second.click(4);
+    assert.equal(manager.getAllBreakpoints().length, 0);
 });
 
 const eventAfter = async (session, name, action) => {

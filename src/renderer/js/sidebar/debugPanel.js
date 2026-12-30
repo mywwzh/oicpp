@@ -86,13 +86,14 @@ class DebugPanel {
   </div>`;
         host.appendChild(wrap);
         this.root = wrap;
+        this._setToolbarState(window.oicppApp?._debugPhase || 'idle');
     }
 
     _bind() {
         this.bound = true;
         const $ = (id) => this.root && this.root.querySelector(id);
         const send = (ch, ...args) => this._ipcSend(ch, ...args);
-        $('#dbg-start')?.addEventListener('click', () => (window.oicppApp?.startDebug?.() || window.app?.startDebug?.()));
+        $('#dbg-start')?.addEventListener('click', () => (window.oicppApp || window.app)?.startDebug?.());
         $('#dbg-continue')?.addEventListener('click', () => send('debug-continue'));
         $('#dbg-step-over')?.addEventListener('click', () => send('debug-step-over'));
         $('#dbg-step-into')?.addEventListener('click', () => send('debug-step-into'));
@@ -125,16 +126,17 @@ class DebugPanel {
             const { ipcRenderer } = require('electron');
             ipcRenderer.on('debug-variables-updated', (_e, variables) => this._renderVariables(variables));
             ipcRenderer.on('debug-callstack-updated', (_e, stack) => this._renderStack(stack));
-            ipcRenderer.on('debug-program-exited', () => this._setToolbarEnabled(false));
+            ipcRenderer.on('debug-program-exited', () => this._setToolbarState('idle'));
             ipcRenderer.on('debug-stopped', (_e, data) => {
-                if (data && (data.reason === 'program-exited' || /exited/.test(String(data.reason || '')))) {
-                    this._setToolbarEnabled(false);
-                }
+                const ended = data?.success || /exit|manual-stop/.test(String(data?.reason || ''));
+                this._setToolbarState(ended ? 'idle' : 'paused');
             });
-            ipcRenderer.on('debug-started', () => this._setToolbarEnabled(true));
-            ipcRenderer.on('debug-running', () => this._setToolbarEnabled(true));
+            ipcRenderer.on('debug-started', () => this._setToolbarState('starting'));
+            ipcRenderer.on('debug-ready-waiting', () => this._setToolbarState('ready'));
+            ipcRenderer.on('debug-running', () => this._setToolbarState('running'));
             ipcRenderer.on('debug-variable-expanded', (_e, payload) => this._handleVariableExpanded(payload));
             ipcRenderer.on('debug-error', (_e, msg) => {
+                if (msg?.fatal) this._setToolbarState('idle');
 
                 if (this.loadingMore.size > 0) {
                     this.loadingMore.clear();
@@ -252,13 +254,19 @@ class DebugPanel {
         loadingToDelete.forEach((key) => this.loadingMore.delete(key));
     }
 
-    _setToolbarEnabled(enabled) {
-        if (!this.root) return;
-        ['#dbg-continue', '#dbg-step-over', '#dbg-step-into', '#dbg-step-out', '#dbg-stop', '#dbg-add-watch']
-            .forEach(sel => { const el = this.root.querySelector(sel); if (el) el.disabled = !enabled; });
-        // 开始按钮在无调试会话时可用，调试进行中应禁用。
-        const startBtn = this.root.querySelector('#dbg-start');
-        if (startBtn) startBtn.disabled = !!enabled;
+    _setToolbarState(state) {
+        const controls = {
+            '#dbg-start': state === 'idle',
+            '#dbg-continue': state === 'ready' || state === 'paused',
+            '#dbg-step-over': state === 'paused',
+            '#dbg-step-into': state === 'paused',
+            '#dbg-step-out': state === 'paused',
+            '#dbg-stop': state !== 'idle'
+        };
+        for (const [selector, enabled] of Object.entries(controls)) {
+            const button = this.root?.querySelector(selector);
+            if (button) button.disabled = !enabled;
+        }
     }
 
     _handleVariableExpanded(payload) {

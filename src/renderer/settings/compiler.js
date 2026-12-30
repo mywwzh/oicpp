@@ -2,6 +2,7 @@ class CompilerSettings {
     constructor() {
         this.settings = {
             compilerPath: '',
+            debuggerPath: '',
             pythonInterpreterPath: '',
             compilerArgs: '-std=c++14 -O2 -static',
             runMode: 'popup'
@@ -95,6 +96,14 @@ class CompilerSettings {
         } else {
             logError('[编译器设置] 未找到浏览编译器按钮');
         }
+
+        document.getElementById('browse-debugger')?.addEventListener('click', () => this.browseDebugger());
+        document.getElementById('reset-debugger')?.addEventListener('click', () => {
+            this.debuggerSelection = null;
+            this.settings.debuggerPath = '';
+            this.updateUI();
+            document.getElementById('debugger-selection-status').textContent = '';
+        });
 
         const browsePythonBtn = document.getElementById('browse-python-interpreter');
         if (browsePythonBtn) {
@@ -272,6 +281,7 @@ class CompilerSettings {
                 const loadedCompilerArgs = allSettings.compilerArgs || (isMacPlatform ? '-std=c++14 -O2' : '-std=c++14 -O2 -static');
                 this.settings = {
                     compilerPath: allSettings.compilerPath || '',
+                    debuggerPath: allSettings.debuggerPath || '',
                     pythonInterpreterPath: allSettings.pythonInterpreterPath || '',
                     compilerArgs: isMacPlatform
                         ? loadedCompilerArgs.replace(/\s-static\b/g, ' ').replace(/\s+/g, ' ').trim()
@@ -293,6 +303,10 @@ class CompilerSettings {
         const runModeSelect = document.getElementById('run-mode');
         const testlibPathInput = document.getElementById('testlib-path');
         
+        const debuggerSettings = document.getElementById('mac-debugger-settings');
+        if (debuggerSettings) debuggerSettings.hidden = !this.isMacPlatform;
+        const debuggerPath = document.getElementById('debugger-path');
+        if (debuggerPath) debuggerPath.value = this.settings.debuggerPath || '';
         if (compilerPathInput) compilerPathInput.value = this.settings.compilerPath || '';
         if (pythonInterpreterPathInput) pythonInterpreterPathInput.value = this.settings.pythonInterpreterPath || '';
         if (compilerOptionsInput) compilerOptionsInput.value = this.settings.compilerArgs || '-std=c++14 -O2 -static';
@@ -314,6 +328,28 @@ class CompilerSettings {
             }
         }
         if (testlibPathInput) testlibPathInput.value = this.settings.testlibPath || '';
+    }
+
+    async browseDebugger() {
+        const status = document.getElementById('debugger-selection-status');
+        const attempt = {};
+        this.debuggerSelection = attempt;
+        try {
+            const { canceled, filePaths } = await window.electronAPI.showOpenDialog({
+                title: window.i18n?.t('compiler.debuggerPath') || '选择 LLDB 或 GNU GDB',
+                properties: ['openFile']
+            });
+            if (canceled || !filePaths[0] || this.debuggerSelection !== attempt) return;
+            const result = await window.electronAPI.checkDebuggerSelection(filePaths[0]);
+            if (this.debuggerSelection !== attempt) return;
+            status.textContent = result.message;
+            if (result.available) {
+                this.settings.debuggerPath = filePaths[0];
+                this.updateUI();
+            }
+        } catch (error) {
+            if (this.debuggerSelection === attempt) status.textContent = error.message;
+        }
     }
 
     async browsePythonInterpreter() {
@@ -546,6 +582,7 @@ class CompilerSettings {
             
             const newSettings = {
                 compilerPath: compilerPath,
+                ...(this.isMacPlatform ? { debuggerPath: this.settings.debuggerPath || '' } : {}),
                 pythonInterpreterPath: pythonInterpreterPath,
                 compilerArgs: compilerArgs,
                 runMode: runMode

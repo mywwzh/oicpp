@@ -23,6 +23,7 @@
         this.accountInfo = null;
         this._accountIpcBound = false;
     this.isDebugging = false;
+    this._debugPhase = 'idle';
     this._autoContinueOnStart = false;
     this._debugSessionId = 0;
     this._debugExited = false;
@@ -2047,7 +2048,7 @@
         return this.terminalPanel.runExecutableInNewTerminal(executablePath, options);
     }
 
-    bindDebugTerminalBridge(terminalId) {
+    bindDebugTerminalBridge(terminalId, { echo = true } = {}) {
         if (!this.terminalPanel || !terminalId || typeof require === 'undefined') {
             return false;
         }
@@ -2056,7 +2057,7 @@
             const { ipcRenderer } = require('electron');
             const ok = this.terminalPanel.setInputBridge(terminalId, (data) => {
                 ipcRenderer.send('debug-send-input', data);
-            });
+            }, { echo });
             if (!ok) {
                 return false;
             }
@@ -2132,17 +2133,17 @@
         this._debugSessionTerminalId = null;
     }
 
-    appendDebugTerminalOutput(data) {
+    appendDebugTerminalOutput(data, terminalId, raw = false) {
         if (!this.terminalPanel) {
             return;
         }
 
-        const text = this.sanitizeDebugTerminalOutput(data);
+        const text = raw ? data : this.sanitizeDebugTerminalOutput(data);
         if (!text) {
             return;
         }
 
-        let targetTerminalId = this._debugTerminalId;
+        let targetTerminalId = terminalId || this._debugTerminalId;
         if (!targetTerminalId && this.terminalPanel.activeId) {
             targetTerminalId = this.terminalPanel.activeId;
         }
@@ -2546,7 +2547,7 @@
                         ? payload
                         : String(payload?.data ?? '');
                     if (!text) return;
-                    this.appendDebugTerminalOutput(text);
+                    this.appendDebugTerminalOutput(text, payload?.terminalId, payload?.raw);
                 });
 
 
@@ -2574,19 +2575,30 @@
     }
 
     async handleDebugStart() {
+        if (this._debugStarting || this.isDebugging) return;
+        this._debugStarting = true;
+        try {
+            await this.prepareDebugStart();
+        } finally {
+            this._debugStarting = false;
+        }
+    }
+
+    async prepareDebugStart() {
         logInfo('开始调试会话');
+        let debuggerStatus;
         
         try {
             this.showMessage(this.t('debug.checkingEnvironment', null, 'Checking debug environment...'), 'info');
-            const gdbStatus = await this.checkGDBAvailability();
+            debuggerStatus = await this.checkGDBAvailability();
             
-            if (!gdbStatus.available) {
-                this.showMessage(gdbStatus.message, 'error');
-                this.showDebugStatus(gdbStatus.message);
+            if (!debuggerStatus.available) {
+                this.showMessage(debuggerStatus.message, 'error');
+                this.showDebugStatus(debuggerStatus.message);
                 return;
             }
             
-            logInfo('调试环境检查通过:', gdbStatus.message);
+            logInfo('调试环境检查通过:', debuggerStatus.message);
         } catch (error) {
             logError('调试环境检查失败:', error);
             this.showMessage(this.t('debug.environmentCheckFailed', null, 'Unable to check the debug environment. Make sure the debugger is installed correctly.'), 'error');
@@ -2616,6 +2628,7 @@
 
             logInfo('开始编译代码...');
             await this.compileBeforeDebug();
+            if (this.getCurrentFilePath() !== currentFile) throw new Error('当前文件已切换，请在要调试的标签页重新开始。');
 
             const debugRunMode = this.resolveRunModeForCurrentPlatform();
             let inferiorTTY = '';
@@ -2627,29 +2640,18 @@
                 } catch (_) { }
                 const openedTerminalId = await this.openIntegratedTerminal({ forceCreate: true });
                 terminalId = openedTerminalId || this.terminalPanel?.activeId || '';
-                this._debugSessionTerminalId = terminalId || null;
                 this.unbindDebugTerminalBridge();
+                this._debugSessionTerminalId = terminalId || null;
                 const isUnixLike = this.isUnixLikePlatform();
 
                 if (!terminalId) {
                     throw new Error('内置终端创建失败：未获取到终端会话ID');
                 }
 
-                if (this.isLinuxPlatform()) {
-                    // Linux: 使用输入桥接模式（稳定可靠，不经 inferior-tty + tcsetpgrp）
-                    useInputBridge = this.bindDebugTerminalBridge(terminalId);
-                    if (!useInputBridge) {
-                        inferiorTTY = await this.resolveTerminalTTYForDebug(terminalId);
-                    }
-                } else if (isUnixLike) {
-                    // macOS: 优先 TTY 模式（后续通过 tcsetpgrp 接管终端前台）
+                const privateTerminal = window.process?.platform === 'darwin' || debuggerStatus.debugger === 'lldb';
+                useInputBridge = this.bindDebugTerminalBridge(terminalId, { echo: !privateTerminal });
+                if (this.isLinuxPlatform() && !privateTerminal && !useInputBridge) {
                     inferiorTTY = await this.resolveTerminalTTYForDebug(terminalId);
-                    if (!inferiorTTY) {
-                        useInputBridge = this.bindDebugTerminalBridge(terminalId);
-                    }
-                } else {
-                    // Windows: 内置终端调试通过输入桥接模式将用户输入转发到 GDB
-                    useInputBridge = this.bindDebugTerminalBridge(terminalId);
                 }
 
                 if (!inferiorTTY && !useInputBridge) {
@@ -2676,7 +2678,7 @@
             logInfo('检查可执行文件:', executablePath);
             
             this._autoContinueOnStart = true;
-            this.startDebugSession(currentFile, {
+            await this.startDebugSession(currentFile, {
                 runMode: debugRunMode,
                 useInputBridge,
                 terminalId: terminalId || '',
@@ -2684,6 +2686,7 @@
             });
             
         } catch (error) {
+            this._autoContinueOnStart = false;
             this.unbindDebugTerminalBridge();
             logError('启动调试准备失败:', error);
             this.showMessage(`${this.t('debug.startFailed', null, 'Failed to start debugging')}: ${this.stringifyError(error)}`, 'warning');
@@ -2799,41 +2802,11 @@
         });
     }
 
-    startDebugSession(currentFile, options = {}) {
-        if (typeof require !== 'undefined') {
-            try {
-                const { ipcRenderer } = require('electron');
-                logInfo('发送start-debug IPC消息，文件:', currentFile);
-                
-                const breakpoints = this.getBreakpoints();
-                logInfo('当前断点:', breakpoints);
-
-                const runMode = options?.runMode || this.resolveRunModeForCurrentPlatform();
-                const inferiorTTY = typeof options?.inferiorTTY === 'string'
-                    ? options.inferiorTTY.trim()
-                    : '';
-                const useInputBridge = !!options?.useInputBridge;
-                
-                ipcRenderer.send('start-debug', currentFile, {
-                    breakpoints: breakpoints,
-                    runMode,
-                    useInputBridge,
-                    terminalId: options?.terminalId || '',
-                    ...(inferiorTTY ? { inferiorTTY } : {})
-                });
-                
-                this.updateDebugControlsState(true);
-                const startingMessage = this.t('debug.startingSession', null, 'Starting debug session...');
-                this.showMessage(startingMessage, 'info');
-                this.updateDebugStatus(startingMessage);
-            } catch (error) {
-                logError('启动调试失败:', error);
-                this.showMessage(`${this.t('debug.startFailed', null, 'Failed to start debugging')}: ${this.stringifyError(error)}`, 'error');
-            }
-        } else {
-            logError('require函数不可用，无法调用IPC');
-            this.showMessage(this.t('debug.apiUnavailable', null, 'Debugging could not be initialized because the system API is unavailable'), 'error');
-        }
+    async startDebugSession(currentFile, options = {}) {
+        const { ipcRenderer } = require('electron');
+        const starting = this.t('debug.startingSession', null, 'Starting debug session...');
+        this.updateDebugStatus(starting);
+        return ipcRenderer.invoke('start-debug', currentFile, { ...options, breakpoints: this.getBreakpoints() });
     }
 
     getBreakpoints() {
@@ -2879,7 +2852,8 @@
     onDebugStarted(data) {
         logInfo('[前端] 调试已启动:', data);
         this.updateDebugControlsState(true);
-    this.isDebugging = true;
+        this._debugPhase = 'starting';
+        this.isDebugging = true;
     this._debugSessionId++;
     this._debugExited = false;
         
@@ -2905,6 +2879,8 @@
         const isManualStop = data?.success === true || reason === 'stopped' || reason === 'manual-stop';
 
         if (isExit) {
+            this._autoContinueOnStart = false;
+            this._debugPhase = 'idle';
             this.isDebugging = false;
             this._debugExited = true;
             this.unbindDebugTerminalBridge();
@@ -2917,6 +2893,8 @@
         }
 
         if (isManualStop) {
+            this._autoContinueOnStart = false;
+            this._debugPhase = 'idle';
             this.isDebugging = false;
             this._debugExited = true;
             this.unbindDebugTerminalBridge();
@@ -2934,6 +2912,7 @@
         }
 
         this.isDebugging = true;
+        this._debugPhase = 'paused';
         this.updateDebugControlsState(true);
 
         const file = data?.file || data?.frame?.file || '';
@@ -2955,6 +2934,7 @@
     }
 
     onDebugRunning() {
+        this._debugPhase = 'running';
         logInfo('[前端] 程序正在运行');
         this.updateDebugStatus('程序正在运行...');
         this.showDebugInfo('程序正在运行，请等待程序执行或命中断点\n\n如果程序需要输入，请在控制台或弹出的终端窗口中输入');
@@ -2973,6 +2953,10 @@
     }
 
     onProgramExited(data) {
+        this._autoContinueOnStart = false;
+        this._debugPhase = 'idle';
+        this._debugExited = true;
+        try { window.monacoEditorManager?.clearAllExecHighlights?.(); } catch (_) { }
         logInfo('[前端] 程序已退出:', data);
         this.updateDebugStatus(`程序执行完成，退出码: ${data.exitCode}`);
         this.showDebugInfo(`程序执行完成，退出码: ${data.exitCode}`);
@@ -2980,7 +2964,17 @@
     this.isDebugging = false;
     }
 
-    onDebugReadyWaiting(data) {
+    async onDebugReadyWaiting(data) {
+        const sessionId = this._debugSessionId;
+        const { ipcRenderer } = require('electron');
+        try {
+            await ipcRenderer.invoke('debug-sync-breakpoints', this.getBreakpoints());
+        } catch (error) {
+            if (this.isDebugging && this._debugSessionId === sessionId) this.onDebugError(error);
+        }
+        if (!this.isDebugging || this._debugSessionId !== sessionId) return;
+        const waitingToRun = this._debugPhase === 'starting';
+        if (waitingToRun) this._debugPhase = 'ready';
         logInfo('[前端] 调试器就绪等待:', data);
         this.updateDebugStatus('调试器已就绪，等待启动程序');
         
@@ -3001,9 +2995,7 @@ ${data.message || '程序已加载，等待开始执行'}
 
         if (this._autoContinueOnStart) {
             this._autoContinueOnStart = false;
-            setTimeout(() => {
-                try { this.handleDebugContinue(); } catch (_) {}
-            }, 200);
+            if (waitingToRun) this.handleDebugContinue();
         }
     }
 
@@ -3070,10 +3062,17 @@ ${data.message || '程序已加载，等待开始执行'}
             this.updateDebugStatus('程序正在运行...');
             return;
         }
-        this.unbindDebugTerminalBridge();
+        if (error?.fatal) {
+            this._debugPhase = 'idle';
+            this.isDebugging = false;
+            this._debugExited = true;
+            this._autoContinueOnStart = false;
+            this.unbindDebugTerminalBridge();
+            this.updateDebugControlsState(false);
+            try { window.monacoEditorManager?.clearAllExecHighlights?.(); } catch (_) { }
+        }
         logError('调试错误:', error);
         this.showMessage(this.t('debug.error', { error: msg }, `Debug error: ${msg}`), 'error');
-        this.updateDebugControlsState(false);
     }
 
     onVariablesUpdated(variables) {
@@ -3338,7 +3337,7 @@ ${data.message || '程序已加载，等待开始执行'}
                     <p><strong>调试功能错误</strong></p>
                     <p>${message}</p>
                     <p style="margin-top: 8px; font-size: 11px; color: #cccccc;">
-                        请检查调试器（Windows/Linux: GDB）是否可用，代码是否已编译（使用-g选项）。macOS 暂不支持调试功能。
+                        请检查编译器设置中的调试器，以及代码是否已使用 -g 编译。
                     </p>
                 </div>
             `;
@@ -3368,6 +3367,7 @@ ${data.message || '程序已加载，等待开始执行'}
     }
 
     handleDebugContinue() {
+        if (this._debugPhase !== 'ready' && this._debugPhase !== 'paused') return;
         logInfo('继续执行调试');
         if (typeof require !== 'undefined') {
             const { ipcRenderer } = require('electron');
@@ -3401,7 +3401,6 @@ ${data.message || '程序已加载，等待开始执行'}
             const { ipcRenderer } = require('electron');
             ipcRenderer.send('stop-debug');
         }
-        this.unbindDebugTerminalBridge();
     }
 
     handleAddWatch() {

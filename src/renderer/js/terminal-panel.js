@@ -492,7 +492,7 @@ class IntegratedTerminalPanel {
                 return;
             }
             if (typeof provisionalSession.inputBridge === 'function') {
-                this.echoBridgedInput(provisionalSession, String(data || ''));
+                if (provisionalSession.echoBridgeInput) this.echoBridgedInput(provisionalSession, String(data || ''));
                 try {
                     provisionalSession.inputBridge(String(data || ''));
                 } catch (_) {
@@ -527,7 +527,7 @@ class IntegratedTerminalPanel {
             }
 
             if (typeof session.inputBridge === 'function') {
-                this.echoBridgedInput(session, String(text));
+                if (session.echoBridgeInput) this.echoBridgedInput(session, String(text));
                 try {
                     session.inputBridge(String(text));
                 } catch (_) {
@@ -908,7 +908,7 @@ class IntegratedTerminalPanel {
         // 调试输入桥接模式：通过 inputBridge 发送，确保粘贴内容到达被调试程序
         const session = this.sessions.get(terminalId);
         if (session && typeof session.inputBridge === 'function') {
-            this.echoBridgedInput(session, text);
+            if (session.echoBridgeInput) this.echoBridgedInput(session, text);
             try {
                 session.inputBridge(text);
             } catch (_) { }
@@ -1067,12 +1067,13 @@ class IntegratedTerminalPanel {
         session.terminal.write(data);
     }
 
-    setInputBridge(terminalId, bridgeHandler) {
+    setInputBridge(terminalId, bridgeHandler, { echo = true } = {}) {
         const session = this.sessions.get(terminalId);
         if (!session) {
             return false;
         }
         session.inputBridge = typeof bridgeHandler === 'function' ? bridgeHandler : null;
+        session.echoBridgeInput = echo;
         return true;
     }
 

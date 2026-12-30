@@ -540,6 +540,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     showItemInFolder: (filePath) => ipcRenderer.invoke('open-path', filePath, { reveal: true }),
     openPath: (targetPath, options = {}) => ipcRenderer.invoke('open-path', targetPath, options),
     showOpenDialog: (options) => ipcRenderer.invoke('show-open-dialog', options),
+    checkDebuggerSelection: (filePath) => ipcRenderer.invoke('check-debugger-selection', filePath),
     showSaveDialog: (options) => ipcRenderer.invoke('show-save-dialog', options),
 
     saveTempFile: (filePath, content) => ipcRenderer.invoke('save-temp-file', filePath, content),
