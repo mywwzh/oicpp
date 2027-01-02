@@ -10,12 +10,18 @@
   "license": "GPL-3.0-only",
   "main": "src/main.js",
   "scripts": {
+    "prestart": "npm run build:ts",
     "start": "electron .",
+    "predev": "npm run build:ts",
     "dev": "electron . --dev",
     "prebuild:icons": "node scripts/generate-icons.js",
     "prebuild:buildinfo": "node scripts/generate-build-info.js",
     "prebuild:clangd": "node scripts/download-clangd.js",
-    "build": "npm run prebuild:buildinfo && npm run prebuild:icons && npm run prebuild:clangd && electron-builder"
+    "build": "npm run prebuild:buildinfo && npm run prebuild:icons && npm run prebuild:clangd && npm run build:ts && electron-builder",
+    "build:ts": "tsc --project tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "pretest": "npm run build:ts",
+    "test": "node --test tests/"
   },
   "devDependencies": {
     "electron": "^37.2.0",
@@ -24,6 +30,7 @@
     "icojs": "^0.16.1",
     "monaco-editor-webpack-plugin": "^7.1.0",
     "sharp": "^0.33.5",
+    "typescript": "^5.8.3",
     "webpack": "^5.101.0",
     "webpack-cli": "^6.0.1"
   },
@@ -59,6 +66,8 @@
     "files": [
       "src/**/*",
       "src/lang/**/*",
+      "!src/**/*.ts",
+      "!src/**/*.d.ts",
       "node_modules/**/*",
       "oicpp.ico"
     ],
@@ -87,7 +96,8 @@
       "selectPerMachineByDefault": false,
       "allowToChangeInstallationDirectory": true,
       "allowElevation": true
-    },    "mac": {
+    },
+    "mac": {
       "icon": "build/icons/png",
       "extraResources": [
         {

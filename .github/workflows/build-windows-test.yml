@@ -64,6 +64,14 @@ jobs:
 
       - name: Install dependencies
         run: npm install --include=optional
+      - name: Verify TypeScript migration
+        run: |
+          npm run typecheck
+          npm test
+          if git ls-files 'src/*.js' 'src/**/*.js' | grep .; then
+            echo 'Generated JS must not be committed under src/' >&2
+            exit 1
+          fi
 
       - name: Prepare clangd bundle
         env:
@@ -99,6 +107,7 @@ jobs:
         run: |
           npm run prebuild:buildinfo
           npm run prebuild:icons
+          npm run build:ts
           npx electron-builder --win dir
 
       - name: Verify packaged language files

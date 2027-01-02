@@ -1,0 +1,6 @@
+node_modules/
+dist/
+build/clangd/*/*
+!build/clangd/_download/
+!build/clangd/_download/clangd-windows-22.1.0.zip
+src/**/*.js
