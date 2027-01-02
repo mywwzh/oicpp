@@ -1,4 +1,131 @@
+interface EditorManagerLike {
+    moveEditorToGroup(tabId: string, groupId: string): void;
+    switchTab(tabId: string): void;
+    groupActiveTab: Map<string, unknown>;
+    registerGroup(groupId: string, editorArea: unknown): void;
+    unregisterGroup(groupId: string): void;
+    showDiffEditor(tabId: string, options: Record<string, unknown>): Promise<unknown>;
+    generateTabId(fileName: string, filePath: string | null): string;
+    editors: Map<string, unknown>;
+    currentEditor: { setValue(value: string, markAsSaved?: boolean): void; filePath?: string; getFilePath?: () => string | null; getValue?: () => string; updateFileName?: (name: string, modified: boolean) => void } | null;
+    currentFilePath: string | null;
+    currentFileName: string | null;
+    createNewEditor(tabId: string, fileName: string, content?: string, filePath?: string | null, options?: Record<string, unknown>): Promise<unknown>;
+    createDiffEditor(tabId: string, options: Record<string, unknown>): Promise<unknown>;
+    getSelectedText(fileName: string): string;
+    insertText(fileName: string, text: string): void;
+    saveFile?(fileName: string): Promise<unknown>;
+    updateTabFilePath?(tabId: string, path: string): void;
+    updateAllEditorsSettings(settings: Record<string, unknown>): void;
+    updateSettings(settings: Record<string, unknown>): void;
+    cleanupEditor(tabId: string): void;
+}
+
+interface EditorScrollEvent {
+    scrollTop: number;
+    scrollHeight: number;
+    viewHeight: number;
+}
+
+interface MonacoEditorApi {
+    saveViewState?: () => unknown;
+    restoreViewState?: (state: unknown) => void;
+    pushUndoStop?: () => void;
+    layout?: () => void;
+    getValue?: () => string;
+    _markdownListenerAttached?: boolean;
+    _markdownPreviewSyncAttached?: boolean;
+    onDidChangeModelContent?: (listener: (e: unknown) => void) => { dispose: () => void };
+    onDidScrollChange?: (listener: (e: EditorScrollEvent) => void) => { dispose: () => void };
+}
+
+interface TabData {
+    element: HTMLElement | null;
+    fileName: string;
+    modified: boolean;
+    content: string | null;
+    active: boolean;
+    filePath: string | null;
+    tabId: string | null;
+    uniqueKey: string;
+    groupId: string;
+    viewType?: string;
+    isTempFile?: boolean;
+    externalModified?: boolean;
+    externalChangeType?: string | null;
+    externalPromptDismissed?: boolean;
+    externalPromptInProgress?: boolean;
+    pendingExternalPrompt?: boolean;
+    externalChangeTimestamp?: number | null;
+    browserUrl?: string;
+    pdfBase64?: string | null;
+    viewerContainer?: HTMLElement | null;
+    viewerFrame?: HTMLIFrameElement | null;
+    previewContainer?: HTMLElement | null;
+    disposePreviewSync?: () => void;
+    clientHeight?: number;
+    isLoading?: boolean;
+    sourceTabKey?: string;
+    isPreviewTab?: boolean;
+    diffMeta?: {
+        originalPath: string;
+        modifiedPath: string;
+        originalName: string;
+        modifiedName: string;
+        originalContent: string;
+        modifiedContent: string;
+    };
+    pdfViewerReady?: boolean;
+    pdfViewerError?: string | null;
+    pdfViewerScale?: number;
+    isWelcome?: boolean;
+}
+
+interface GroupData {
+    id: string;
+    element: HTMLElement;
+    tabBar: HTMLElement | null;
+    editorArea: HTMLElement | null;
+    tabs: Map<string, TabData>;
+    tabOrder: string[];
+    activeTabKey: string | null;
+    size: number;
+}
+
+interface WatchEntry {
+    path: string;
+    tabs: Set<string>;
+    lastChangeType: string | null;
+}
+
 class TabManager {
+    tabs: Map<string, TabData>;
+    groups: Map<string, GroupData>;
+    groupOrder: string[];
+    activeGroupId: string | null;
+    activeTab: string | null;
+    activeTabKey: string | null;
+    tabOrder: string[];
+    monacoEditorManager: EditorManagerLike | null;
+    editorGroupsElement: HTMLElement | null;
+    welcomeContainer: HTMLElement | null;
+    splitOverlay: HTMLElement | null;
+    groupCounter: number;
+    draggedTab: HTMLElement | null;
+    draggedTabInfo: { uniqueKey: string; groupId: string } | null;
+    placeholder: HTMLElement | null;
+    tabDragInProgress: boolean;
+    lastTabDropInfo: { tabBar: HTMLElement; targetGroupId: string; targetIndex: number; beforeElement: HTMLElement | null } | null;
+    dropHandled: boolean;
+    _openingKeys: Set<string>;
+    _watchedFiles: Map<string, WatchEntry>;
+    _fileWatchListenerBound: boolean;
+    _externalFileChangeUnsubscribe: (() => void) | null;
+    _fileWatchCleanupBound: boolean;
+    _tabContextMenu: HTMLElement | null;
+    _altWheelListenerBound: boolean;
+    _lastAltWheelSwitchTs: number;
+    _isWindowsPlatform: boolean | undefined;
     constructor() {
         this.tabs = new Map();
         this.groups = new Map();
@@ -18,7 +145,7 @@ class TabManager {
         this.tabDragInProgress = false;
         this.lastTabDropInfo = null;
         this.dropHandled = false;
-        this._openingKeys = new Set();
+        this._openingKeys = new Set<string>();
         this._watchedFiles = new Map(); 
         this._fileWatchListenerBound = false;
         this._externalFileChangeUnsubscribe = null;
@@ -65,36 +192,36 @@ class TabManager {
             defaultGroup.appendChild(tabBar);
             defaultGroup.appendChild(editorArea);
             this.editorGroupsElement.appendChild(defaultGroup);
-            groupElements.push(defaultGroup);
+            groupElements.push(defaultGroup as Element);
         }
 
         groupElements.forEach((groupEl, index) => {
-            let groupId = groupEl.dataset.groupId;
+            let groupId = groupEl.dataset?.groupId;
             if (!groupId) {
                 groupId = `group-${index + 1}`;
-                groupEl.dataset.groupId = groupId;
+                (groupEl.dataset).groupId = groupId;
             }
             const numericId = parseInt(groupId.replace(/[^0-9]/g, ''), 10);
             if (!Number.isNaN(numericId)) {
                 this.groupCounter = Math.max(this.groupCounter, numericId);
             }
 
-            const tabBar = groupEl.querySelector('.tab-bar');
-            const editorArea = groupEl.querySelector('.editor-area');
+            const tabBar = groupEl.querySelector('.tab-bar') as HTMLElement | null;
+            const editorArea = groupEl.querySelector('.editor-area') as HTMLElement | null;
             if (tabBar) {
-                tabBar.dataset.groupId = groupId;
+                (tabBar.dataset).groupId = groupId;
             }
             if (editorArea) {
-                editorArea.dataset.groupId = groupId;
+                (editorArea.dataset).groupId = groupId;
                 this.bindEditorAreaDnD(editorArea);
             }
 
-            const groupData = {
+            const groupData: GroupData = {
                 id: groupId,
-                element: groupEl,
+                element: groupEl as HTMLElement,
                 tabBar,
                 editorArea,
-                tabs: new Map(),
+                tabs: new Map<string, TabData>(),
                 tabOrder: [],
                 activeTabKey: null,
                 size: 1,
@@ -118,9 +245,9 @@ class TabManager {
         this.refreshGroupResizers();
     }
 
-    bindEditorAreaDnD(editorArea) {
+    bindEditorAreaDnD(editorArea: HTMLElement) {
         if (!editorArea || editorArea._editorDnDBound) return;
-        const onDragOver = (e) => {
+        const onDragOver = (e: DragEvent) => {
             try {
                 e.preventDefault();
                 e.stopPropagation();
@@ -129,11 +256,11 @@ class TabManager {
                 }
             } catch (_) { }
         };
-        const onDrop = async (e) => {
+        const onDrop = async (e: DragEvent) => {
             try {
                 e.preventDefault();
                 e.stopPropagation();
-                const groupId = editorArea.dataset.groupId || this.activeGroupId || 'group-1';
+                const groupId = editorArea.dataset?.groupId || this.activeGroupId || 'group-1';
                 await this.processExternalDrop(e.dataTransfer, groupId);
             } catch (err) {
                 logWarn('编辑区 drop 处理失败:', err);
@@ -144,7 +271,7 @@ class TabManager {
         editorArea._editorDnDBound = true;
     }
 
-    async processExternalDrop(dataTransfer, groupId) {
+    async processExternalDrop(dataTransfer: DataTransfer | null, groupId: string) {
         if (!dataTransfer) {
             return false;
         }
@@ -157,13 +284,13 @@ class TabManager {
             return false;
         }
 
-        const entries = [];
+        const entries: { fileName: string; filePath: string | null; fileObject: File | null; base64: string | null }[] = [];
         const text = typeof dataTransfer.getData === 'function' ? dataTransfer.getData('text/plain') || '' : '';
         if (text && text.trim().startsWith('{') && text.includes('files')) {
             try {
                 const parsed = JSON.parse(text);
                 if (parsed && Array.isArray(parsed.files)) {
-                    parsed.files.forEach((f) => {
+                    parsed.files.forEach((f: { path?: string; name?: string; type?: string; base64?: string }) => {
                         if (!f || f.type !== 'file') {
                             return;
                         }
@@ -193,9 +320,10 @@ class TabManager {
                 if (!file) {
                     return;
                 }
-                const fpRaw = typeof file.path === 'string' ? file.path : null;
+                const f = file as { path?: string; name?: string };
+                const fpRaw = typeof f.path === 'string' ? f.path : null;
                 const fp = this.normalizeDroppedPath(fpRaw);
-                const name = file.name || (fp && fp.split(/[\\\/]/).pop()) || 'untitled';
+                const name = f.name || (fp && fp.split(/[\\\/]/).pop()) || 'untitled';
                 entries.push({
                     fileName: name,
                     filePath: fp,
@@ -237,7 +365,7 @@ class TabManager {
         return this.openDropEntries(entries, groupId);
     }
 
-    isInternalTabDrag(dataTransfer) {
+    isInternalTabDrag(dataTransfer: DataTransfer) {
         try {
             const types = Array.isArray(dataTransfer.types)
                 ? dataTransfer.types
@@ -248,7 +376,7 @@ class TabManager {
         }
     }
 
-    async openDropEntries(entries, groupId) {
+    async openDropEntries(entries: { fileName: string; filePath: string | null; fileObject: File | null; base64: string | null }[], groupId: string) {
         if (!Array.isArray(entries) || entries.length === 0) {
             return false;
         }
@@ -261,7 +389,7 @@ class TabManager {
             const displayName = entry.fileName || (window.i18n ? window.i18n.t('panel.unknownFile') : '未知文件');
             try {
                 if (entry.fileObject && window.oicppApp?.openDroppedFile) {
-                    await window.oicppApp.openDroppedFile(entry.fileObject, {
+                    await window.oicppApp.openDroppedFile(entry.fileObject as { name?: string; path?: string; text?: () => Promise<string> }, {
                         groupId,
                         fileName: entry.fileName,
                         filePath: entry.filePath || null,
@@ -286,7 +414,7 @@ class TabManager {
                 }
 
                 if (filePath && window.electronAPI?.readFileContent) {
-                    const content = await window.electronAPI.readFileContent(filePath);
+                    const content = await window.electronAPI?.readFileContent(filePath);
                     if (typeof content === 'string') {
                         await this.openFile(entry.fileName, content, false, {
                             filePath,
@@ -316,13 +444,13 @@ class TabManager {
         return opened;
     }
 
-    showDropError(displayName, error) {
+    showDropError(displayName: string, error: unknown) {
         if (!window.dialogManager?.showError) {
             return;
         }
         const name = displayName || (window.i18n ? window.i18n.t('panel.unknownFile') : '未知文件');
-        const message = error?.message || String(error || (window.i18n ? window.i18n.t('panel.unknownError') : '未知错误'));
-        window.dialogManager.showError((window.i18n ? window.i18n.t('panel.cannotOpenFile', {name, message}) : `无法打开 ${name}\n${message}`));
+        const message = (error as { message?: string } | null | undefined)?.message || String(error || (window.i18n ? window.i18n.t('panel.unknownError') : '未知错误'));
+        window.dialogManager?.showError((window.i18n ? window.i18n.t('panel.cannotOpenFile', {name, message}) : `无法打开 ${name}\n${message}`));
     }
 
     ensureSplitOverlay() {
@@ -335,7 +463,7 @@ class TabManager {
         }
         const overlay = document.createElement('div');
         overlay.className = 'split-drop-overlay';
-        const onDragOver = (event) => {
+        const onDragOver = (event: DragEvent) => {
             if (!this.draggedTabInfo) {
                 return;
             }
@@ -344,12 +472,12 @@ class TabManager {
                 event.dataTransfer.dropEffect = 'move';
             }
         };
-        const onDragLeave = (event) => {
-            if (event.relatedTarget && overlay.contains(event.relatedTarget)) {
+        const onDragLeave = (event: DragEvent) => {
+            if (event.relatedTarget && overlay.contains(event.relatedTarget as Node)) {
                 return;
             }
         };
-        const onDrop = (event) => {
+        const onDrop = (event: DragEvent) => {
             if (!this.draggedTabInfo) {
                 return;
             }
@@ -370,24 +498,27 @@ class TabManager {
         this.splitOverlay = overlay;
     }
 
-    showSplitOverlay(sourceGroupId) {
+    showSplitOverlay(sourceGroupId: string) {
         if (!this.splitOverlay) return;
         const groupId = sourceGroupId || this.activeGroupId || '';
         if (!this.canSplitGroup(groupId)) {
             this.hideSplitOverlay();
             return;
         }
-        this.splitOverlay.dataset.sourceGroupId = groupId;
+        (this.splitOverlay.dataset).sourceGroupId = groupId;
         this.splitOverlay.classList.add('visible');
     }
 
     hideSplitOverlay() {
         if (!this.splitOverlay) return;
         this.splitOverlay.classList.remove('visible');
-        delete this.splitOverlay.dataset.sourceGroupId;
+        const ds = this.splitOverlay.dataset;
+        if (ds) {
+            delete ds.sourceGroupId;
+        }
     }
 
-    getGroupTabCount(groupId) {
+    getGroupTabCount(groupId: string) {
         if (!groupId) {
             return 0;
         }
@@ -404,16 +535,16 @@ class TabManager {
         return 0;
     }
 
-    canSplitGroup(groupId) {
+    canSplitGroup(groupId: string) {
         return this.getGroupTabCount(groupId) > 1;
     }
 
-    bindTabBarEvents(tabBar) {
+    bindTabBarEvents(tabBar: HTMLElement) {
         if (!tabBar || tabBar._tabBarEventsBound) {
             return;
         }
-        const groupId = tabBar.dataset.groupId || tabBar.closest('.editor-group')?.dataset.groupId || this.activeGroupId || 'group-1';
-        tabBar.dataset.groupId = groupId;
+        const groupId = tabBar.dataset?.groupId || tabBar.closest('.editor-group')?.dataset?.groupId || this.activeGroupId || 'group-1';
+        (tabBar.dataset).groupId = groupId;
         this.ensureTabBarDragHandlers(tabBar);
         if (!tabBar._horizontalWheelHandlerBound) {
             tabBar.addEventListener('wheel', (event) => {
@@ -437,7 +568,7 @@ class TabManager {
         tabBar._tabBarEventsBound = true;
     }
 
-    ensureTabBarDragHandlers(tabBar) {
+    ensureTabBarDragHandlers(tabBar: HTMLElement) {
         if (!tabBar || tabBar._dragHandlersBound) {
             return;
         }
@@ -461,7 +592,7 @@ class TabManager {
                 const y = e.clientY;
 
                 if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) {
-                    if (!tabBar.contains(e.relatedTarget)) {
+                    if (!tabBar.contains(e.relatedTarget as Node | null)) {
                     }
                 }
             }
@@ -470,13 +601,15 @@ class TabManager {
         tabBar._dragHandlersBound = true;
     }
 
-    handleTabBarDragOver(e, tabBar) {
+    handleTabBarDragOver(e: DragEvent, tabBar: HTMLElement) {
         if (!this.draggedTab || !this.draggedTabInfo) {
             return;
         }
         e.preventDefault();
         e.stopPropagation();
-        e.dataTransfer.dropEffect = 'move';
+        if (e.dataTransfer) {
+            e.dataTransfer.dropEffect = 'move';
+        }
 
         const afterElement = this.getDragAfterElement(tabBar, e.clientX);
 
@@ -513,7 +646,7 @@ class TabManager {
         }
 
         const dropInfo = this.getDropTargetInfo(tabBar, e);
-        const targetGroupId = tabBar.dataset.groupId || this.activeGroupId || 'group-1';
+        const targetGroupId = tabBar.dataset?.groupId || this.activeGroupId || 'group-1';
         this.lastTabDropInfo = {
             tabBar,
             targetGroupId,
@@ -522,14 +655,14 @@ class TabManager {
         };
     }
 
-    handleTabBarDrop(e, tabBar) {
+    handleTabBarDrop(e: DragEvent, tabBar: HTMLElement) {
         if (!this.draggedTabInfo) {
             return;
         }
         e.preventDefault();
         e.stopPropagation();
 
-        const targetGroupId = tabBar.dataset.groupId || this.activeGroupId || 'group-1';
+        const targetGroupId = tabBar.dataset?.groupId || this.activeGroupId || 'group-1';
         const { targetIndex, beforeElement } = this.getDropTargetInfo(tabBar, e);
         const applied = this.applyTabDrop({
             tabBar,
@@ -545,7 +678,17 @@ class TabManager {
         this.cleanupTabDrag();
     }
 
-    applyTabDrop({ tabBar, targetGroupId, targetIndex, beforeElement }) {
+    applyTabDrop({
+        tabBar,
+        targetGroupId,
+        targetIndex,
+        beforeElement
+    }: {
+        tabBar?: HTMLElement;
+        targetGroupId: string;
+        targetIndex?: number;
+        beforeElement?: HTMLElement | null;
+    }) {
         if (!this.draggedTabInfo || !tabBar) {
             return false;
         }
@@ -569,7 +712,7 @@ class TabManager {
         return true;
     }
 
-    cleanupTabDrag(tabElement = null) {
+    cleanupTabDrag(tabElement: HTMLElement | null = null) {
         const tab = tabElement || this.draggedTab;
         if (tab) {
             tab.classList.remove('dragging');
@@ -588,12 +731,12 @@ class TabManager {
         this.lastTabDropInfo = null;
     }
 
-    getPlaceholderIndex(tabBar) {
+    getPlaceholderIndex(tabBar: HTMLElement) {
         if (!tabBar || !this.placeholder) {
             return null;
         }
         let index = 0;
-        for (const child of tabBar.children) {
+        for (const child of Array.from(tabBar.children || [])) {
             if (child === this.placeholder) {
                 return index;
             }
@@ -604,8 +747,8 @@ class TabManager {
         return null;
     }
 
-    getDropTargetInfo(tabBar, event = null) {
-        const allTabs = Array.from(tabBar.querySelectorAll('.tab'));
+    getDropTargetInfo(tabBar: HTMLElement, event: DragEvent | null = null) {
+        const allTabs = Array.from(tabBar.querySelectorAll('.tab') || []) as HTMLElement[];
         const draggedTab = this.draggedTab;
         const otherTabs = draggedTab ? allTabs.filter((tab) => tab !== draggedTab) : allTabs.slice();
 
@@ -628,27 +771,28 @@ class TabManager {
         if (targetIndex < 0) targetIndex = 0;
         if (targetIndex > otherTabs.length) targetIndex = otherTabs.length;
 
-        const beforeElement = otherTabs[targetIndex] || null;
+        const beforeElement = otherTabs[targetIndex] as HTMLElement | null;
         return { targetIndex, beforeElement };
     }
 
-    reorderTabWithinGroup(tabBar, targetIndex, beforeElement = null) {
+    reorderTabWithinGroup(tabBar: HTMLElement, targetIndex: number, beforeElement: HTMLElement | null = null) {
         if (!this.draggedTab) {
             return;
         }
 
-        let referenceNode = null;
+        let referenceNode: Node | null = null;
         if (beforeElement && beforeElement.parentNode === tabBar) {
-            referenceNode = beforeElement;
+            referenceNode = beforeElement as Node;
         } else if (this.placeholder && this.placeholder.parentNode === tabBar) {
-            referenceNode = this.placeholder;
+            referenceNode = this.placeholder as Node;
         } else if (typeof targetIndex === 'number') {
             const otherTabs = Array.from(tabBar.querySelectorAll('.tab')).filter((tab) => tab !== this.draggedTab);
-            referenceNode = otherTabs[targetIndex] || null;
+            referenceNode = (otherTabs[targetIndex] || null) as Node | null;
         }
 
-        if (referenceNode === this.draggedTab) {
-            referenceNode = this.draggedTab.nextSibling;
+        const draggedTab = this.draggedTab;
+        if (referenceNode === draggedTab) {
+            referenceNode = (draggedTab?.nextSibling || null) as Node | null;
         }
 
         if (referenceNode) {
@@ -657,19 +801,21 @@ class TabManager {
             tabBar.appendChild(this.draggedTab);
         }
 
-        const groupId = tabBar.dataset.groupId;
-        const uniqueKey = this.draggedTab.dataset.uniqueKey;
+        const groupId = tabBar.dataset?.groupId || '';
+        const uniqueKey = this.draggedTab?.dataset?.uniqueKey;
         if (uniqueKey) {
             const tabData = this.tabs.get(uniqueKey);
             if (tabData) {
                 tabData.groupId = groupId;
             }
         }
-        this.draggedTab.dataset.groupId = groupId;
+        if (this.draggedTab) {
+            (this.draggedTab.dataset).groupId = groupId;
+        }
         this.syncGroupTabs(groupId);
     }
 
-    moveTabToGroup(uniqueKey, targetGroupId, dropIndex = null, beforeElement = null) {
+    moveTabToGroup(uniqueKey: string, targetGroupId: string, dropIndex: number | null = null, beforeElement: HTMLElement | null = null) {
         if (!uniqueKey) {
             return;
         }
@@ -679,7 +825,7 @@ class TabManager {
         }
 
         const sourceGroupId = tabData.groupId;
-        let fallbackKey = null;
+        let fallbackKey: string | null = null;
         if (sourceGroupId) {
             fallbackKey = this.getFallbackTabKeyWithinGroup(sourceGroupId, uniqueKey);
             const sourceGroup = this.groups.get(sourceGroupId);
@@ -697,10 +843,10 @@ class TabManager {
             return;
         }
 
-        let targetGroup = this.groups.get(targetGroupId);
+        let targetGroup: GroupData | null | undefined = this.groups.get(targetGroupId);
         if (!targetGroup) {
             targetGroup = this.createGroup({ afterGroupId: sourceGroupId });
-            targetGroupId = targetGroup?.id;
+            targetGroupId = targetGroup?.id || targetGroupId;
         }
         if (!targetGroup || !targetGroup.tabBar) {
             return;
@@ -708,19 +854,19 @@ class TabManager {
 
         const tabElement = tabData.element;
         if (tabElement) {
-            tabElement.dataset.groupId = targetGroupId;
-            let referenceNode = null;
+            (tabElement.dataset).groupId = targetGroupId;
+            let referenceNode: Node | null = null;
             if (beforeElement && beforeElement.parentNode === targetGroup.tabBar) {
-                referenceNode = beforeElement;
+                referenceNode = beforeElement as Node;
             } else if (this.placeholder && this.placeholder.parentNode === targetGroup.tabBar) {
-                referenceNode = this.placeholder;
+                referenceNode = this.placeholder as Node;
             } else if (dropIndex != null && dropIndex >= 0) {
                 const targetTabs = Array.from(targetGroup.tabBar.querySelectorAll('.tab')).filter((tab) => tab !== tabElement);
-                referenceNode = targetTabs[dropIndex] || null;
+                referenceNode = (targetTabs[dropIndex] || null) as Node | null;
             }
 
             if (referenceNode === tabElement) {
-                referenceNode = tabElement.nextSibling;
+                referenceNode = (tabElement?.nextSibling || null) as Node | null;
             }
 
             if (referenceNode) {
@@ -746,7 +892,7 @@ class TabManager {
             const targetArea = newGroup?.editorArea;
             if (targetArea) {
                 targetArea.appendChild(tabData.viewerContainer);
-                tabData.viewerContainer.dataset.groupId = targetGroupId;
+                (tabData.viewerContainer.dataset).groupId = targetGroupId;
                 tabData.viewerContainer.style.display = 'none';
             }
         } else if (tabData.viewType === 'markdown-preview' && tabData.previewContainer) {
@@ -754,18 +900,18 @@ class TabManager {
             const targetArea = newGroup?.editorArea;
             if (targetArea) {
                 targetArea.appendChild(tabData.previewContainer);
-                tabData.previewContainer.dataset.groupId = targetGroupId;
+                (tabData.previewContainer.dataset).groupId = targetGroupId;
                 tabData.previewContainer.style.display = 'none';
             }
         } else if (tabData.viewType === 'browser') {
             const newGroup = this.groups.get(targetGroupId);
             const targetArea = newGroup?.editorArea;
             if (targetArea && window.browserManager) {
-                const container = window.browserManager.moveContainerToGroup(uniqueKey, targetGroupId);
+                const container = window.browserManager?.moveContainerToGroup(uniqueKey, targetGroupId);
                 if (container) {
                     // appendChild 会自动从旧父节点移除，保留 iframe 内容
                     targetArea.appendChild(container);
-                    container.style.display = 'none';
+                    (container as HTMLElement).style.display = 'none';
                 }
             }
         } else if (this.monacoEditorManager && tabData.tabId) {
@@ -782,7 +928,7 @@ class TabManager {
         this.activateTabByUniqueKey(uniqueKey).catch(logError);
     }
 
-    syncGroupTabs(groupId) {
+    syncGroupTabs(groupId: string) {
         const group = this.groups.get(groupId);
         if (!group || !group.tabBar) {
             return;
@@ -790,11 +936,11 @@ class TabManager {
         const newMap = new Map();
         const tabElements = group.tabBar.querySelectorAll('.tab');
         tabElements.forEach((tabElement) => {
-            const key = tabElement.dataset.uniqueKey;
+            const key = tabElement.dataset?.uniqueKey;
             if (!key) return;
             const tabData = this.tabs.get(key);
             if (tabData) {
-                tabData.element = tabElement;
+                tabData.element = tabElement as HTMLElement;
                 tabData.groupId = groupId;
                 newMap.set(key, tabData);
             }
@@ -805,7 +951,7 @@ class TabManager {
     }
 
     updateGlobalTabOrder() {
-        const orderedNames = [];
+        const orderedNames: string[] = [];
         if (Array.isArray(this.groupOrder)) {
             this.groupOrder.forEach((groupId) => {
                 const group = this.groups.get(groupId);
@@ -823,7 +969,7 @@ class TabManager {
         this.tabOrder = orderedNames;
     }
 
-    getFallbackTabKeyWithinGroup(groupId, removedKey = null) {
+    getFallbackTabKeyWithinGroup(groupId: string, removedKey: string | null = null) {
         const group = this.groups.get(groupId);
         if (!group?.tabBar) {
             return null;
@@ -833,29 +979,29 @@ class TabManager {
             return null;
         }
         if (removedKey) {
-            const removedIndex = tabs.findIndex((tab) => tab.dataset.uniqueKey === removedKey);
+            const removedIndex = tabs.findIndex((tab) => (tab.dataset).uniqueKey === removedKey);
             if (removedIndex !== -1) {
                 const right = tabs[removedIndex + 1];
-                if (right?.dataset.uniqueKey && right.dataset.uniqueKey !== removedKey) {
-                    return right.dataset.uniqueKey;
+                if (right?.dataset?.uniqueKey && right.dataset?.uniqueKey !== removedKey) {
+                    return right.dataset?.uniqueKey || null;
                 }
                 const left = tabs[removedIndex - 1];
-                if (left?.dataset.uniqueKey && left.dataset.uniqueKey !== removedKey) {
-                    return left.dataset.uniqueKey;
+                if (left?.dataset?.uniqueKey && left.dataset?.uniqueKey !== removedKey) {
+                    return left.dataset?.uniqueKey || null;
                 }
             }
         }
         const first = tabs[0];
-        if (first?.dataset.uniqueKey && first.dataset.uniqueKey !== removedKey) {
-            return first.dataset.uniqueKey;
+        if (first?.dataset?.uniqueKey && first.dataset?.uniqueKey !== removedKey) {
+            return first.dataset?.uniqueKey || null;
         }
-        if (tabs[1]?.dataset.uniqueKey && tabs[1].dataset.uniqueKey !== removedKey) {
-            return tabs[1].dataset.uniqueKey;
+        if (tabs[1]?.dataset?.uniqueKey && tabs[1].dataset?.uniqueKey !== removedKey) {
+            return tabs[1].dataset?.uniqueKey || null;
         }
         return null;
     }
 
-    ensureGroupHasActiveTab(groupId, options = {}) {
+    ensureGroupHasActiveTab(groupId: string, options: { preferredUniqueKey?: string | null; triggerEditor?: boolean } = {}) {
         const group = this.groups.get(groupId);
         if (!group?.tabBar) {
             return;
@@ -869,14 +1015,14 @@ class TabManager {
             return;
         }
 
-        let candidateKey = null;
+        let candidateKey: string | null = null;
         if (preferredUniqueKey && group.tabs.has(preferredUniqueKey)) {
             candidateKey = preferredUniqueKey;
         } else if (group.activeTabKey && group.tabs.has(group.activeTabKey)) {
             candidateKey = group.activeTabKey;
         } else {
             const firstTab = group.tabBar.querySelector('.tab');
-            candidateKey = firstTab?.dataset.uniqueKey || Array.from(group.tabs.keys())[0];
+            candidateKey = firstTab?.dataset?.uniqueKey || Array.from(group.tabs.keys())[0] || null;
         }
 
         if (!candidateKey) {
@@ -887,7 +1033,7 @@ class TabManager {
 
         group.activeTabKey = candidateKey;
         group.tabBar.querySelectorAll('.tab').forEach((tab) => {
-            tab.classList.toggle('active', tab.dataset.uniqueKey === candidateKey);
+            tab.classList.toggle('active', (tab.dataset).uniqueKey === candidateKey);
         });
 
         if (!triggerEditor) {
@@ -913,10 +1059,10 @@ class TabManager {
         }
     }
 
-    handleSplitDrop(uniqueKey, sourceGroupId) {
+    handleSplitDrop(uniqueKey: string, sourceGroupId: string) {
         const tabKey = uniqueKey || this.draggedTabInfo?.uniqueKey;
         if (!tabKey) return;
-        const sourceGroup = this.groups.get(sourceGroupId) || this.groups.get(this.activeGroupId);
+        const sourceGroup = this.groups.get(sourceGroupId) || this.groups.get(this.activeGroupId || '');
         if (!sourceGroup) return;
         if (!this.canSplitGroup(sourceGroup.id)) {
             return;
@@ -946,32 +1092,32 @@ class TabManager {
         return true;
     }
 
-    createGroup({ afterGroupId = null, size = 1 } = {}) {
+    createGroup({ afterGroupId = null, size = 1 }: { afterGroupId?: string | null; size?: number } = {}) {
         if (!this.editorGroupsElement) {
             return null;
         }
         const groupId = `group-${++this.groupCounter}`;
         const groupElement = document.createElement('div');
         groupElement.className = 'editor-group';
-        groupElement.dataset.groupId = groupId;
+        (groupElement.dataset).groupId = groupId;
 
         const tabBar = document.createElement('div');
         tabBar.className = 'tab-bar';
-        tabBar.dataset.groupId = groupId;
+        (tabBar.dataset).groupId = groupId;
 
         const editorArea = document.createElement('div');
         editorArea.className = 'editor-area';
-        editorArea.dataset.groupId = groupId;
+        (editorArea.dataset).groupId = groupId;
 
         groupElement.appendChild(tabBar);
         groupElement.appendChild(editorArea);
 
         this.bindEditorAreaDnD(editorArea);
 
-        if (afterGroupId && this.groups.has(afterGroupId)) {
+            if (afterGroupId && this.groups.has(afterGroupId)) {
             const afterGroup = this.groups.get(afterGroupId);
             if (afterGroup?.element?.parentNode === this.editorGroupsElement) {
-                this.editorGroupsElement.insertBefore(groupElement, afterGroup.element.nextSibling);
+                this.editorGroupsElement.insertBefore(groupElement, afterGroup.element.nextSibling as Node | null);
             } else {
                 this.editorGroupsElement.appendChild(groupElement);
             }
@@ -982,7 +1128,7 @@ class TabManager {
             this.groupOrder.push(groupId);
         }
 
-        const groupData = {
+        const groupData: GroupData = {
             id: groupId,
             element: groupElement,
             tabBar,
@@ -1022,7 +1168,7 @@ class TabManager {
         });
     }
 
-    handleGroupBecameEmpty(groupId) {
+    handleGroupBecameEmpty(groupId: string) {
         const group = this.groups.get(groupId);
         if (!group) {
             return;
@@ -1038,7 +1184,7 @@ class TabManager {
         const wasActiveGroup = this.activeGroupId === groupId;
 
         if (group.element && group.element.parentNode === this.editorGroupsElement) {
-            this.editorGroupsElement.removeChild(group.element);
+            this.editorGroupsElement?.removeChild(group.element);
         }
         this.groups.delete(groupId);
         this.groupOrder = this.groupOrder.filter((id) => id !== groupId);
@@ -1049,7 +1195,7 @@ class TabManager {
 
         if (wasActiveGroup) {
             this.activeGroupId = this.groupOrder[0] || null;
-            const firstGroup = this.groups.get(this.activeGroupId);
+            const firstGroup = this.groups.get(this.activeGroupId || '');
             if (firstGroup && firstGroup.activeTabKey) {
                 this.activeTabKey = firstGroup.activeTabKey;
                 this.activeTab = this.tabs.get(firstGroup.activeTabKey)?.fileName || null;
@@ -1076,7 +1222,7 @@ class TabManager {
     refreshGroupResizers() {
         if (!this.editorGroupsElement) return;
         const oldResizers = Array.from(this.editorGroupsElement.querySelectorAll('.editor-group-resizer'));
-        oldResizers.forEach(r => r.parentNode && r.parentNode.removeChild(r));
+        oldResizers.forEach(r => r.parentNode && r.parentNode.removeChild(r as Node));
 
         if (!this.groupOrder || this.groupOrder.length <= 1) return;
 
@@ -1089,21 +1235,21 @@ class TabManager {
 
             const resizer = document.createElement('div');
             resizer.className = 'editor-group-resizer';
-            resizer.dataset.leftGroupId = leftId;
-            resizer.dataset.rightGroupId = rightId;
+            (resizer.dataset).leftGroupId = leftId;
+            (resizer.dataset).rightGroupId = rightId;
             this.bindResizerEvents(resizer);
             this.editorGroupsElement.insertBefore(resizer, rightGroup.element);
         }
     }
 
-    bindResizerEvents(resizer) {
+    bindResizerEvents(resizer: HTMLElement) {
         if (!resizer || resizer._bound) return;
-        const onMouseDown = (e) => {
+        const onMouseDown = (e: MouseEvent) => {
             try {
                 e.preventDefault();
                 e.stopPropagation();
-                const leftId = resizer.dataset.leftGroupId;
-                const rightId = resizer.dataset.rightGroupId;
+                const leftId = resizer.dataset?.leftGroupId as string;
+                const rightId = resizer.dataset?.rightGroupId as string;
                 const leftGroup = this.groups.get(leftId);
                 const rightGroup = this.groups.get(rightId);
                 if (!leftGroup?.element || !rightGroup?.element) return;
@@ -1119,7 +1265,7 @@ class TabManager {
                 const rightSize0 = rightGroup.size || 1;
                 const sumSize0 = leftSize0 + rightSize0;
 
-                const onMouseMove = (ev) => {
+                const onMouseMove = (ev: MouseEvent) => {
                     let delta = ev.clientX - startX;
                     let newLeft = leftStart + delta;
                     let newRight = rightStart - delta;
@@ -1159,7 +1305,7 @@ class TabManager {
         resizer._bound = true;
     }
 
-    findUniqueKeyByFileName(fileName) {
+    findUniqueKeyByFileName(fileName: string) {
         for (const [uniqueKey, tabData] of this.tabs.entries()) {
             if (tabData.fileName === fileName) {
                 return uniqueKey;
@@ -1168,8 +1314,8 @@ class TabManager {
         return null;
     }
 
-    getTabByFileName(fileName) {
-        const matchingTabs = [];
+    getTabByFileName(fileName: string) {
+        const matchingTabs: { uniqueKey: string; tabData: TabData }[] = [];
         for (const [uniqueKey, tabData] of this.tabs) {
             if (tabData.fileName === fileName) {
                 matchingTabs.push({ uniqueKey, tabData });
@@ -1192,10 +1338,10 @@ class TabManager {
             }
         }
 
-        if (window.sidebarManager && window.sidebarManager.panels && window.sidebarManager.panels.files) {
-            const fileExplorer = window.sidebarManager.panels.files;
-            if (fileExplorer.selectedFile && fileExplorer.selectedFile.name === fileName) {
-                const contextPath = fileExplorer.selectedFile.path;
+        if (window.sidebarManager && window.sidebarManager?.panels && window.sidebarManager?.panels.files) {
+            const fileExplorer = window.sidebarManager?.panels.files as { selectedFile?: { name?: string; path?: string } | null } | undefined;
+            if (fileExplorer?.selectedFile?.name === fileName) {
+                const contextPath = fileExplorer.selectedFile?.path;
                 const contextMatch = matchingTabs.find(item => item.uniqueKey === contextPath);
                 if (contextMatch) {
                     return contextMatch.tabData;
@@ -1213,7 +1359,7 @@ class TabManager {
         return matchingTabs[0].tabData;
     }
 
-    async activateTabByUniqueKey(uniqueKey) {
+    async activateTabByUniqueKey(uniqueKey: string) {
         const tabData = this.tabs.get(uniqueKey);
         if (!tabData) {
             logError('未找到uniqueKey对应的标签页:', uniqueKey);
@@ -1231,7 +1377,7 @@ class TabManager {
             if (tabData.element && tabData.element.parentNode === group.tabBar) {
                 tabData.element.classList.add('active');
             } else {
-                const targetTab = group.tabBar.querySelector(`[data-unique-key="${uniqueKey}"]`);
+                const targetTab = group.tabBar.querySelector(`[data-unique-key="${uniqueKey}"]`) as HTMLElement | null;
                 if (targetTab) {
                     targetTab.classList.add('active');
                     tabData.element = targetTab;
@@ -1258,7 +1404,7 @@ class TabManager {
         if (tabData.viewType === 'wysiwyg') {
             tabData.viewType = 'code';
             if (tabData.element) {
-                tabData.element.dataset.viewType = 'code';
+                (tabData.element.dataset).viewType = 'code';
             }
         }
 
@@ -1271,12 +1417,12 @@ class TabManager {
                     filePath: tabData.filePath,
                     fileName: tabData.fileName
                 });
-                tabData.viewerFrame = tabData.viewerContainer?.querySelector('.pdf-viewer-frame') || null;
-            } else if (tabData.viewerContainer.dataset.groupId !== tabData.groupId) {
+                tabData.viewerFrame = tabData.viewerContainer?.querySelector('.pdf-viewer-frame') as HTMLIFrameElement | null || null;
+            } else if (tabData.viewerContainer.dataset?.groupId !== tabData.groupId) {
                 const targetGroup = this.groups.get(tabData.groupId);
                 if (targetGroup?.editorArea) {
                     targetGroup.editorArea.appendChild(tabData.viewerContainer);
-                    tabData.viewerContainer.dataset.groupId = tabData.groupId;
+                    (tabData.viewerContainer.dataset).groupId = tabData.groupId;
                 }
             }
             if (tabData.viewerContainer) {
@@ -1296,15 +1442,15 @@ class TabManager {
             if (!tabData.previewContainer || !tabData.previewContainer.parentElement) {
                 tabData.previewContainer = this.createMarkdownPreviewContainer({
                     groupId: tabData.groupId,
-                    tabId: tabData.tabId,
+                    tabId: tabData.tabId || '',
                     content: tabData.content,
                     filePath: tabData.filePath
                 });
-            } else if (tabData.previewContainer.dataset.groupId !== tabData.groupId) {
+            } else if (tabData.previewContainer.dataset?.groupId !== tabData.groupId) {
                 const targetGroup = this.groups.get(tabData.groupId);
                 if (targetGroup?.editorArea) {
                     targetGroup.editorArea.appendChild(tabData.previewContainer);
-                    tabData.previewContainer.dataset.groupId = tabData.groupId;
+                    (tabData.previewContainer.dataset).groupId = tabData.groupId;
                 }
             }
             if (tabData.previewContainer) {
@@ -1323,32 +1469,32 @@ class TabManager {
                 return;
             }
             const targetGroup = this.groups.get(tabData.groupId);
-            const state = window.browserManager.getBrowserState(uniqueKey);
-            let container = state?.container;
+            const state = window.browserManager?.getBrowserState(uniqueKey) as { container?: HTMLElement } | undefined;
+            let container: HTMLElement | undefined = state?.container;
             if (!container) {
                 // 创建新的浏览器容器
-                container = window.browserManager.getOrCreateContainer({
+                container = window.browserManager?.getOrCreateContainer({
                     groupId: tabData.groupId,
                     uniqueKey,
                     url: tabData.browserUrl || 'about:blank'
-                });
+                }) as HTMLElement;
                 if (targetGroup?.editorArea) {
                     targetGroup.editorArea.appendChild(container);
                 }
-            } else if (container.dataset.groupId !== tabData.groupId) {
-                container.dataset.groupId = tabData.groupId;
+            } else if (container.dataset?.groupId !== tabData.groupId) {
+                (container.dataset).groupId = tabData.groupId;
                 if (targetGroup?.editorArea && container.parentNode !== targetGroup.editorArea) {
                     targetGroup.editorArea.appendChild(container);
                 }
             }
-            window.browserManager.showBrowserContainer(uniqueKey);
-            window.browserManager.focusBrowserTab(uniqueKey);
+            window.browserManager?.showBrowserContainer(uniqueKey);
+            window.browserManager?.focusBrowserTab(uniqueKey);
             if (this.monacoEditorManager) {
                 this.monacoEditorManager.groupActiveTab.set(tabData.groupId, null);
             }
         } else if (tabData.viewType === 'diff' && this.monacoEditorManager) {
             this.hideGroupViewContainers(tabData.groupId);
-            await this.monacoEditorManager.showDiffEditor(tabData.tabId, {
+            await this.monacoEditorManager.showDiffEditor(tabData.tabId || '', {
                 groupId: tabData.groupId,
                 ...(tabData.diffMeta || {}),
                 label: tabData.fileName
@@ -1383,10 +1529,10 @@ class TabManager {
 
         if (window.sidebarManager) {
             try {
-                if (typeof window.sidebarManager.showForEditor === 'function') {
-                    window.sidebarManager.showForEditor();
-                } else if (typeof window.sidebarManager.enableResize === 'function') {
-                    window.sidebarManager.enableResize();
+                if (typeof window.sidebarManager?.showForEditor === 'function') {
+                    window.sidebarManager?.showForEditor();
+                } else if (typeof window.sidebarManager?.enableResize === 'function') {
+                    window.sidebarManager?.enableResize();
                 }
             } catch (e) {
                 logWarn('恢复侧边栏状态失败:', e);
@@ -1399,7 +1545,7 @@ class TabManager {
         }
     }
 
-    closeTabByUniqueKey(uniqueKey, options = {}) {
+    closeTabByUniqueKey(uniqueKey: string, options: Record<string, unknown> = {}) {
         const tabData = this.tabs.get(uniqueKey);
         if (!tabData) {
             logError('标签页不存在 (uniqueKey):', uniqueKey);
@@ -1411,21 +1557,21 @@ class TabManager {
         });
     }
 
-    setTabElementUniqueKey(tabElement, uniqueKey) {
+    setTabElementUniqueKey(tabElement: HTMLElement, uniqueKey: string) {
         if (tabElement) {
-            tabElement.dataset.uniqueKey = uniqueKey;
+            (tabElement.dataset).uniqueKey = uniqueKey;
         }
     }
 
-    attachTabEventHandlers(tabElement) {
+    attachTabEventHandlers(tabElement: HTMLElement) {
         if (!tabElement || tabElement._tabEventsBound) {
             return;
         }
 
-        const getUniqueKey = () => tabElement.dataset.uniqueKey;
+        const getUniqueKey = () => tabElement.dataset?.uniqueKey;
 
         tabElement.addEventListener('click', (e) => {
-            if (e.target.classList.contains('tab-close')) {
+            if (e.target?.classList?.contains('tab-close')) {
                 return;
             }
             const uniqueKey = getUniqueKey();
@@ -1494,21 +1640,21 @@ class TabManager {
 
     tryGetEditorManagerReference() {
         if (window.editorManager) {
-            this.monacoEditorManager = window.editorManager;
+            this.monacoEditorManager = window.editorManager as EditorManagerLike;
             logInfo('TabManager: 从全局变量获取到编辑器管理器引用');
             this.registerGroupsWithEditorManager();
             return true;
         }
 
-        if (window.oicppApp && window.oicppApp.editorManager) {
-            this.monacoEditorManager = window.oicppApp.editorManager;
+        if (window.oicppApp && window.oicppApp?.editorManager) {
+            this.monacoEditorManager = window.oicppApp?.editorManager as EditorManagerLike;
             logInfo('TabManager: 从oicppApp获取到编辑器管理器引用');
             this.registerGroupsWithEditorManager();
             return true;
         }
 
         if (window.app && window.app.editorManager) {
-            this.monacoEditorManager = window.app.editorManager;
+            this.monacoEditorManager = window.app?.editorManager as EditorManagerLike;
             logInfo('TabManager: 从app获取到编辑器管理器引用');
             this.registerGroupsWithEditorManager();
             return true;
@@ -1531,10 +1677,11 @@ class TabManager {
         if (this._fileWatchListenerBound) {
             return;
         }
-        if (window.electronAPI?.onExternalFileChange) {
+        const ea = window.electronAPI;
+        if (ea?.onExternalFileChange) {
             try {
-                const unsubscribe = window.electronAPI.onExternalFileChange((payload) => {
-                    this.handleExternalFileChange(payload);
+                const unsubscribe = ea.onExternalFileChange((payload) => {
+                    this.handleExternalFileChange(payload as Record<string, unknown>);
                 });
                 if (typeof unsubscribe === 'function') {
                     this._externalFileChangeUnsubscribe = unsubscribe;
@@ -1558,7 +1705,7 @@ class TabManager {
         }
     }
 
-    normalizeWatchKey(filePath) {
+    normalizeWatchKey(filePath: string | null) {
         if (!filePath || typeof filePath !== 'string') {
             return '';
         }
@@ -1569,16 +1716,16 @@ class TabManager {
         return normalized;
     }
 
-    async registerFileWatchForTab(tabData) {
+    async registerFileWatchForTab(tabData: TabData) {
         try {
             if (!tabData || tabData.viewType === 'pdf') {
                 return;
             }
             const filePath = tabData.filePath;
             const tabId = tabData.tabId;
-            const isCloudPath = (p) => {
-                if (window.oicppApp && typeof window.oicppApp.isCloudFilePath === 'function') {
-                    return window.oicppApp.isCloudFilePath(p);
+            const isCloudPath = (p: string) => {
+                if (window.oicppApp && typeof window.oicppApp?.isCloudFilePath === 'function') {
+                    return window.oicppApp?.isCloudFilePath(p);
                 }
                 return typeof p === 'string' && /^cloud:/i.test(p);
             };
@@ -1595,10 +1742,10 @@ class TabManager {
 
             let entry = this._watchedFiles.get(key);
             if (!entry) {
-                entry = { path: filePath, tabs: new Set(), lastChangeType: null };
+                entry = { path: filePath, tabs: new Set<string>(), lastChangeType: null };
                 this._watchedFiles.set(key, entry);
                 try {
-                    const result = await window.electronAPI.watchFile(filePath);
+                    const result = (await window.electronAPI?.watchFile(filePath)) as { success?: boolean; error?: string };
                     if (result && result.success === false) {
                         this._watchedFiles.delete(key);
                         logWarn('TabManager: 主进程拒绝监听文件', { filePath, error: result.error });
@@ -1618,7 +1765,7 @@ class TabManager {
         }
     }
 
-    async unregisterFileWatchForTab(tabData) {
+    async unregisterFileWatchForTab(tabData: TabData) {
         try {
             if (!tabData) {
                 return;
@@ -1641,7 +1788,7 @@ class TabManager {
                 this._watchedFiles.delete(key);
                 if (window.electronAPI?.unwatchFile) {
                     try {
-                        await window.electronAPI.unwatchFile(entry.path);
+                        await window.electronAPI?.unwatchFile(entry.path);
                     } catch (error) {
                         logWarn('TabManager: 取消文件监听失败:', error);
                     }
@@ -1660,13 +1807,14 @@ class TabManager {
         this._watchedFiles.clear();
         if (window.electronAPI?.unwatchFile) {
             entries.forEach((entry) => {
-                if (!entry?.path) return;
-                window.electronAPI.unwatchFile(entry.path).catch(() => { });
+                const e = entry as { path?: string };
+                if (!e?.path) return;
+                window.electronAPI?.unwatchFile(e.path).catch(() => { });
             });
         }
     }
 
-    getTabDataByTabId(tabId) {
+    getTabDataByTabId(tabId: string) {
         if (!tabId) {
             return null;
         }
@@ -1678,7 +1826,7 @@ class TabManager {
         return null;
     }
 
-    handleTabFileWatchRebind(oldPath, newPath, tabData) {
+    handleTabFileWatchRebind(oldPath: string | null, newPath: string | null, tabData: TabData) {
         if (!tabData || tabData.viewType === 'pdf' || tabData.viewType === 'markdown-preview') {
             return;
         }
@@ -1688,11 +1836,11 @@ class TabManager {
                 if (oldKey) {
                     const oldEntry = this._watchedFiles.get(oldKey);
                     if (oldEntry) {
-                        oldEntry.tabs.delete(tabData.tabId);
+                        oldEntry.tabs.delete(tabData.tabId as string);
                         if (oldEntry.tabs.size === 0) {
                             this._watchedFiles.delete(oldKey);
                             if (window.electronAPI?.unwatchFile) {
-                                window.electronAPI.unwatchFile(oldEntry.path).catch(() => { });
+                                (window.electronAPI.unwatchFile as (path: string) => Promise<void>)(oldEntry.path).catch(() => { });
                             }
                         }
                     }
@@ -1708,9 +1856,9 @@ class TabManager {
         }
     }
 
-    handleExternalFileChange(payload = {}) {
+    handleExternalFileChange(payload: Record<string, unknown> = {}) {
         try {
-            const key = this.normalizeWatchKey(payload.filePath);
+            const key = this.normalizeWatchKey(typeof payload.filePath === 'string' ? payload.filePath : null);
             if (!key) {
                 return;
             }
@@ -1720,7 +1868,7 @@ class TabManager {
             }
 
             const tabIds = Array.from(entry.tabs);
-            const affectedTabs = [];
+            const affectedTabs: TabData[] = [];
             for (const tabId of tabIds) {
                 const tabData = this.getTabDataByTabId(tabId);
                 if (tabData) {
@@ -1734,14 +1882,14 @@ class TabManager {
                 if (entry.tabs.size === 0) {
                     this._watchedFiles.delete(key);
                     if (window.electronAPI?.unwatchFile) {
-                        window.electronAPI.unwatchFile(entry.path).catch(() => { });
+                        window.electronAPI?.unwatchFile(entry.path).catch(() => { });
                     }
                 }
                 return;
             }
 
-            const changeType = payload.changeType || 'modified';
-            const timestamp = payload.timestamp || Date.now();
+            const changeType = typeof payload.changeType === 'string' ? payload.changeType : 'modified';
+            const timestamp = typeof payload.timestamp === 'number' ? payload.timestamp : Date.now();
             entry.lastChangeType = changeType;
 
             affectedTabs.forEach((tabData) => {
@@ -1766,7 +1914,7 @@ class TabManager {
     triggerFileExplorerRefresh() {
         try {
             const sidebar = window.sidebarManager || null;
-            let fileExplorer = null;
+            let fileExplorer: unknown = null;
             if (sidebar?.getPanelManager) {
                 try {
                     fileExplorer = sidebar.getPanelManager('files') || null;
@@ -1781,15 +1929,18 @@ class TabManager {
             if (!fileExplorer && window.fileExplorer) {
                 fileExplorer = window.fileExplorer;
             }
-            if (fileExplorer?.refresh) {
-                fileExplorer.refresh();
+            if (fileExplorer && typeof fileExplorer === 'object') {
+                const fe = fileExplorer as { refresh?: () => void };
+                if (typeof fe.refresh === 'function') {
+                    fe.refresh();
+                }
             }
         } catch (error) {
             logWarn('TabManager: 刷新文件管理器失败:', error);
         }
     }
 
-    async maybePromptExternalReload(tabData, options = {}) {
+    async maybePromptExternalReload(tabData: TabData, options: { force?: boolean } = {}) {
         if (!tabData || tabData.viewType === 'pdf') {
             return;
         }
@@ -1835,7 +1986,7 @@ class TabManager {
         let shouldCloseTab = false;
         try {
             if (window.dialogManager?.showConfirmDialog) {
-                const result = await window.dialogManager.showConfirmDialog('外部修改检测', message);
+                const result = await window.dialogManager?.showConfirmDialog('外部修改检测', message);
                 if (shouldSuggestClose) {
                     shouldCloseTab = !!result;
                 } else {
@@ -1890,7 +2041,7 @@ class TabManager {
         this.refreshTabLabels();
     }
 
-    async reloadTabFromDisk(tabData) {
+    async reloadTabFromDisk(tabData: TabData) {
         if (!tabData || tabData.viewType === 'pdf' || !tabData.filePath) {
             return false;
         }
@@ -1898,21 +2049,21 @@ class TabManager {
             if (!window.electronAPI?.readFileContent) {
                 throw new Error('读文件接口不可用');
             }
-            const content = await window.electronAPI.readFileContent(tabData.filePath);
+            const content = await window.electronAPI?.readFileContent(tabData.filePath);
             const editorManager = this.monacoEditorManager || window.monacoEditorManager || window.editorManager;
-            let editor = null;
-            if (editorManager?.editors instanceof Map && tabData.tabId) {
-                editor = editorManager.editors.get(tabData.tabId) || null;
+            let editor: MonacoEditorApi | null = null;
+            if (editorManager && 'editors' in editorManager && editorManager.editors instanceof Map && tabData.tabId) {
+                editor = editorManager.editors.get(tabData.tabId) as MonacoEditorApi | null;
             }
             if (!editor && editorManager?.currentEditor) {
                 const currentPath = editorManager.currentEditor.getFilePath ? editorManager.currentEditor.getFilePath() : editorManager.currentEditor.filePath;
-                if (this.normalizeWatchKey(currentPath) === this.normalizeWatchKey(tabData.filePath)) {
-                    editor = editorManager.currentEditor;
+                if (this.normalizeWatchKey(currentPath || null) === this.normalizeWatchKey(tabData.filePath)) {
+                    editor = editorManager.currentEditor as unknown as MonacoEditorApi | null;
                 }
             }
 
             if (editor && editor.getModel) {
-                const model = editor.getModel();
+                const model = editor.getModel() as { setValue: (value: string) => void };
                 const viewState = editor.saveViewState ? editor.saveViewState() : null;
                 model.setValue(content);
                 if (viewState && editor.restoreViewState) {
@@ -1936,7 +2087,7 @@ class TabManager {
         } catch (error) {
             logError('重新加载文件失败:', error);
             if (window.dialogManager?.showError) {
-                window.dialogManager.showError(`重新加载文件失败：\n${error?.message || String(error)}`);
+                window.dialogManager?.showError(`重新加载文件失败：\n${(error as { message?: string } | null | undefined)?.message || String(error)}`);
             }
             return false;
         }
@@ -1946,8 +2097,8 @@ class TabManager {
         const tabs = document.querySelectorAll('.tab');
         tabs.forEach(tab => {
             tab.addEventListener('click', (e) => {
-                if (!e.target.classList.contains('tab-close')) {
-                    this.activateTab(tab.dataset.file).catch(logError);
+                if (!e.target?.classList?.contains('tab-close')) {
+                    this.activateTab(tab.dataset?.file as string).catch(logError);
                 }
             });
         });
@@ -1956,16 +2107,18 @@ class TabManager {
         closeBtns.forEach(btn => {
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                const tab = e.target.closest('.tab');
-                this.closeTab(tab.dataset.file);
+                const tab = e.target?.closest('.tab');
+                if (!tab) return;
+                this.closeTab(tab.dataset?.file as string);
             });
         });
 
 
         document.addEventListener('mouseup', (e) => {
-            if (e.button === 1 && e.target.closest('.tab')) {
-                const tab = e.target.closest('.tab');
-                this.closeTab(tab.dataset.file);
+            if (e.button === 1 && e.target?.closest('.tab')) {
+                const tab = e.target?.closest('.tab');
+                if (!tab) return;
+                this.closeTab(tab.dataset?.file as string);
             }
         });
 
@@ -1986,6 +2139,7 @@ class TabManager {
                     case 'w':
                         e.preventDefault();
                         try {
+                            if (!this.activeTab) break;
                             const active = this.getTabByFileName(this.activeTab);
                             const mgr = window.monacoEditorManager || window.editorManager;
                             const ed = mgr?.currentEditor;
@@ -1993,7 +2147,7 @@ class TabManager {
                             const filePath = ed?.getFilePath ? ed.getFilePath() : (active?.filePath || null);
                             if (content != null) {
                                 if (filePath && window.electronAPI?.saveFile) {
-                                    window.electronAPI.saveFile(filePath, content)
+                                    window.electronAPI?.saveFile(filePath, content)
                                         .then(() => {
                                             const uniq = (filePath || '').replace(/\\/g, '/');
                                             if (uniq && this.markTabAsSavedByUniqueKey) this.markTabAsSavedByUniqueKey(uniq);
@@ -2001,10 +2155,10 @@ class TabManager {
                                         })
                                         .catch((e) => { logError('关闭前保存失败:', e); });
                                 } else if (window.electronAPI?.saveAsFile) {
-                                    window.electronAPI.saveAsFile(content)
+                                    window.electronAPI?.saveAsFile(content || '')
                                         .then((newPath) => {
                                             if (newPath) {
-                                                const uniq = newPath.replace(/\\/g, '/');
+                                                const uniq = (newPath as string).replace(/\\/g, '/');
                                                 if (uniq && this.markTabAsSavedByUniqueKey) this.markTabAsSavedByUniqueKey(uniq);
                                             }
                                         })
@@ -2038,8 +2192,8 @@ class TabManager {
                         break;
                     case 't':
                         e.preventDefault();
-                        if (window.oicppApp && typeof window.oicppApp.openTemplateSettings === 'function') {
-                            window.oicppApp.openTemplateSettings();
+                        if (window.oicppApp && typeof window.oicppApp?.openTemplateSettings === 'function') {
+                            window.oicppApp?.openTemplateSettings();
                         }
                         break;
                 }
@@ -2052,20 +2206,20 @@ class TabManager {
         this.tabOrder = [];
         this.groups.forEach((group) => {
             group.tabs = group.tabs || new Map();
-            const tabElements = group.tabBar ? Array.from(group.tabBar.querySelectorAll('.tab')) : [];
+            const tabElements = group.tabBar ? Array.from(group.tabBar.querySelectorAll('.tab')) as HTMLElement[] : [];
             tabElements.forEach((tabEl) => {
                 const labelEl = tabEl.querySelector('.tab-label');
                 const labelText = labelEl?.querySelector?.('.tab-label-text')?.textContent || labelEl?.textContent || '';
-                const fileName = tabEl.dataset.file || labelText.trim() || 'untitled';
-                const uniqueKey = tabEl.dataset.uniqueKey || tabEl.dataset.filePath || fileName;
+                const fileName = tabEl.dataset?.file || labelText.trim() || 'untitled';
+                const uniqueKey = tabEl.dataset?.uniqueKey || tabEl.dataset?.filePath || fileName;
                 const tabData = {
                     element: tabEl,
                     fileName,
                     modified: tabEl.classList.contains('modified') || false,
                     content: '',
                     active: tabEl.classList.contains('active'),
-                    filePath: tabEl.dataset.filePath || null,
-                    tabId: tabEl.dataset.tabId || null,
+                    filePath: tabEl.dataset?.filePath || null,
+                    tabId: tabEl.dataset?.tabId || null,
                     uniqueKey,
                     groupId: group.id,
                     externalModified: false,
@@ -2078,10 +2232,10 @@ class TabManager {
                 this.tabs.set(uniqueKey, tabData);
                 group.tabs.set(uniqueKey, tabData);
                 this.setTabElementUniqueKey(tabEl, uniqueKey);
-                tabEl.dataset.groupId = group.id;
+                (tabEl.dataset).groupId = group.id;
 
-                if (!tabEl.draggable) {
-                    tabEl.draggable = true;
+                if (!(tabEl as HTMLElement).draggable) {
+                    (tabEl as HTMLElement).draggable = true;
                 }
 
                 this.attachTabEventHandlers(tabEl);
@@ -2102,7 +2256,7 @@ class TabManager {
         this.updateGlobalTabOrder();
     }
 
-    async activateTab(fileName) {
+    async activateTab(fileName: string) {
         const uniqueKey = this.findUniqueKeyByFileName(fileName);
         if (uniqueKey) {
             await this.activateTabByUniqueKey(uniqueKey);
@@ -2133,14 +2287,14 @@ class TabManager {
 
         const content = this.getTabContentForSave(currentTab);
         if (typeof content === 'string') {
-            const isCloudPath = (p) => {
-                if (window.oicppApp && typeof window.oicppApp.isCloudFilePath === 'function') {
-                    return window.oicppApp.isCloudFilePath(p);
+            const isCloudPath = (p: string) => {
+                if (window.oicppApp && typeof window.oicppApp?.isCloudFilePath === 'function') {
+                    return window.oicppApp?.isCloudFilePath(p);
                 }
                 return typeof p === 'string' && /^cloud:/i.test(p);
             };
             if (currentTab.filePath && window.electronAPI?.saveFile && !isCloudPath(currentTab.filePath)) {
-                window.electronAPI.saveFile(currentTab.filePath, content)
+                window.electronAPI?.saveFile(currentTab.filePath, content)
                     .then(() => { logInfo('文件自动保存成功:', currentTab.filePath); })
                     .catch((e) => { logError('自动保存失败:', e); });
             }
@@ -2150,25 +2304,25 @@ class TabManager {
     }
 
     getCurrentEditorContent() {
-        const activeKey = this.activeTabKey || this.findUniqueKeyByFileName(this.activeTab);
-        const tabData = activeKey ? this.tabs.get(activeKey) : this.getTabByFileName(this.activeTab);
+        const activeKey = this.activeTabKey || (this.activeTab ? this.findUniqueKeyByFileName(this.activeTab) : null);
+        const tabData = activeKey ? this.tabs.get(activeKey) : (this.activeTab ? this.getTabByFileName(this.activeTab) : null);
         if (!tabData) return null;
         const content = this.getTabContentForSave(tabData);
         return typeof content === 'string' ? content : null;
     }
 
-    getTabContentForSave(tabData) {
+    getTabContentForSave(tabData: TabData) {
         if (!tabData) return null;
         if (tabData.viewType === 'pdf' || tabData.viewType === 'markdown-preview') {
             return null;
         }
         const editorMgr = this.monacoEditorManager || window.monacoEditorManager || window.editorManager;
-        let editor = null;
-        if (tabData.tabId && editorMgr?.editors?.get) {
-            editor = editorMgr.editors.get(tabData.tabId) || null;
+        let editor: MonacoEditorApi | null = null;
+        if (tabData.tabId && (editorMgr as { editors?: Map<string, MonacoEditorApi> } | null)?.editors?.get) {
+            editor = (editorMgr as { editors: Map<string, MonacoEditorApi> }).editors.get(tabData.tabId) || null;
         }
-        if (!editor && editorMgr?.currentEditor && tabData.filePath && editorMgr.currentEditor.filePath === tabData.filePath) {
-            editor = editorMgr.currentEditor;
+        if (!editor && editorMgr?.currentEditor && tabData.filePath && (editorMgr.currentEditor as { filePath?: string | null }).filePath === tabData.filePath) {
+            editor = editorMgr.currentEditor as unknown as MonacoEditorApi | null;
         }
         try {
             const value = editor?.getValue?.();
@@ -2181,7 +2335,7 @@ class TabManager {
 
 
 
-    loadFileContentToEditor(fileName, tab) {
+    loadFileContentToEditor(fileName: string, tab: TabData) {
         logInfo('加载文件内容到编辑器:', fileName);
 
         if (tab.isLoading) {
@@ -2199,7 +2353,7 @@ class TabManager {
         if (tab.filePath && window.electronAPI?.readFileContent) {
             logInfo('从文件系统重新读取文件:', tab.filePath);
             tab.isLoading = true; // 设置加载标志
-            window.electronAPI.readFileContent(tab.filePath).then((content) => {
+            window.electronAPI?.readFileContent(tab.filePath).then((content) => {
                 tab.isLoading = false; // 清除加载标志
                 logInfo('文件内容读取成功，直接设置到当前编辑器');
                 this.setEditorContent(content, true); // 标记为已保存
@@ -2217,7 +2371,7 @@ class TabManager {
                 logError('读取文件失败:', error);
                 logWarn('[TabReadFileErrorSuppressed]', '无法读取文件: ' + (error?.message || error));
                 if (tab.content !== undefined) {
-                    this.setEditorContent(tab.content);
+                    this.setEditorContent(tab.content || '');
                 }
             });
         } else {
@@ -2227,7 +2381,7 @@ class TabManager {
         }
     }
 
-    setEditorContent(content, markAsSaved = false) {
+    setEditorContent(content: string, markAsSaved = false) {
         if (this.monacoEditorManager && this.monacoEditorManager.currentEditor) {
             this.monacoEditorManager.currentEditor.setValue(content, markAsSaved);
             logInfo('编辑器内容已更新，保存状态:', markAsSaved);
@@ -2236,8 +2390,8 @@ class TabManager {
         }
     }
 
-    getDefaultContentForFile(fileName) {
-        const ext = fileName.split('.').pop().toLowerCase();
+    getDefaultContentForFile(fileName: string) {
+        const ext = (fileName.split('.').pop() || '').toLowerCase();
 
         if (ext === 'cpp' || ext === 'cc' || ext === 'cxx') {
             return '';
@@ -2255,12 +2409,12 @@ class TabManager {
         return '// 新文件\n';
     }
 
-    closeTab(fileName, options = {}) {
+    closeTab(fileName: string, options: Record<string, unknown> = {}) {
         logInfo('关闭标签页:', fileName);
-        const explicitKey = options.uniqueKeyOverride;
-        let tabData = null;
-        if (explicitKey && this.tabs.has(explicitKey)) {
-            tabData = this.tabs.get(explicitKey);
+        const explicitKey = typeof options.uniqueKeyOverride === 'string' ? options.uniqueKeyOverride : undefined;
+        let tabData: TabData | null = null;
+        if (typeof explicitKey === 'string' && explicitKey && this.tabs.has(explicitKey)) {
+            tabData = this.tabs.get(explicitKey) || null;
         }
         if (!tabData) {
             tabData = this.getTabByFileName(fileName);
@@ -2271,7 +2425,7 @@ class TabManager {
         }
 
         if (!options.force && !options.skipCloseConfirm && tabData.viewType !== 'pdf' && (tabData.modified || tabData.isTempFile)) {
-            const escapeHtml = (text) => {
+            const escapeHtml = (text: string) => {
                 try {
                     const div = document.createElement('div');
                     div.textContent = String(text ?? '');
@@ -2290,9 +2444,9 @@ class TabManager {
                 try {
                     const path = tabData.filePath || (explicitKey && typeof explicitKey === 'string' ? explicitKey : null);
                     const content = this.getTabContentForSave(tabData);
-                    const isCloudPath = (p) => {
-                        if (window.oicppApp && typeof window.oicppApp.isCloudFilePath === 'function') {
-                            return window.oicppApp.isCloudFilePath(p);
+                    const isCloudPath = (p: string) => {
+                        if (window.oicppApp && typeof window.oicppApp?.isCloudFilePath === 'function') {
+                            return window.oicppApp?.isCloudFilePath(p);
                         }
                         return typeof p === 'string' && /^cloud:/i.test(p);
                     };
@@ -2301,18 +2455,18 @@ class TabManager {
                         if (!window.electronAPI?.saveAsFile) {
                             throw new Error('临时文件保存接口不可用');
                         }
-                        const savedPath = await window.electronAPI.saveAsFile(content);
+                        const savedPath = await window.electronAPI?.saveAsFile(content || '');
                         if (!savedPath) return;
                     } else if (path && typeof content === 'string') {
                         if (isCloudPath(path)) {
-                            if (window.oicppApp && typeof window.oicppApp.saveCloudFileToServer === 'function') {
-                                const ok = await window.oicppApp.saveCloudFileToServer(path, content);
+                            if (window.oicppApp && typeof window.oicppApp?.saveCloudFileToServer === 'function') {
+                                const ok = await window.oicppApp?.saveCloudFileToServer(path, content);
                                 if (!ok) throw new Error('云文件保存失败');
                             } else {
                                 throw new Error('云文件保存接口不可用');
                             }
                         } else if (window.electronAPI?.saveFile) {
-                            const result = await window.electronAPI.saveFile(path, content);
+                            const result = await window.electronAPI?.saveFile(path, content) as { success?: boolean; error?: string } | undefined;
                             if (result?.success === false) {
                                 throw new Error(result?.error || '写入失败');
                             }
@@ -2323,13 +2477,13 @@ class TabManager {
                         throw new Error(path ? '无法获取文件内容' : '文件路径不可用');
                     }
                 } catch (e) {
-                    const errorText = e?.message || String(e);
+                    const errorText = (e as { message?: string } | null | undefined)?.message || String(e);
                     logWarn('关闭前保存失败:', e);
                     const title = window.i18n ? window.i18n.t('message.saveFailed') : '保存失败';
                     const errorMessage = `${title}: ${errorText}`;
                     try {
                         if (window.dialogManager?.showConfirmDialog) {
-                            await window.dialogManager.showConfirmDialog(title, errorMessage);
+                            await window.dialogManager?.showConfirmDialog(title, errorMessage);
                         } else if (typeof window.alert === 'function') {
                             window.alert(errorMessage);
                         }
@@ -2342,7 +2496,7 @@ class TabManager {
 
             try {
                 if (window.dialogManager?.showActionDialog) {
-                    window.dialogManager.showActionDialog(tabData.isTempFile ? '确认丢弃临时文件' : '确认关闭标签页', message, [
+                    window.dialogManager?.showActionDialog(tabData.isTempFile ? '确认丢弃临时文件' : '确认关闭标签页', message, [
                         { id: 'save', label: '保存', className: 'dialog-btn-confirm' },
                         { id: 'discard', label: '丢弃', className: 'dialog-btn-cancel' },
                         { id: 'cancel', label: '取消' }
@@ -2356,7 +2510,7 @@ class TabManager {
                         })
                         .catch((e) => logWarn('关闭标签页确认弹窗失败:', e));
                 } else if (window.dialogManager?.showConfirmDialog) {
-                    window.dialogManager.showConfirmDialog('确认关闭标签页', message)
+                    window.dialogManager?.showConfirmDialog('确认关闭标签页', message)
                         .then((result) => {
                             if (result) proceedSave();
                         })
@@ -2380,8 +2534,8 @@ class TabManager {
             || tabData.uniqueKey
             || this.findUniqueKeyByFileName(fileName)
             || null;
-        let fallbackKey = null;
-        let relatedGroup = null;
+        let fallbackKey: string | null = null;
+        let relatedGroup: GroupData | null = null;
         let shouldTriggerFallback = false;
         if (groupId && uniqueKey) {
             relatedGroup = this.groups.get(groupId) || null;
@@ -2398,14 +2552,14 @@ class TabManager {
             try {
                 const path = tabData.filePath || (uniqueKey && uniqueKey.includes('/') ? uniqueKey : null);
                 const content = this.getTabContentForSave(tabData);
-                const isCloudPath = (p) => {
-                    if (window.oicppApp && typeof window.oicppApp.isCloudFilePath === 'function') {
-                        return window.oicppApp.isCloudFilePath(p);
+                const isCloudPath = (p: string) => {
+                    if (window.oicppApp && typeof window.oicppApp?.isCloudFilePath === 'function') {
+                        return window.oicppApp?.isCloudFilePath(p);
                     }
                     return typeof p === 'string' && /^cloud:/i.test(p);
                 };
                 if (path && typeof content === 'string' && window.electronAPI?.saveFile && !isCloudPath(path)) {
-                        window.electronAPI.saveFile(path, content)
+                        window.electronAPI?.saveFile(path, content)
                             .then(() => {
                                 if (this.markTabAsSavedByUniqueKey) {
                                     this.markTabAsSavedByUniqueKey(path.replace(/\\/g, '/'));
@@ -2423,7 +2577,7 @@ class TabManager {
             try {
                 if (this.monacoEditorManager && this.monacoEditorManager.generateTabId) {
                     const fname = tabData.fileName || fileName || uniqueKey.split('/').pop();
-                    tabId = this.monacoEditorManager.generateTabId(fname, uniqueKey);
+                    tabId = this.monacoEditorManager.generateTabId(fname || '', uniqueKey);
                 } else {
                     tabId = uniqueKey.replace(/[\\/:]/g, '_');
                 }
@@ -2441,19 +2595,20 @@ class TabManager {
             if (tabData.previewContainer && tabData.previewContainer.parentNode) {
                 tabData.previewContainer.parentNode.removeChild(tabData.previewContainer);
             }
-            tabData.disposePreviewSync?.();
+            (tabData.disposePreviewSync as (() => void) | undefined)?.();
             tabData.previewContainer = null;
         } else if (tabData.viewType === 'browser') {
             // 清理浏览器标签页
+            const browserManager = window.browserManager as { destroyBrowserTab?: (key: string) => void } | undefined;
             if (window.browserManager && typeof window.browserManager.destroyBrowserTab === 'function') {
-                window.browserManager.destroyBrowserTab(uniqueKey);
+                (window.browserManager as { destroyBrowserTab: (key: string) => void }).destroyBrowserTab(uniqueKey as string);
             }
         } else if (tabId && window.monacoEditorManager) {
-            window.monacoEditorManager.cleanupEditor(tabId);
+            window.monacoEditorManager?.cleanupEditor(tabId);
         }
 
         if (tabData.isTempFile && tabData.filePath && window.electronAPI?.deleteTempFile) {
-            window.electronAPI.deleteTempFile(tabData.filePath).catch((err) => logWarn('删除临时文件失败:', err));
+            window.electronAPI?.deleteTempFile(tabData.filePath).catch((err) => logWarn('删除临时文件失败:', err));
         }
 
         if (tabData.element && tabData.element.parentNode) {
@@ -2514,7 +2669,7 @@ class TabManager {
         return fileName;
     }
 
-    isPdfFile(fileName = '') {
+    isPdfFile(fileName: string = '') {
         if (!fileName || typeof fileName !== 'string') {
             return false;
         }
@@ -2522,10 +2677,10 @@ class TabManager {
         if (parts.length < 2) {
             return false;
         }
-        return parts.pop().toLowerCase() === 'pdf';
+        return (parts.pop() || '').toLowerCase() === 'pdf';
     }
 
-    isLikelyFileObject(candidate) {
+    isLikelyFileObject(candidate: unknown) {
         if (!candidate || typeof candidate !== 'object') {
             return false;
         }
@@ -2534,13 +2689,22 @@ class TabManager {
             return true;
         }
 
-        const hasArrayBuffer = typeof candidate.arrayBuffer === 'function';
-        const hasText = typeof candidate.text === 'function';
-        const hasStream = typeof candidate.stream === 'function';
-        const hasName = typeof candidate.name === 'string';
-        const hasSize = typeof candidate.size === 'number';
-        const hasPath = typeof candidate.path === 'string';
-        const hasType = typeof candidate.type === 'string';
+        const fileLike = candidate as {
+            arrayBuffer?: () => unknown;
+            text?: () => unknown;
+            stream?: () => unknown;
+            name?: unknown;
+            size?: unknown;
+            path?: unknown;
+            type?: unknown;
+        };
+        const hasArrayBuffer = typeof fileLike.arrayBuffer === 'function';
+        const hasText = typeof fileLike.text === 'function';
+        const hasStream = typeof fileLike.stream === 'function';
+        const hasName = typeof fileLike.name === 'string';
+        const hasSize = typeof fileLike.size === 'number';
+        const hasPath = typeof fileLike.path === 'string';
+        const hasType = typeof fileLike.type === 'string';
 
         if (hasName && (hasArrayBuffer || hasText || hasStream)) {
             return true;
@@ -2557,7 +2721,7 @@ class TabManager {
         return false;
     }
 
-    base64ToUint8Array(base64) {
+    base64ToUint8Array(base64: string) {
         if (!base64 || typeof base64 !== 'string') {
             return null;
         }
@@ -2590,20 +2754,20 @@ class TabManager {
 
     getWorkspaceRootPath() {
         try {
-            return window.sidebarManager?.panels?.files?.workspacePath || '';
+            return (window.sidebarManager?.panels?.files as { workspacePath?: string } | undefined)?.workspacePath || '';
         } catch (_) {
             return '';
         }
     }
 
-    normalizePathSlashes(pathCandidate) {
+    normalizePathSlashes(pathCandidate: string | null) {
         if (!pathCandidate || typeof pathCandidate !== 'string') {
             return '';
         }
         return pathCandidate.replace(/\\/g, '/');
     }
 
-    isPathInsideWorkspace(filePath, workspacePath) {
+    isPathInsideWorkspace(filePath: string, workspacePath: string) {
         if (!filePath || !workspacePath) {
             return false;
         }
@@ -2621,7 +2785,7 @@ class TabManager {
         return normalizedFile === normalizedWorkspace || normalizedFile.startsWith(`${normalizedWorkspace}/`);
     }
 
-    computeDisplayDirectory(filePath, workspacePath) {
+    computeDisplayDirectory(filePath: string, workspacePath: string) {
         try {
             const normalizedFile = this.normalizePathSlashes(filePath);
             const workspaceNormalized = workspacePath ? this.normalizePathSlashes(workspacePath).replace(/\/+$/g, '') : '';
@@ -2659,9 +2823,9 @@ class TabManager {
                 return;
             }
 
-            const workspacePath = this.getWorkspaceRootPath();
+            const workspacePath = this.getWorkspaceRootPath() as string;
             const normalizedWorkspace = workspacePath ? this.normalizePathSlashes(workspacePath).replace(/\/+$/g, '') : '';
-            const groupedByName = new Map();
+            const groupedByName = new Map<string, TabData[]>();
 
             for (const [, tabData] of this.tabs.entries()) {
                 if (!tabData || !tabData.element) {
@@ -2671,7 +2835,7 @@ class TabManager {
                 if (!groupedByName.has(baseName)) {
                     groupedByName.set(baseName, []);
                 }
-                groupedByName.get(baseName).push(tabData);
+                groupedByName.get(baseName)?.push(tabData);
             }
 
             for (const tabsWithSameName of groupedByName.values()) {
@@ -2695,7 +2859,7 @@ class TabManager {
                         }
                     }
 
-                    const prefixSvgs = [];
+                    const prefixSvgs = [] as unknown[];
                     if (tabData.modified && window.uiIcons && typeof window.uiIcons.svg === 'function') {
                         prefixSvgs.push(window.uiIcons.svg('dot'));
                     }
@@ -2722,7 +2886,7 @@ class TabManager {
         }
     }
 
-    normalizeDroppedPath(candidate) {
+    normalizeDroppedPath(candidate: string | null) {
         if (!candidate) {
             return '';
         }
@@ -2763,7 +2927,7 @@ class TabManager {
         return normalized;
     }
 
-    buildFileObjectFromDescriptor(descriptor, fallbackName = 'untitled') {
+    buildFileObjectFromDescriptor(descriptor: { base64?: string; name?: string; type?: string; lastModified?: number; path?: string; file?: File; fileObject?: File }, fallbackName = 'untitled') {
         if (!descriptor || typeof descriptor.base64 !== 'string' || !descriptor.base64.trim()) {
             return null;
         }
@@ -2798,7 +2962,7 @@ class TabManager {
         }
     }
 
-    buildFileUrl(filePath) {
+    buildFileUrl(filePath: string) {
         if (!filePath || typeof filePath !== 'string') {
             return '';
         }
@@ -2815,7 +2979,7 @@ class TabManager {
         }
     }
 
-    generatePdfTabId(uniqueKey) {
+    generatePdfTabId(uniqueKey: string) {
         try {
             if (!uniqueKey) {
                 return `pdf-${Date.now().toString(36)}`;
@@ -2833,7 +2997,7 @@ class TabManager {
         }
     }
 
-    createPdfViewerContainer({ groupId, tabId, filePath, fileName, inline = false }) {
+    createPdfViewerContainer({ groupId, tabId, filePath, fileName, inline = false }: { groupId: string; tabId: string; filePath?: string | null | undefined; fileName: string; inline?: boolean }) {
         const group = this.groups.get(groupId);
         const editorArea = group?.editorArea;
         if (!editorArea) {
@@ -2843,9 +3007,9 @@ class TabManager {
 
         const container = document.createElement('div');
         container.className = 'pdf-viewer-container';
-        container.dataset.tabId = tabId;
-        container.dataset.groupId = groupId;
-        container.dataset.filePath = filePath || '';
+        (container.dataset).tabId = tabId;
+        (container.dataset).groupId = groupId;
+        (container.dataset).filePath = filePath || '';
         container.style.display = 'none';
         if (!container.style.position) {
             container.style.position = 'relative';
@@ -2857,12 +3021,12 @@ class TabManager {
 
         const iframe = document.createElement('iframe');
         iframe.className = 'pdf-viewer-frame';
-        iframe.dataset.tabId = tabId;
+        (iframe.dataset).tabId = tabId;
         iframe.setAttribute('loading', 'lazy');
         iframe.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-popups allow-downloads');
         iframe.title = fileName ? `${fileName} (PDF 查看器)` : 'PDF 查看器';
 
-        const viewerSrc = this.buildPdfViewerSrc({ filePath, tabId, inline });
+        const viewerSrc = this.buildPdfViewerSrc({ filePath: filePath || undefined, tabId, inline });
         if (viewerSrc) {
             iframe.src = viewerSrc;
         } else {
@@ -2881,7 +3045,7 @@ class TabManager {
         return container;
     }
 
-    buildPdfViewerSrc({ filePath, tabId, zoom, inline = false } = {}) {
+    buildPdfViewerSrc({ filePath, tabId, zoom, inline = false }: { filePath?: string | undefined; tabId?: string | undefined; zoom?: number | undefined; inline?: boolean } = {}) {
         if (!filePath && !inline) {
             return '';
         }
@@ -2891,13 +3055,13 @@ class TabManager {
             if (inline) {
                 viewerUrl.searchParams.set('file', 'inline');
             } else {
-                const fileUrl = this.buildFileUrl(filePath);
+                const fileUrl = this.buildFileUrl(filePath || '');
                 viewerUrl.searchParams.set('file', fileUrl);
             }
             if (tabId) {
                 viewerUrl.searchParams.set('tabId', tabId);
             }
-            viewerUrl.searchParams.set('zoom', zoom || 'page-width');
+            viewerUrl.searchParams.set('zoom', String(zoom || 'page-width'));
             viewerUrl.searchParams.set('disableFullscreen', 'true');
             const theme = this.getCurrentTheme();
             if (theme) {
@@ -2910,7 +3074,7 @@ class TabManager {
         }
     }
 
-    attachPdfDropHandlers(viewerContainer, groupId) {
+    attachPdfDropHandlers(viewerContainer: HTMLElement, groupId: string) {
         if (!viewerContainer || viewerContainer._pdfDnDBound) {
             return;
         }
@@ -2919,9 +3083,12 @@ class TabManager {
             viewerContainer.style.position = 'relative';
         }
 
-        let overlay = viewerContainer.querySelector('.pdf-drop-overlay');
-        if (!overlay) {
-            overlay = document.createElement('div');
+        const existingOverlay = viewerContainer.querySelector('.pdf-drop-overlay');
+        let overlay: Element;
+        if (existingOverlay) {
+            overlay = existingOverlay;
+        } else {
+            overlay = document.createElement('div') as Element;
             overlay.className = 'pdf-drop-overlay';
             const message = document.createElement('div');
             message.className = 'pdf-drop-message';
@@ -2932,7 +3099,7 @@ class TabManager {
 
         let hoverCounter = 0;
 
-        const isTabDrag = (event) => {
+        const isTabDrag = (event: DragEvent) => {
             try {
                 const types = Array.isArray(event?.dataTransfer?.types)
                     ? event.dataTransfer.types
@@ -2943,7 +3110,7 @@ class TabManager {
             }
         };
 
-        const showOverlay = (event) => {
+        const showOverlay = (event: DragEvent) => {
             if (isTabDrag(event)) {
                 return;
             }
@@ -2959,8 +3126,8 @@ class TabManager {
             overlay.classList.remove('visible');
         };
 
-        const decrementHover = (event) => {
-            if (event && event.relatedTarget && viewerContainer.contains(event.relatedTarget)) {
+        const decrementHover = (event: DragEvent) => {
+            if (event && event.relatedTarget && viewerContainer.contains(event.relatedTarget as Node)) {
                 return;
             }
             hoverCounter = Math.max(hoverCounter - 1, 0);
@@ -3009,17 +3176,19 @@ class TabManager {
         overlay.addEventListener('dragover', (event) => {
             event.preventDefault();
             event.stopPropagation();
-            if (event.dataTransfer) {
-                event.dataTransfer.dropEffect = 'copy';
+            const ev = event as DragEvent;
+            if (ev.dataTransfer) {
+                ev.dataTransfer.dropEffect = 'copy';
             }
         });
 
         overlay.addEventListener('dragleave', (event) => {
             event.stopPropagation();
-            if (event.relatedTarget && overlay.contains(event.relatedTarget)) {
+            const ev = event as DragEvent;
+            if (ev.relatedTarget && overlay.contains(ev.relatedTarget as Node)) {
                 return;
             }
-            decrementHover(event);
+            decrementHover(ev);
         });
 
         overlay.addEventListener('drop', async (event) => {
@@ -3027,13 +3196,13 @@ class TabManager {
             event.stopPropagation();
             hideOverlay();
             try {
-                await this.processExternalDrop(event.dataTransfer, groupId);
+                await this.processExternalDrop((event as DragEvent).dataTransfer, groupId);
             } catch (error) {
                 logWarn('PDF 覆盖层 drop 处理失败:', error);
             }
         });
 
-        const frame = viewerContainer.querySelector('.pdf-viewer-frame');
+        const frame = viewerContainer.querySelector('.pdf-viewer-frame') as HTMLIFrameElement | null;
         if (frame) {
             frame.addEventListener('dragenter', (event) => {
                 event.preventDefault();
@@ -3095,11 +3264,11 @@ class TabManager {
         return null;
     }
 
-    handlePdfViewerLoaded(tabId) {
+    handlePdfViewerLoaded(tabId: string) {
         if (!tabId) {
             return;
         }
-        let targetTab = null;
+        let targetTab: TabData | null = null;
         for (const tabData of this.tabs.values()) {
             if (tabData.tabId === tabId) {
                 targetTab = tabData;
@@ -3110,7 +3279,7 @@ class TabManager {
             return;
         }
         targetTab.pdfViewerReady = true;
-        const frame = targetTab.viewerFrame || targetTab.viewerContainer?.querySelector('.pdf-viewer-frame');
+        const frame = targetTab.viewerFrame || targetTab.viewerContainer?.querySelector('.pdf-viewer-frame') as HTMLIFrameElement | null;
         if (frame) {
             try {
                 frame.focus();
@@ -3125,11 +3294,11 @@ class TabManager {
         }
     }
 
-    focusPdfViewer(tabData) {
+    focusPdfViewer(tabData: TabData) {
         if (!tabData || tabData.viewType !== 'pdf') {
             return;
         }
-        const frame = tabData.viewerFrame || tabData.viewerContainer?.querySelector('.pdf-viewer-frame');
+        const frame = tabData.viewerFrame || tabData.viewerContainer?.querySelector('.pdf-viewer-frame') as HTMLIFrameElement | null;
         if (frame) {
             try {
                 frame.focus();
@@ -3141,7 +3310,7 @@ class TabManager {
         }
     }
 
-    tryHandlePdfShortcut(action) {
+    tryHandlePdfShortcut(action: string) {
         if (!action) {
             return false;
         }
@@ -3153,7 +3322,7 @@ class TabManager {
         if (!tabData || tabData.viewType !== 'pdf') {
             return false;
         }
-        const frame = tabData.viewerFrame || tabData.viewerContainer?.querySelector('.pdf-viewer-frame');
+        const frame = tabData.viewerFrame || tabData.viewerContainer?.querySelector('.pdf-viewer-frame') as HTMLIFrameElement | null;
         if (!frame) {
             return false;
         }
@@ -3162,7 +3331,9 @@ class TabManager {
             if (!viewerWindow) {
                 return false;
             }
-            const app = viewerWindow.PDFViewerApplication;
+            const app = viewerWindow.PDFViewerApplication as {
+                eventBus: { dispatch: (name: string, params?: unknown) => void };
+            };
             if (!app) {
                 return false;
             }
@@ -3185,7 +3356,7 @@ class TabManager {
         }
     }
 
-    async handlePdfViewerMessage(event) {
+    async handlePdfViewerMessage(event: MessageEvent) {
         if (!event || !event.data) {
             return;
         }
@@ -3193,7 +3364,7 @@ class TabManager {
         if (source !== 'oicpp-pdf-viewer' || !tabId) {
             return;
         }
-        let targetTab = null;
+        let targetTab: TabData | null = null;
         for (const tabData of this.tabs.values()) {
             if (tabData.viewType === 'pdf' && tabData.tabId === tabId) {
                 targetTab = tabData;
@@ -3212,11 +3383,11 @@ class TabManager {
                         targetTab.pdfViewerScale = detail.scale;
                     }
                     const loader = targetTab.viewerContainer?.querySelector('.pdf-viewer-loading');
-                    if (loader) {
+                    if (loader?.style) {
                         loader.style.display = 'none';
                     }
                     const errorBox = targetTab.viewerContainer?.querySelector('.pdf-viewer-error');
-                    if (errorBox) {
+                    if (errorBox?.style) {
                         errorBox.style.display = 'none';
                         errorBox.innerHTML = '';
                     }
@@ -3235,7 +3406,7 @@ class TabManager {
                     const message = detail?.message || '未知错误';
                     targetTab.pdfViewerError = message;
                     const loader = targetTab.viewerContainer?.querySelector('.pdf-viewer-loading');
-                    if (loader) {
+                    if (loader?.style) {
                         loader.style.display = 'none';
                     }
                     const existingError = targetTab.viewerContainer?.querySelector('.pdf-viewer-error');
@@ -3249,7 +3420,7 @@ class TabManager {
                     const files = Array.isArray(detail?.files) ? detail.files : [];
                     if (files.length > 0) {
                         const groupId = targetTab.groupId || this.activeGroupId || 'group-1';
-                        const entries = files.map((descriptor) => {
+                        const entries = files.map((descriptor: { name?: string; path?: string; file?: File; fileObject?: File; base64?: string }) => {
                             if (!descriptor) {
                                 return null;
                             }
@@ -3261,9 +3432,10 @@ class TabManager {
                             if (!fileObject) {
                                 fileObject = this.buildFileObjectFromDescriptor(descriptor, fileName);
                             }
+                            const fo = fileObject as { path?: string } | null;
                             const derivedPath = typeof descriptor.path === 'string'
                                 ? descriptor.path
-                                : (fileObject && typeof fileObject.path === 'string' ? fileObject.path : null);
+                                : (fo && typeof fo.path === 'string' ? fo.path : null);
                             const base64 = typeof descriptor.base64 === 'string' && descriptor.base64.trim()
                                 ? descriptor.base64.trim()
                                 : null;
@@ -3293,7 +3465,7 @@ class TabManager {
         }
     }
 
-    async respondToPdfFileRequest(tabData, detail, tabId) {
+    async respondToPdfFileRequest(tabData: TabData, detail: Record<string, unknown> | null, tabId: string) {
         if (!tabData || !tabData.viewerContainer) {
             return;
         }
@@ -3302,13 +3474,13 @@ class TabManager {
             return;
         }
 
-        const frame = tabData.viewerFrame || tabData.viewerContainer.querySelector('.pdf-viewer-frame');
+        const frame = tabData.viewerFrame || tabData.viewerContainer.querySelector('.pdf-viewer-frame') as HTMLIFrameElement | null;
         const targetWindow = frame?.contentWindow;
         if (!targetWindow) {
             return;
         }
 
-        const postResponse = (payload) => {
+        const postResponse = (payload: Record<string, unknown>) => {
             try {
                 targetWindow.postMessage({
                     source: 'oicpp-tabs',
@@ -3322,7 +3494,7 @@ class TabManager {
             }
         };
 
-        const filePath = tabData.filePath || detail?.filePath;
+        const filePath: string | null = tabData.filePath || (typeof detail?.filePath === 'string' ? detail?.filePath : null);
         if (!filePath) {
             if (tabData.pdfBase64) {
                 postResponse({ base64: tabData.pdfBase64, filePath: null });
@@ -3338,7 +3510,7 @@ class TabManager {
         }
 
         try {
-            const base64 = await window.electronAPI.readFileBuffer(filePath);
+            const base64 = await window.electronAPI?.readFileBuffer(filePath);
             if (!base64) {
                 postResponse({ error: '读取 PDF 文件失败：无数据' });
                 return;
@@ -3346,11 +3518,11 @@ class TabManager {
             postResponse({ base64, filePath });
         } catch (error) {
             logError('读取 PDF 文件失败:', error);
-            postResponse({ error: error?.message || String(error) });
+            postResponse({ error: (error as { message?: string } | null | undefined)?.message || String(error) });
         }
     }
 
-    hideGroupViewContainers(groupId) {
+    hideGroupViewContainers(groupId: string) {
         const group = this.groups.get(groupId);
         const editorArea = group?.editorArea;
         if (!editorArea) {
@@ -3358,12 +3530,12 @@ class TabManager {
         }
         const panes = editorArea.querySelectorAll('.monaco-editor-container, .pdf-viewer-container, .markdown-preview-container, .browser-container');
         panes.forEach((pane) => {
-            if (pane.classList.contains('monaco-editor-container') && this.monacoEditorManager) {
-                this.monacoEditorManager.setEditorContainerVisible(pane, false);
+            if ((pane as HTMLElement).classList.contains('monaco-editor-container') && this.monacoEditorManager) {
+                (this.monacoEditorManager as unknown as { setEditorContainerVisible: (c: HTMLElement, v: boolean) => void }).setEditorContainerVisible(pane as HTMLElement, false);
             } else {
-                pane.style.display = 'none';
+                (pane as HTMLElement).style.display = 'none';
             }
-            pane.classList.remove('active');
+            (pane as HTMLElement).classList.remove('active');
         });
         // 隐藏该分组的全部浏览器容器
         if (window.browserManager && typeof window.browserManager.hideGroupBrowserContainers === 'function') {
@@ -3371,7 +3543,7 @@ class TabManager {
         }
     }
 
-    async openPdfTab({ fileName, filePath, uniqueKey, targetGroupId, targetGroup, isTempFile = false, pdfBase64 = null }) {
+    async openPdfTab({ fileName, filePath, uniqueKey, targetGroupId, targetGroup, isTempFile = false, pdfBase64 = null }: { fileName: string; filePath?: string | null; uniqueKey: string; targetGroupId: string; targetGroup: GroupData; isTempFile?: boolean; pdfBase64?: string | null }) {
         if (!filePath && !pdfBase64) {
             logError('打开PDF失败：缺少文件路径或数据');
             this._openingKeys.delete(uniqueKey);
@@ -3381,8 +3553,8 @@ class TabManager {
         const tabId = this.generatePdfTabId(uniqueKey);
         const tabElement = this.createTabElement(fileName, tabId);
 
-        tabElement.dataset.groupId = targetGroupId;
-        tabElement.dataset.viewType = 'pdf';
+        (tabElement.dataset).groupId = targetGroupId;
+        (tabElement.dataset).viewType = 'pdf';
         tabElement.classList.add('tab-type-pdf');
         this.addTabDragListeners(tabElement);
 
@@ -3399,21 +3571,23 @@ class TabManager {
             return;
         }
 
-        const viewerFrame = viewerContainer.querySelector('.pdf-viewer-frame') || null;
+        const viewerFrame = viewerContainer.querySelector('.pdf-viewer-frame') as HTMLIFrameElement | null;
 
-        const tabData = {
+        const tabData: TabData = {
             element: tabElement,
             fileName,
             modified: false,
             content: null,
             active: true,
-            filePath,
+            filePath: filePath || null,
             tabId,
             uniqueKey,
             groupId: targetGroupId,
             viewType: 'pdf',
             isTempFile,
-            pdfBase64
+            pdfBase64,
+            viewerContainer: null,
+            viewerFrame: null
         };
 
         this.tabs.set(uniqueKey, tabData);
@@ -3450,13 +3624,13 @@ class TabManager {
      * @param {string} [options.groupId] - 目标分组 ID
      * @param {string} [options.title] - 标签标题
      */
-    async openBrowserTab(options = {}) {
+    async openBrowserTab(options: Record<string, unknown> = {}) {
         if (this.tabs.has('Welcome')) {
             this.closeWelcomePage();
         }
-        const url = options.url || '';
-        const targetGroupId = options.groupId || this.activeGroupId || this.groupOrder[0] || 'group-1';
-        const title = options.title || (window.i18n ? window.i18n.t('browser.newTab') : '新建浏览器标签页');
+        const url: string = typeof options.url === 'string' ? options.url : '';
+        const targetGroupId = (typeof options.groupId === 'string' ? options.groupId : undefined) || this.activeGroupId || this.groupOrder[0] || 'group-1';
+        const title: string = (typeof options.title === 'string' ? options.title : '') || (window.i18n ? window.i18n.t('browser.newTab') : '新建浏览器标签页');
 
         const uniqueKey = `browser:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
 
@@ -3470,7 +3644,7 @@ class TabManager {
         this._openingKeys.add(uniqueKey);
 
         try {
-            let targetGroup = this.groups.get(targetGroupId);
+            let targetGroup: GroupData | null | undefined = this.groups.get(targetGroupId);
             if (!targetGroup) {
                 targetGroup = this.createGroup({ afterGroupId: this.activeGroupId });
                 if (!targetGroup) {
@@ -3481,8 +3655,8 @@ class TabManager {
 
             // 创建标签元素
             const tabElement = this.createTabElement(title, uniqueKey);
-            tabElement.dataset.groupId = targetGroupId;
-            tabElement.dataset.viewType = 'browser';
+            (tabElement.dataset).groupId = targetGroupId;
+            (tabElement.dataset).viewType = 'browser';
             tabElement.classList.add('tab-type-browser');
 
             // 添加浏览器图标
@@ -3537,12 +3711,12 @@ class TabManager {
 
             // 创建浏览器容器并添加到编辑区
             if (window.browserManager) {
-                const container = window.browserManager.getOrCreateContainer({
+                const container = window.browserManager?.getOrCreateContainer({
                     groupId: targetGroupId,
                     uniqueKey,
                     url
                 });
-                if (container && targetGroup.editorArea) {
+                if (container instanceof HTMLElement && targetGroup.editorArea) {
                     targetGroup.editorArea.appendChild(container);
                 }
             }
@@ -3554,17 +3728,17 @@ class TabManager {
         }
     }
 
-    createMarkdownPreviewContainer(options) {
+    createMarkdownPreviewContainer(options: { groupId: string; tabId: string; content: string | null; filePath: string | null }) {
         const { groupId, tabId, content, filePath } = options;
         const group = this.groups.get(groupId);
         if (!group || !group.editorArea) return null;
 
-        let container = group.editorArea.querySelector(`.markdown-preview-container[data-tab-id="${tabId}"]`);
+        let container: HTMLElement | null = group.editorArea.querySelector(`.markdown-preview-container[data-tab-id="${tabId}"]`) as HTMLElement | null;
         if (!container) {
             container = document.createElement('div');
             container.className = 'markdown-preview-container markdown-body';
-            container.dataset.tabId = tabId;
-            container.dataset.groupId = groupId;
+            (container.dataset).tabId = tabId;
+            (container.dataset).groupId = groupId;
             container.style.display = 'none';
             container.style.overflow = 'auto';
             container.style.backgroundColor = 'transparent';
@@ -3577,25 +3751,25 @@ class TabManager {
         return container;
     }
 
-    updateMarkdownPreview(container, content, filePath) {
+    updateMarkdownPreview(container: HTMLElement, content: string | null, filePath: string | null) {
         if (window.markdownAPI) {
-            container.innerHTML = window.markdownAPI.render(content || '', filePath);
+            container.innerHTML = window.markdownAPI.render(content || '', filePath || undefined);
         } else {
             container.textContent = 'Markdown API not available';
         }
     }
 
-    setupMarkdownLiveUpdate(tabId, previewContainer, filePath) {
+    setupMarkdownLiveUpdate(tabId: string, previewContainer: HTMLElement, filePath: string | null) {
         if (!this.monacoEditorManager) return;
-        const editor = this.monacoEditorManager.editors.get(tabId);
+        const editor = this.monacoEditorManager.editors.get(tabId) as MonacoEditorApi | null;
         if (editor && !editor._markdownListenerAttached) {
-            editor.onDidChangeModelContent(() => {
-                const val = editor.getValue();
-                this.updateMarkdownPreview(previewContainer, val, filePath);
+            (editor.onDidChangeModelContent as (fn: () => void) => void)(() => {
+                const val = (editor.getValue as () => string)();
+                this.updateMarkdownPreview(previewContainer, val || null, filePath);
             });
             editor._markdownListenerAttached = true;
 
-            editor.onDidScrollChange((e) => {
+            (editor.onDidScrollChange as (fn: (e: EditorScrollEvent) => void) => void)((e) => {
                 if (!previewContainer || previewContainer.style.display === 'none') return;
                 const percentage = e.scrollTop / (e.scrollHeight - e.viewHeight);
                 if (!isNaN(percentage)) {
@@ -3605,16 +3779,16 @@ class TabManager {
         }
     }
 
-    isMarkdownTab(tabData) {
+    isMarkdownTab(tabData: TabData) {
         if (!tabData) return false;
         const filePath = String(tabData.filePath || '').toLowerCase();
         const fileName = String(tabData.fileName || '').toLowerCase();
         return filePath.endsWith('.md') || fileName.endsWith('.md');
     }
 
-    resolveMarkdownSourceTabForPreviewToggle(initialTabData = null) {
-        const normalizePath = (p) => String(p || '').replace(/\\/g, '/').toLowerCase();
-        const isValidSourceTab = (tab) => !!tab && tab.viewType !== 'markdown-preview' && this.isMarkdownTab(tab);
+    resolveMarkdownSourceTabForPreviewToggle(initialTabData: TabData | null = null) {
+        const normalizePath = (p: string | null) => String(p || '').replace(/\\/g, '/').toLowerCase();
+        const isValidSourceTab = (tab: TabData | null | undefined) => !!tab && tab.viewType !== 'markdown-preview' && this.isMarkdownTab(tab);
 
         let tabData = initialTabData;
         if (tabData?.viewType === 'markdown-preview' && tabData.sourceTabKey) {
@@ -3629,7 +3803,7 @@ class TabManager {
 
         const mm = this.monacoEditorManager || window.monacoEditorManager;
         const currentPath = normalizePath(mm?.currentEditor?.filePath || mm?.currentFilePath || '');
-        const currentName = String(mm?.currentEditor?.fileName || mm?.currentFileName || '').toLowerCase();
+        const currentName = String((mm?.currentEditor as { fileName?: string } | null | undefined)?.fileName || mm?.currentFileName || '').toLowerCase();
 
         if (currentPath) {
             for (const tab of this.tabs.values()) {
@@ -3689,7 +3863,7 @@ class TabManager {
                         existingPreviewTab.previewContainer.parentNode.removeChild(existingPreviewTab.previewContainer);
                     }
                 } catch (_) { }
-                existingPreviewTab.disposePreviewSync?.();
+                (existingPreviewTab.disposePreviewSync as (() => void) | undefined)?.();
                 this.tabs.delete(previewUniqueKey);
             } else {
                 this.closeTabByUniqueKey(previewUniqueKey);
@@ -3700,7 +3874,7 @@ class TabManager {
         this.openMarkdownPreviewInNewGroup(tabData);
     }
 
-    async openMarkdownPreviewInNewGroup(sourceTabData) {
+    async openMarkdownPreviewInNewGroup(sourceTabData: TabData) {
         const sourceGroupId = sourceTabData.groupId;
         const sourceGroup = this.groups.get(sourceGroupId);
         if (!sourceGroup) return;
@@ -3714,18 +3888,18 @@ class TabManager {
 
         let content = sourceTabData.content || '';
         if (this.monacoEditorManager) {
-            const editor = this.monacoEditorManager.editors.get(sourceTabData.tabId);
+            const editor = this.monacoEditorManager.editors.get(sourceTabData.tabId || '') as MonacoEditorApi | null;
             if (editor) {
-                content = editor.getValue();
+                content = (editor.getValue as () => string)() || '';
             }
         }
 
         const tabElement = this.createTabElement(previewFileName, previewTabId);
-        tabElement.dataset.viewType = 'markdown-preview';
-        tabElement.dataset.groupId = newGroup.id;
+        (tabElement.dataset).viewType = 'markdown-preview';
+        (tabElement.dataset).groupId = newGroup.id;
         this.addTabDragListeners(tabElement);
 
-        const previewTabData = {
+        const previewTabData: TabData = {
             element: tabElement,
             fileName: previewFileName,
             modified: false,
@@ -3738,7 +3912,8 @@ class TabManager {
             viewType: 'markdown-preview',
             isTempFile: false,
             isPreviewTab: true,
-            sourceTabKey: sourceTabData.uniqueKey
+            sourceTabKey: sourceTabData.uniqueKey,
+            previewContainer: null
         };
 
         this.tabs.set(previewUniqueKey, previewTabData);
@@ -3764,7 +3939,7 @@ class TabManager {
             previewTabData.previewContainer.style.width = '100%';
         }
 
-        this.setupMarkdownPreviewSync(sourceTabData.tabId, previewTabData);
+        this.setupMarkdownPreviewSync(sourceTabData.tabId || '', previewTabData);
 
         this.syncGroupTabs(newGroup.id);
         this.refreshTabLabels();
@@ -3772,15 +3947,15 @@ class TabManager {
         this.activateTabByUniqueKey(previewUniqueKey).catch(logError);
     }
 
-    setupMarkdownPreviewSync(sourceTabId, previewTabData) {
-        const editor = this.monacoEditorManager?.editors.get(sourceTabId);
+    setupMarkdownPreviewSync(sourceTabId: string, previewTabData: TabData) {
+        const editor = this.monacoEditorManager?.editors.get(sourceTabId) as MonacoEditorApi | undefined;
         if (!editor) return;
-        previewTabData.disposePreviewSync?.();
-        const content = editor.onDidChangeModelContent(() => {
+        (previewTabData.disposePreviewSync as (() => void) | undefined)?.();
+        const content = (editor.onDidChangeModelContent as (fn: () => void) => { dispose: () => void })(() => {
             const container = previewTabData.previewContainer;
-            if (container) this.updateMarkdownPreview(container, editor.getValue(), previewTabData.filePath);
+            if (container) this.updateMarkdownPreview(container, (editor.getValue as () => string)(), previewTabData.filePath);
         });
-        const scroll = editor.onDidScrollChange(({ scrollTop, scrollHeight, viewHeight }) => {
+        const scroll = (editor.onDidScrollChange as (fn: (e: { scrollTop: number; scrollHeight: number; viewHeight: number }) => void) => { dispose: () => void })(({ scrollTop, scrollHeight, viewHeight }) => {
             const container = previewTabData.previewContainer;
             if (!container || container.style.display === 'none') return;
             const maxScroll = scrollHeight - viewHeight;
@@ -3793,7 +3968,7 @@ class TabManager {
         };
     }
 
-    async openFile(fileName, content = '', isNew = false, filePath = null) {
+    async openFile(fileName: string, content = '', isNew = false, filePath: unknown = null) {
         if (this.tabs && typeof this.tabs.has === 'function' && this.tabs.has('Welcome')) {
             try {
                 this.closeWelcomePage();
@@ -3801,10 +3976,10 @@ class TabManager {
                 logWarn('关闭欢迎页面失败:', e);
             }
         }
-        let openOptions = {};
-        let pdfBase64 = null;
+        let openOptions: Record<string, unknown> = {};
+        let pdfBase64: string | null = null;
         if (filePath && typeof filePath === 'object' && !Array.isArray(filePath)) {
-            openOptions = filePath;
+            openOptions = filePath as Record<string, unknown>;
             filePath = openOptions.filePath || null;
         }
         if (openOptions && typeof openOptions === 'object' && typeof openOptions.pdfBase64 === 'string' && openOptions.pdfBase64.trim()) {
@@ -3813,7 +3988,7 @@ class TabManager {
 
         let uniqueKey = fileName;
         if (filePath && typeof filePath === 'string' && !isNew) {
-            uniqueKey = filePath.replace(/\\/g, '/');
+            uniqueKey = (filePath as string).replace(/\\/g, '/');
         }
 
         if (this.tabs.has(uniqueKey)) {
@@ -3830,7 +4005,7 @@ class TabManager {
             let tabId;
             let targetGroupId = this.activeGroupId || this.groupOrder[0] || 'group-1';
             if (openOptions && typeof openOptions === 'object') {
-                targetGroupId = openOptions.groupId || openOptions.targetGroupId || targetGroupId;
+                targetGroupId = (typeof openOptions.groupId === 'string' ? openOptions.groupId : typeof openOptions.targetGroupId === 'string' ? openOptions.targetGroupId : targetGroupId);
             }
 
             // If the active group is a markdown preview group, open regular files in the source code group by default.
@@ -3857,7 +4032,7 @@ class TabManager {
             }
 
             const isTempFile = !!(openOptions && typeof openOptions === 'object' && openOptions.isTempFile);
-            let targetGroup = this.groups.get(targetGroupId);
+            let targetGroup: GroupData | null | undefined = this.groups.get(targetGroupId);
             if (!targetGroup) {
                 targetGroup = this.createGroup({ afterGroupId: this.activeGroupId });
                 targetGroupId = targetGroup?.id || targetGroupId;
@@ -3897,20 +4072,20 @@ class TabManager {
             }
 
             if (this.monacoEditorManager) {
-                tabId = this.monacoEditorManager.generateTabId(fileName, filePath);
+                tabId = this.monacoEditorManager.generateTabId(fileName, filePath as string | null);
                 if (filePath) {
-                    this.monacoEditorManager.currentFilePath = filePath;
+                    this.monacoEditorManager.currentFilePath = filePath as string;
                     this.monacoEditorManager.currentFileName = fileName;
                 }
-                await this.monacoEditorManager.createNewEditor(tabId, fileName, content, filePath, { groupId: targetGroupId });
+                await this.monacoEditorManager.createNewEditor(tabId, fileName, content, filePath as string | null, { groupId: targetGroupId });
             } else {
                 tabId = `fallback-${Date.now()}`;
             }
 
             const tabElement = this.createTabElement(fileName, tabId);
-            tabElement.dataset.viewType = initialViewType;
+            (tabElement.dataset).viewType = initialViewType;
 
-            tabElement.dataset.groupId = targetGroupId;
+            (tabElement.dataset).groupId = targetGroupId;
             this.addTabDragListeners(tabElement);
 
             const tabData = {
@@ -3919,7 +4094,7 @@ class TabManager {
                 modified: isNew,
                 content: content,
                 active: true,
-                filePath: filePath,
+                filePath: filePath as string | null,
                 tabId: tabId,
                 uniqueKey: uniqueKey,
                 groupId: targetGroupId,
@@ -3962,7 +4137,7 @@ class TabManager {
 
             if (initialViewType === 'markdown-split') {
                 tabData.viewType = 'code';
-                tabElement.dataset.viewType = 'code';
+                (tabElement.dataset).viewType = 'code';
                 setTimeout(() => {
                     this.openMarkdownPreviewInNewGroup(tabData);
                 }, 100);
@@ -3972,8 +4147,10 @@ class TabManager {
         }
     }
 
-    async openDiff(files) {
-        const candidates = Array.isArray(files) ? files.filter(f => f && f.type === 'file' && f.path) : [];
+    async openDiff(files: File[]) {
+        const candidates = Array.isArray(files)
+            ? (files as { path?: string; name?: string; type?: string }[]).filter((f) => f && f.type === 'file' && f.path)
+            : [];
         if (candidates.length !== 2) {
             logWarn('openDiff 需要正好两个有效文件');
             return;
@@ -3985,7 +4162,7 @@ class TabManager {
         }
 
         const [original, modified] = candidates;
-        const normalizePath = (p) => (typeof p === 'string' ? p.replace(/\\/g, '/') : '');
+        const normalizePath = (p: string | undefined) => (typeof p === 'string' ? p.replace(/\\/g, '/') : '');
         const originalPath = normalizePath(original.path);
         const modifiedPath = normalizePath(modified.path);
         const uniqueKey = `diff:${originalPath}::${modifiedPath}`;
@@ -4003,16 +4180,16 @@ class TabManager {
         try {
             const label = `${original.name || '原文件'} vs ${modified.name || '新文件'}`;
             let targetGroupId = this.activeGroupId || this.groupOrder[0] || 'group-1';
-            let targetGroup = this.groups.get(targetGroupId);
+            let targetGroup: GroupData | null | undefined = this.groups.get(targetGroupId);
             if (!targetGroup) {
                 targetGroup = this.createGroup({ afterGroupId: this.activeGroupId });
                 targetGroupId = targetGroup?.id || targetGroupId;
             }
 
-            const readContent = async (file) => {
+            const readContent = async (file: { path?: string }) => {
                 if (window.electronAPI?.readFileContent && file?.path) {
                     try {
-                        return await window.electronAPI.readFileContent(file.path);
+                        return await window.electronAPI?.readFileContent(file.path);
                     } catch (error) {
                         logWarn('读取文件内容失败:', error);
                     }
@@ -4027,18 +4204,18 @@ class TabManager {
 
             const tabId = this.monacoEditorManager.generateTabId(label, uniqueKey);
             const tabElement = this.createTabElement(label, tabId);
-            tabElement.dataset.viewType = 'diff';
-            tabElement.dataset.groupId = targetGroupId;
+            (tabElement.dataset).viewType = 'diff';
+            (tabElement.dataset).groupId = targetGroupId;
             tabElement.classList.add('tab-type-diff');
             this.addTabDragListeners(tabElement);
 
-            const tabData = {
+            const tabData: TabData = {
                 element: tabElement,
                 fileName: label,
                 modified: false,
                 content: modifiedContent,
                 active: true,
-                filePath: modified.path,
+                filePath: modified.path || null,
                 tabId,
                 uniqueKey,
                 groupId: targetGroupId,
@@ -4046,8 +4223,8 @@ class TabManager {
                 diffMeta: {
                     originalPath,
                     modifiedPath,
-                    originalName: original.name,
-                    modifiedName: modified.name,
+                    originalName: original.name || '',
+                    modifiedName: modified.name || '',
                     originalContent,
                     modifiedContent
                 }
@@ -4088,7 +4265,7 @@ class TabManager {
         } catch (error) {
             logError('打开文件对比失败:', error);
             try {
-                logWarn('[TabOpenCompareErrorSuppressed]', error?.message || '打开文件对比失败');
+                logWarn('[TabOpenCompareErrorSuppressed]', (error as { message?: string } | null | undefined)?.message || '打开文件对比失败');
             } catch (e) {
                 logWarn('显示错误提示失败:', e);
             }
@@ -4097,21 +4274,21 @@ class TabManager {
         }
     }
 
-    syncTabDOMWithMap(fileName, filePath) {
+    syncTabDOMWithMap(fileName: string, filePath: string | null) {
         logInfo(`同步标签页DOM: ${fileName}`);
 
         const allTabs = document.querySelectorAll('.tab');
         for (const tabEl of allTabs) {
             const tabLabel = tabEl.querySelector('.tab-label');
-            const datasetFileName = typeof tabEl.dataset?.file === 'string' ? tabEl.dataset.file : '';
+            const datasetFileName = typeof tabEl.dataset?.file === 'string' ? tabEl.dataset?.file : '';
             const labelText = tabLabel?.querySelector?.('.tab-label-text')?.textContent || tabLabel?.textContent || '';
             const strippedLabel = labelText.split(' — ')[0].trim();
             const candidateName = datasetFileName || strippedLabel;
 
             if (candidateName === fileName) {
-                if (!tabEl.dataset.tabId && this.monacoEditorManager && this.monacoEditorManager.generateTabId) {
+                if (!tabEl.dataset?.tabId && this.monacoEditorManager && this.monacoEditorManager.generateTabId) {
                     const tabId = this.monacoEditorManager.generateTabId(fileName, filePath);
-                    tabEl.dataset.tabId = tabId;
+                    (tabEl.dataset).tabId = tabId;
                     logInfo(`为标签页 ${fileName} 设置 tabId: ${tabId}`);
                 }
                 break;
@@ -4119,11 +4296,11 @@ class TabManager {
         }
     }
 
-    createTabElement(fileName, tabId) {
+    createTabElement(fileName: string, tabId: string) {
         const tab = document.createElement('div');
         tab.className = 'tab';
-        tab.dataset.file = fileName;
-        tab.dataset.tabId = tabId;
+        (tab.dataset).file = fileName;
+        (tab.dataset).tabId = tabId;
         tab.draggable = true;  // 启用拖拽
 
         const label = document.createElement('span');
@@ -4141,8 +4318,8 @@ class TabManager {
         tab.appendChild(closeBtn);
 
         tab.addEventListener('click', (e) => {
-            if (!e.target.classList.contains('tab-close')) {
-                const uniqueKey = tab.dataset.uniqueKey;
+            if (!e.target?.classList?.contains('tab-close')) {
+                const uniqueKey = tab.dataset?.uniqueKey;
                 logInfo('标签页点击:', fileName, 'DOM uniqueKey:', uniqueKey);
                 if (uniqueKey && this.tabs.has(uniqueKey)) {
                     this.activateTabByUniqueKey(uniqueKey).catch(logError);
@@ -4154,7 +4331,7 @@ class TabManager {
 
         closeBtn.addEventListener('click', (e) => {
             e.stopPropagation();
-            const uniqueKey = tab.dataset.uniqueKey;
+            const uniqueKey = tab.dataset?.uniqueKey;
             logInfo('关闭标签页:', fileName, 'DOM uniqueKey:', uniqueKey);
             if (uniqueKey && this.tabs.has(uniqueKey)) {
                 this.closeTabByUniqueKey(uniqueKey);
@@ -4166,7 +4343,7 @@ class TabManager {
         tab.addEventListener('mouseup', (e) => {
             if (e.button === 1) {
                 e.preventDefault();
-                const uniqueKey = tab.dataset.uniqueKey;
+                const uniqueKey = tab.dataset?.uniqueKey;
                 logInfo('中键关闭标签页:', fileName, 'DOM uniqueKey:', uniqueKey);
                 if (uniqueKey && this.tabs.has(uniqueKey)) {
                     this.closeTabByUniqueKey(uniqueKey);
@@ -4184,14 +4361,14 @@ class TabManager {
         return tab;
     }
 
-    showTabContextMenu(event, tabElement) {
+    showTabContextMenu(event: MouseEvent, tabElement: HTMLElement) {
         if (!event || !tabElement) return;
         event.preventDefault();
         event.stopPropagation();
 
         this.hideTabContextMenu();
 
-        const uniqueKey = tabElement.dataset.uniqueKey;
+        const uniqueKey = tabElement.dataset?.uniqueKey;
         const tabData = uniqueKey ? this.tabs.get(uniqueKey) : null;
         if (!uniqueKey || !tabData) return;
 
@@ -4260,8 +4437,8 @@ class TabManager {
         menu.style.left = `${Math.max(0, left)}px`;
         menu.style.top = `${Math.max(0, top)}px`;
 
-        const hideMenu = (e) => {
-            if (!menu.contains(e.target)) {
+        const hideMenu = (e: MouseEvent) => {
+            if (!e.target || !menu.contains(e.target as Node)) {
                 this.hideTabContextMenu();
                 document.removeEventListener('click', hideMenu);
                 document.removeEventListener('contextmenu', hideMenu, true);
@@ -4278,7 +4455,7 @@ class TabManager {
         }
     }
 
-    getTabFilePath(tabData, uniqueKey) {
+    getTabFilePath(tabData: TabData | null, uniqueKey: string | null) {
         if (!tabData && !uniqueKey) return null;
         const raw = tabData?.filePath || tabData?.uniqueKey || uniqueKey || '';
         if (typeof raw !== 'string' || !raw.trim()) return null;
@@ -4288,13 +4465,13 @@ class TabManager {
         return null;
     }
 
-    openInSystemExplorer(filePath) {
+    openInSystemExplorer(filePath: string) {
         try {
             if (!filePath) return;
             if (window.electronAPI?.openPath) {
-                window.electronAPI.openPath(filePath, { reveal: true });
+                window.electronAPI?.openPath(filePath, { reveal: true });
             } else if (window.electronAPI?.showItemInFolder) {
-                window.electronAPI.showItemInFolder(filePath);
+                window.electronAPI?.showItemInFolder(filePath);
             } else if (window.electron?.shell?.showItemInFolder) {
                 window.electron.shell.showItemInFolder(filePath);
             } else if (window.electron?.shell?.openPath) {
@@ -4305,13 +4482,13 @@ class TabManager {
         }
     }
 
-    closeOtherTabsByUniqueKey(uniqueKey) {
+    closeOtherTabsByUniqueKey(uniqueKey: string) {
         if (!uniqueKey) return;
         const tabData = this.tabs.get(uniqueKey);
         if (!tabData) return;
         const groupId = tabData.groupId || this.activeGroupId;
         const group = groupId ? this.groups.get(groupId) : null;
-        let tabsToClose = [];
+        let tabsToClose: string[] = [];
         if (group && Array.isArray(group.tabOrder)) {
             tabsToClose = group.tabOrder.filter(key => key !== uniqueKey);
         } else {
@@ -4329,7 +4506,7 @@ class TabManager {
         });
     }
 
-    closeTabsToRightByUniqueKey(uniqueKey) {
+    closeTabsToRightByUniqueKey(uniqueKey: string) {
         if (!uniqueKey) return;
         const tabData = this.tabs.get(uniqueKey);
         if (!tabData) return;
@@ -4352,7 +4529,7 @@ class TabManager {
         });
     }
 
-    addTabDragListeners(tab) {
+    addTabDragListeners(tab: HTMLElement) {
         if (!tab || tab._dragListenersBound) {
             return;
         }
@@ -4363,15 +4540,16 @@ class TabManager {
 
         const ensureTabBar = () => {
             const parent = tab.parentNode;
-            if (parent) {
+            if (parent instanceof HTMLElement) {
                 this.bindTabBarEvents(parent);
+                return parent;
             }
-            return parent;
+            return null;
         };
 
         const tabBar = ensureTabBar();
 
-        const forwardDragHover = (event) => {
+        const forwardDragHover = (event: DragEvent) => {
             if (!event) {
                 return;
             }
@@ -4385,8 +4563,8 @@ class TabManager {
 
         tab.addEventListener('dragstart', (e) => {
             this.draggedTab = tab;
-            const uniqueKey = tab.dataset.uniqueKey;
-            const groupId = tab.dataset.groupId || tab.parentElement?.dataset.groupId || tab.closest('.editor-group')?.dataset.groupId || this.activeGroupId;
+            const uniqueKey = tab.dataset?.uniqueKey as string;
+            const groupId = (tab.dataset?.groupId || tab.parentElement?.dataset?.groupId || tab.closest('.editor-group')?.dataset?.groupId || this.activeGroupId || '') as string;
             this.draggedTabInfo = { uniqueKey, groupId };
             this.dropHandled = false;
             this.lastTabDropInfo = null;
@@ -4395,11 +4573,13 @@ class TabManager {
             tab.style.opacity = '0.5';
             this.tabDragInProgress = true;
 
-            e.dataTransfer.effectAllowed = 'move';
-            if (uniqueKey) {
-                e.dataTransfer.setData('application/oicpp-tab', uniqueKey);
+            if (e.dataTransfer) {
+                e.dataTransfer.effectAllowed = 'move';
+                if (uniqueKey) {
+                    e.dataTransfer.setData('application/oicpp-tab', uniqueKey);
+                }
+                e.dataTransfer.setData('text/plain', uniqueKey || '');
             }
-            e.dataTransfer.setData('text/plain', uniqueKey || '');
 
             try {
                 const rect = tab.getBoundingClientRect();
@@ -4407,22 +4587,26 @@ class TabManager {
                 canvas.width = rect.width;
                 canvas.height = rect.height;
                 const ctx = canvas.getContext('2d');
+                if (ctx) {
+                    const tabEl = tab as Element;
+                    ctx.fillStyle = getComputedStyle(tabEl).backgroundColor || '#2d2d30';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-                ctx.fillStyle = getComputedStyle(tab).backgroundColor || '#2d2d30';
-                ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-                ctx.fillStyle = getComputedStyle(tab).color || '#cccccc';
-                ctx.font = getComputedStyle(tab).font || '13px "Segoe UI", sans-serif';
-                const label = tab.querySelector('.tab-label');
-                if (label) {
-                    ctx.fillText(label.textContent, 10, canvas.height / 2 + 5);
+                    ctx.fillStyle = getComputedStyle(tabEl).color || '#cccccc';
+                    ctx.font = getComputedStyle(tabEl).font || '13px "Segoe UI", sans-serif';
+                    const label = tab.querySelector('.tab-label');
+                    if (label) {
+                        ctx.fillText(label.textContent || '', 10, canvas.height / 2 + 5);
+                    }
                 }
 
                 const dataUrl = canvas.toDataURL('image/png');
                 if (dataUrl && dataUrl.startsWith('data:')) {
                     const img = new Image();
                     img.onload = () => {
-                        e.dataTransfer.setDragImage(img, rect.width / 2, rect.height / 2);
+                        if (e.dataTransfer) {
+                            e.dataTransfer.setDragImage(img as Element, rect.width / 2, rect.height / 2);
+                        }
                     };
                     img.src = dataUrl;
                 } else {
@@ -4431,7 +4615,9 @@ class TabManager {
             } catch (err) {
                 const dragImage = new Image();
                 dragImage.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=';
-                e.dataTransfer.setDragImage(dragImage, 0, 0);
+                if (e.dataTransfer) {
+                    e.dataTransfer.setDragImage(dragImage as Element, 0, 0);
+                }
             }
 
             if (this.canSplitGroup(groupId)) {
@@ -4444,7 +4630,7 @@ class TabManager {
         tab.addEventListener('dragend', (e) => {
             const shouldFallback = !this.dropHandled && this.lastTabDropInfo && this.draggedTabInfo;
             if (shouldFallback) {
-                const fallbackInfo = { ...this.lastTabDropInfo };
+                const fallbackInfo = { ...this.lastTabDropInfo } as { tabBar?: HTMLElement; targetGroupId: string; targetIndex?: number; beforeElement?: HTMLElement | null };
                 const applied = this.applyTabDrop(fallbackInfo);
             }
 
@@ -4472,25 +4658,26 @@ class TabManager {
         tab._dragListenersBound = true;
     }
 
-    getDragAfterElement(container, x) {
+    getDragAfterElement(container: HTMLElement, x: number) {
         const draggableElements = [...container.querySelectorAll('.tab:not(.dragging):not(.tab-placeholder)')];
 
-        return draggableElements.reduce((closest, child) => {
+        return draggableElements.reduce<{ offset: number; element: HTMLElement } | null>((closest, child) => {
             const box = child.getBoundingClientRect();
             const offset = x - box.left - box.width / 2;
-
-            if (offset < 0 && offset > (closest.offset || Number.NEGATIVE_INFINITY)) {
-                return { offset: offset, element: child };
-            } else {
-                return closest;
+            const closestOffset = closest?.offset || Number.NEGATIVE_INFINITY;
+            if (offset < 0 && offset > closestOffset) {
+                return { offset, element: child as HTMLElement };
             }
-        }, {}).element || null;
+            return closest;
+        }, null)?.element || null;
     }
 
-    reorderTabs(draggedTab, targetTab) {
-        const tabBar = draggedTab.parentNode;
-        const draggedIndex = Array.from(tabBar.children).indexOf(draggedTab);
-        const targetIndex = Array.from(tabBar.children).indexOf(targetTab);
+    reorderTabs(draggedTab: HTMLElement, targetTab: HTMLElement) {
+        const tabBar = draggedTab.parentNode as HTMLElement | null;
+        if (!tabBar) return;
+        const children = Array.from(tabBar.children as unknown as HTMLElement[]);
+        const draggedIndex = children.indexOf(draggedTab);
+        const targetIndex = children.indexOf(targetTab);
 
         if (draggedIndex < targetIndex) {
             tabBar.insertBefore(draggedTab, targetTab.nextSibling);
@@ -4498,12 +4685,12 @@ class TabManager {
             tabBar.insertBefore(draggedTab, targetTab);
         }
 
-        const groupId = tabBar?.dataset?.groupId || null;
+        const groupId = tabBar.dataset?.groupId || null;
         this.syncTabOrder(groupId);
     }
 
 
-    syncTabOrder(groupId = null) {
+    syncTabOrder(groupId: string | null = null) {
         if (groupId) {
             this.syncGroupTabs(groupId);
         } else {
@@ -4511,14 +4698,14 @@ class TabManager {
         }
     }
 
-    createEditorPane(fileName, content = '') {
+    createEditorPane(fileName: string, content = '') {
         return null;
     }
 
     async switchToNextTab() {
         if (this.tabOrder.length <= 1) return;
 
-        const currentIndex = this.tabOrder.indexOf(this.activeTab);
+        const currentIndex = this.tabOrder.indexOf(this.activeTab || '');
         const nextIndex = (currentIndex + 1) % this.tabOrder.length;
         const nextTab = this.tabOrder[nextIndex];
 
@@ -4528,14 +4715,14 @@ class TabManager {
     async switchToPreviousTab() {
         if (this.tabOrder.length <= 1) return;
 
-        const currentIndex = this.tabOrder.indexOf(this.activeTab);
+        const currentIndex = this.tabOrder.indexOf(this.activeTab || '');
         const prevIndex = (currentIndex - 1 + this.tabOrder.length) % this.tabOrder.length;
         const prevTab = this.tabOrder[prevIndex];
 
         await this.activateTab(prevTab);
     }
 
-    isAltWheelTabSwitchTarget(target) {
+    isAltWheelTabSwitchTarget(target: EventTarget) {
         if (!(target instanceof Element)) {
             return false;
         }
@@ -4551,12 +4738,12 @@ class TabManager {
         return Boolean(target.closest('#editor-groups, .editor-groups, .editor-group, .editor-area, .tab-bar, .tab, .monaco-editor, .monaco-editor-container'));
     }
 
-    handleAltWheelTabSwitch(event) {
+    handleAltWheelTabSwitch(event: WheelEvent) {
         if (!event?.altKey) {
             return;
         }
 
-        if (!this.isAltWheelTabSwitchTarget(event.target)) {
+        if (!event.target || !this.isAltWheelTabSwitchTarget(event.target)) {
             return;
         }
 
@@ -4587,7 +4774,7 @@ class TabManager {
         });
     }
 
-    markTabAsModified(fileName) {
+    markTabAsModified(fileName: string) {
         const tabData = this.getTabByFileName(fileName);
         if (tabData && !tabData.modified) {
             tabData.modified = true;
@@ -4595,7 +4782,7 @@ class TabManager {
         }
     }
 
-    markTabAsModifiedByUniqueKey(uniqueKey) {
+    markTabAsModifiedByUniqueKey(uniqueKey: string) {
         const tabData = this.tabs.get(uniqueKey);
         if (tabData && !tabData.modified) {
             tabData.modified = true;
@@ -4603,7 +4790,7 @@ class TabManager {
         }
     }
 
-    markTabAsSaved(fileName) {
+    markTabAsSaved(fileName: string) {
         const tabData = this.getTabByFileName(fileName);
         if (tabData && tabData.modified) {
             tabData.modified = false;
@@ -4611,7 +4798,7 @@ class TabManager {
         }
     }
 
-    markTabAsSavedByUniqueKey(uniqueKey) {
+    markTabAsSavedByUniqueKey(uniqueKey: string) {
         const tabData = this.tabs.get(uniqueKey);
         if (tabData && tabData.modified) {
             tabData.modified = false;
@@ -4641,7 +4828,7 @@ class TabManager {
         if (this.isDiscardCloseInProgress()) {
             return 0;
         }
-        if (!window.electronAPI || typeof window.electronAPI.saveFile !== 'function') {
+        if (!window.electronAPI || typeof window.electronAPI?.saveFile !== 'function') {
             logWarn('[TabManager][自动保存] saveFile API 不可用，跳过自动保存');
             return 0;
         }
@@ -4665,7 +4852,7 @@ class TabManager {
             if (!filePath || typeof filePath !== 'string') {
                 continue;
             }
-            if ((window.oicppApp && typeof window.oicppApp.isCloudFilePath === 'function' && window.oicppApp.isCloudFilePath(filePath)) || /^cloud:/i.test(filePath)) {
+            if ((window.oicppApp && typeof window.oicppApp?.isCloudFilePath === 'function' && window.oicppApp?.isCloudFilePath(filePath)) || /^cloud:/i.test(filePath)) {
                 continue;
             }
 
@@ -4675,7 +4862,7 @@ class TabManager {
             }
 
             try {
-                await window.electronAPI.saveFile(filePath, content);
+                await window.electronAPI?.saveFile(filePath, content);
                 if (typeof this.markTabAsSavedByUniqueKey === 'function') {
                     this.markTabAsSavedByUniqueKey(uniqueKey);
                 } else if (typeof this.markTabAsSaved === 'function') {
@@ -4705,7 +4892,7 @@ class TabManager {
     }
 
     closeOtherTabs() {
-        const currentKey = this.activeTabKey || this.findUniqueKeyByFileName(this.activeTab);
+        const currentKey = this.activeTabKey || (this.activeTab ? this.findUniqueKeyByFileName(this.activeTab) : null);
         if (!currentKey) return;
 
         const tabsToClose = [...this.tabs.keys()].filter(key => key !== currentKey);
@@ -4733,16 +4920,18 @@ class TabManager {
         }
 
         if (editorArea) {
-            editorArea.style.display = 'none';
+            if (editorArea.style) {
+                editorArea.style.display = 'none';
+            }
         }
         welcomeContainer.style.display = 'block';
 
         if (window.sidebarManager) {
             try {
-                if (typeof window.sidebarManager.hideForWelcome === 'function') {
-                    window.sidebarManager.hideForWelcome();
-                } else if (typeof window.sidebarManager.disableResize === 'function') {
-                    window.sidebarManager.disableResize();
+                if (typeof window.sidebarManager?.hideForWelcome === 'function') {
+                    window.sidebarManager?.hideForWelcome();
+                } else if (typeof window.sidebarManager?.disableResize === 'function') {
+                    window.sidebarManager?.disableResize();
                 }
             } catch (e) { logWarn('隐藏侧边栏(欢迎页)失败:', e); }
         }
@@ -4760,7 +4949,7 @@ class TabManager {
             content: this.getWelcomePageContent(),
             modified: false,
             isWelcome: true
-        };
+        } as unknown as TabData;
 
         this.tabs.set('Welcome', welcomeTab);
         this.activeTab = 'Welcome';
@@ -4769,7 +4958,9 @@ class TabManager {
     showWelcomeContent() {
         const editorArea = document.querySelector('.editor-area');
         if (editorArea) {
-            editorArea.style.display = 'none';
+            if (editorArea.style) {
+                editorArea.style.display = 'none';
+            }
         }
 
         let welcomeContainer = document.getElementById('welcome-container');
@@ -4795,10 +4986,10 @@ class TabManager {
 
         if (window.sidebarManager) {
             try {
-                if (typeof window.sidebarManager.hideForWelcome === 'function') {
-                    window.sidebarManager.hideForWelcome();
-                } else if (typeof window.sidebarManager.disableResize === 'function') {
-                    window.sidebarManager.disableResize();
+                if (typeof window.sidebarManager?.hideForWelcome === 'function') {
+                    window.sidebarManager?.hideForWelcome();
+                } else if (typeof window.sidebarManager?.disableResize === 'function') {
+                    window.sidebarManager?.disableResize();
                 }
             } catch (e) { logWarn('隐藏侧边栏(欢迎页)失败:', e); }
         }
@@ -4806,12 +4997,13 @@ class TabManager {
         welcomeContainer.style.display = 'block';
     }
 
-    setupWelcomeEventListeners(container) {
+    setupWelcomeEventListeners(container: HTMLElement) {
         const actions = container.querySelectorAll('.welcome-action');
         actions.forEach(action => {
             action.addEventListener('click', (e) => {
                 e.preventDefault();
-                const actionType = e.currentTarget.dataset.action;
+                const actionType = (e.currentTarget as HTMLElement)?.dataset?.action;
+                if (!actionType) return;
                 this.handleWelcomeAction(actionType);
             });
         });
@@ -4820,14 +5012,14 @@ class TabManager {
         this.updateWelcomeLogo(container);
     }
 
-    async updateWelcomeLogo(container) {
+    async updateWelcomeLogo(container: HTMLElement) {
         const img = container.querySelector('.welcome-logo-image');
         if (!img) return;
 
         let logoPath = '';
-        if (window.electronAPI && typeof window.electronAPI.getUserIconPath === 'function') {
+        if (window.electronAPI && typeof window.electronAPI?.getUserIconPath === 'function') {
             try {
-                logoPath = await window.electronAPI.getUserIconPath();
+                logoPath = await window.electronAPI?.getUserIconPath();
             } catch (_) {
                 logoPath = '';
             }
@@ -4843,9 +5035,9 @@ class TabManager {
         }
     }
 
-    async loadRecentFiles(container) {
+    async loadRecentFiles(container: HTMLElement) {
         try {
-            const recentFiles = await window.electronAPI.getRecentFiles();
+            const recentFiles = (await window.electronAPI?.getRecentFiles()) as Array<{ path?: string; name?: string }>;
             const recentContainer = container.querySelector('#welcome-recent');
 
             if (!recentContainer) return;
@@ -4858,7 +5050,7 @@ class TabManager {
                     </div>
                 `;
                 if (window.uiIcons && typeof window.uiIcons.hydrate === 'function') {
-                    window.uiIcons.hydrate(recentContainer);
+                    window.uiIcons.hydrate(recentContainer as HTMLElement);
                 }
                 return;
             }
@@ -4875,15 +5067,15 @@ class TabManager {
             `).join('');
 
             if (window.uiIcons && typeof window.uiIcons.hydrate === 'function') {
-                window.uiIcons.hydrate(recentContainer);
+                window.uiIcons.hydrate(recentContainer as HTMLElement);
             }
 
             const recentItems = recentContainer.querySelectorAll('.welcome-recent-item[data-path]');
             recentItems.forEach(item => {
                 item.addEventListener('click', async (e) => {
-                    const filePath = e.currentTarget.dataset.path;
+                    const filePath = (e.currentTarget as HTMLElement)?.dataset?.path;
                     if (filePath) {
-                        const success = await window.electronAPI.openRecentFile(filePath);
+                        const success = await window.electronAPI?.openRecentFile(filePath);
                         if (!success) {
                             logWarn('[RecentFileOpenErrorSuppressed]', '无法打开文件，文件可能已被删除或移动。');
                         }
@@ -4895,7 +5087,7 @@ class TabManager {
         }
     }
 
-    handleWelcomeAction(actionType) {
+    handleWelcomeAction(actionType: string) {
         logInfo('欢迎页面操作:', actionType);
 
         switch (actionType) {
@@ -4931,15 +5123,17 @@ class TabManager {
         }
 
         if (editorArea) {
-            editorArea.style.display = 'block';
+            if (editorArea.style) {
+                editorArea.style.display = 'block';
+            }
         }
 
         if (window.sidebarManager) {
             try {
-                if (typeof window.sidebarManager.showForEditor === 'function') {
-                    window.sidebarManager.showForEditor();
-                } else if (typeof window.sidebarManager.enableResize === 'function') {
-                    window.sidebarManager.enableResize();
+                if (typeof window.sidebarManager?.showForEditor === 'function') {
+                    window.sidebarManager?.showForEditor();
+                } else if (typeof window.sidebarManager?.enableResize === 'function') {
+                    window.sidebarManager?.enableResize();
                 }
             } catch (e) { logWarn('恢复侧边栏(退出欢迎页)失败:', e); }
         }
@@ -4955,15 +5149,15 @@ class TabManager {
 
 
     getSelectedText() {
-        const activeTab = this.getTabByFileName(this.activeTab);
+        const activeTab = this.activeTab ? this.getTabByFileName(this.activeTab) : null;
         if (activeTab && this.monacoEditorManager) {
             return this.monacoEditorManager.getSelectedText(activeTab.fileName);
         }
         return '';
     }
 
-    insertText(text) {
-        const activeTab = this.getTabByFileName(this.activeTab);
+    insertText(text: string) {
+        const activeTab = this.activeTab ? this.getTabByFileName(this.activeTab) : null;
         if (activeTab && this.monacoEditorManager) {
             this.monacoEditorManager.insertText(activeTab.fileName, text);
         }
@@ -4974,7 +5168,7 @@ class TabManager {
     }
 
     getUnsavedFiles() {
-        const unsavedFiles = [];
+        const unsavedFiles = [] as unknown[];
         for (const [uniqueKey, tabData] of this.tabs.entries()) {
             if (this.isNonFileTab(tabData)) continue;
             if (tabData.modified) {
@@ -4986,7 +5180,7 @@ class TabManager {
 
     // 欢迎页、PDF、Markdown 预览等标签不是可写入磁盘的文档，
     // 关闭/保存全部时必须跳过，否则欢迎页会被当成未命名文件要求另存（issue #548）。
-    isNonFileTab(tab) {
+    isNonFileTab(tab: TabData | null) {
         if (!tab) return true;
         if (tab.isWelcome) return true;
         if (tab.fileName === 'Welcome') return true;
@@ -4994,12 +5188,12 @@ class TabManager {
         return false;
     }
 
-    async saveFile(fileName) {
+    async saveFile(fileName: string) {
         const tab = this.getTabByFileName(fileName);
         if (!tab) return false;
         const uniqueKey = tab.uniqueKey || this.findUniqueKeyByFileName(fileName);
         try {
-            const result = await this.monacoEditorManager?.saveFile?.(fileName);
+            const result = await this.monacoEditorManager?.saveFile?.(fileName) as { success?: boolean; error?: string } | undefined;
             if (result && result.success === false) {
                 throw new Error(result.error || '保存失败');
             }
@@ -5019,11 +5213,11 @@ class TabManager {
         if (this.isDiscardCloseInProgress()) {
             return { success: true, failures: [] };
         }
-        const failures = [];
-        const tasks = [];
-        const isCloudPath = (p) => {
-            if (window.oicppApp && typeof window.oicppApp.isCloudFilePath === 'function') {
-                return window.oicppApp.isCloudFilePath(p);
+        const failures = [] as unknown[];
+        const tasks = [] as unknown[];
+        const isCloudPath = (p: string) => {
+            if (window.oicppApp && typeof window.oicppApp?.isCloudFilePath === 'function') {
+                return window.oicppApp?.isCloudFilePath(p);
             }
             return typeof p === 'string' && /^cloud:/i.test(p);
         };
@@ -5046,17 +5240,17 @@ class TabManager {
                     }
                     tasks.push((async () => {
                         try {
-                            const savedPath = await window.electronAPI.saveAsFile(content);
+                            const savedPath = await window.electronAPI?.saveAsFile(content || '');
                             if (!savedPath) {
                                 failures.push({ fileName: tab.fileName, error: '未选择保存位置' });
                                 return;
                             }
                             try {
-                                this.updateTabPathBySource(null, savedPath, null, uniqueKey);
+                                this.updateTabPathBySource(null, savedPath as string, null, uniqueKey);
                             } catch (_) { }
                             this.markTabAsSavedByUniqueKey(String(savedPath).replace(/\\/g, '/'));
                         } catch (e) {
-                            failures.push({ fileName: tab.fileName, error: e?.message || String(e) });
+                            failures.push({ fileName: tab.fileName, error: (e as { message?: string } | null | undefined)?.message || String(e) });
                         }
                     })());
                     continue;
@@ -5065,13 +5259,13 @@ class TabManager {
                 if (isCloudPath(filePath)) {
                     tasks.push((async () => {
                         try {
-                            if (window.oicppApp && typeof window.oicppApp.saveCloudFileToServer === 'function') {
-                                const ok = await window.oicppApp.saveCloudFileToServer(filePath, content);
+                            if (window.oicppApp && typeof window.oicppApp?.saveCloudFileToServer === 'function') {
+                                const ok = await window.oicppApp?.saveCloudFileToServer(filePath, content);
                                 if (!ok) throw new Error('云文件保存失败');
                                 this.markTabAsSavedByUniqueKey(uniqueKey);
                             }
                         } catch (e) {
-                            failures.push({ fileName: tab.fileName, error: e?.message || String(e) });
+                            failures.push({ fileName: tab.fileName, error: (e as { message?: string } | null | undefined)?.message || String(e) });
                         }
                     })());
                     continue;
@@ -5079,13 +5273,14 @@ class TabManager {
 
                 if (typeof window.electronAPI?.saveFile === 'function') {
                     tasks.push(
-                        window.electronAPI.saveFile(filePath, content).then((result) => {
-                            if (result?.success === false) {
-                                throw new Error(result?.error || '写入失败');
+                        window.electronAPI?.saveFile(filePath, content).then((result) => {
+                            const res = result as { success?: boolean; error?: string } | undefined;
+                            if (res?.success === false) {
+                                throw new Error(res?.error || '写入失败');
                             }
                             this.markTabAsSavedByUniqueKey(uniqueKey);
                         }).catch((e) => {
-                            failures.push({ fileName: tab.fileName, error: e?.message || String(e) });
+                            failures.push({ fileName: tab.fileName, error: (e as { message?: string } | null | undefined)?.message || String(e) });
                             (window.logWarn || console.warn)('保存文件失败:', filePath, e);
                         })
                     );
@@ -5093,7 +5288,7 @@ class TabManager {
                     failures.push({ fileName: tab.fileName, error: '保存接口不可用' });
                 }
             } catch (e) {
-                failures.push({ fileName: tab?.fileName, error: e?.message || String(e) });
+                failures.push({ fileName: tab?.fileName, error: (e as { message?: string } | null | undefined)?.message || String(e) });
                 (window.logWarn || console.warn)('保存标签失败:', tab?.fileName, e);
             }
         }
@@ -5111,14 +5306,14 @@ class TabManager {
         input.click();
 
         input.addEventListener('change', (e) => {
-            const files = e.target.files;
+            const files = (e.target as HTMLInputElement).files as FileList;
             if (files.length > 0) {
                 const file = files[0];
                 const fileName = file.name;
 
                 const reader = new FileReader();
                 reader.onload = (e) => {
-                    const content = e.target.result;
+                    const content = (e.target as FileReader).result as string;
                     this.openFile(fileName, content);
                 };
                 reader.readAsText(file);
@@ -5138,14 +5333,14 @@ class TabManager {
         input.click();
 
         input.addEventListener('change', (e) => {
-            const files = e.target.files;
-            const fileNames = Array.from(files).map(file => file.webkitRelativePath.split('/').pop());
+            const files = (e.target as HTMLInputElement).files as FileList;
+            const fileNames = Array.from(files).map(file => file.webkitRelativePath.split('/').pop() as string);
 
             fileNames.forEach(fileName => {
-                const file = Array.from(files).find(f => f.webkitRelativePath.endsWith(fileName));
+                const file = Array.from(files).find(f => f.webkitRelativePath.endsWith(fileName)) as File;
                 const reader = new FileReader();
                 reader.onload = (e) => {
-                    const content = e.target.result;
+                    const content = (e.target as FileReader).result as string;
                     this.openFile(fileName, content);
                 };
                 reader.readAsText(file);
@@ -5155,7 +5350,7 @@ class TabManager {
         });
     }
 
-    createFileFromTemplate(templateName) {
+    createFileFromTemplate(templateName: string) {
         let content = '';
         switch (templateName) {
             case 'cpp':
@@ -5206,7 +5401,7 @@ void hello() {
             content: this.getWelcomePageContent(),
             modified: false,
             isWelcome: true
-        };
+        } as unknown as TabData;
 
         this.tabs.set('Welcome', welcomeTab);
 
@@ -5258,20 +5453,21 @@ void hello() {
 
     updateTabsUI() {
         this.groups.forEach((group) => {
-            if (!group?.tabBar) {
+            const tabBar = group.tabBar;
+            if (!tabBar) {
                 return;
             }
-            group.tabBar.innerHTML = '';
+            tabBar.innerHTML = '';
             group.tabs?.forEach((tab) => {
                 if (tab?.element instanceof Element) {
-                    group.tabBar.appendChild(tab.element);
-                    tab.element.dataset.groupId = group.id;
+                    tabBar.appendChild(tab.element);
+                    (tab.element.dataset).groupId = group.id;
                 }
             });
         });
     }
 
-    updateTabTitle(oldName, newName) {
+    updateTabTitle(oldName: string, newName: string) {
         const tab = this.getTabByFileName(oldName);
         if (!tab) {
             return;
@@ -5288,9 +5484,9 @@ void hello() {
         tab.fileName = newName;
 
         if (tab.element) {
-            tab.element.dataset.file = newName;
+            (tab.element.dataset).file = newName;
             if (usesFileNameKey && newUniqueKey) {
-                tab.element.dataset.uniqueKey = newUniqueKey;
+                (tab.element.dataset).uniqueKey = newUniqueKey;
             }
         }
 
@@ -5329,7 +5525,7 @@ void hello() {
         logInfo('标签页标题已更新:', oldName, '->', newName);
     }
 
-    closeTabByFileName(fileName, options = {}) {
+    closeTabByFileName(fileName: string, options: Record<string, unknown> = {}) {
         const tab = this.getTabByFileName(fileName);
         if (tab) {
             this.closeTab(fileName, options);
@@ -5337,7 +5533,7 @@ void hello() {
         }
     }
 
-    updateTabPath(fileName, newPath) {
+    updateTabPath(fileName: string, newPath: string) {
         const tab = this.getTabByFileName(fileName);
         if (tab) {
             tab.filePath = newPath;
@@ -5347,15 +5543,15 @@ void hello() {
     }
 
 
-    updateTabPathBySource(oldPath, newPath, newFileName = null, targetUniqueKey = null) {
+    updateTabPathBySource(oldPath: string | null, newPath: string, newFileName: string | null = null, targetUniqueKey: string | null = null) {
         try {
             if (!newPath) return;
-            const norm = (p) => String(p || '').replace(/\\/g, '/');
+            const norm = (p: unknown) => String(p || '').replace(/\\/g, '/');
             const oldKey = norm(oldPath);
             const newPathKey = norm(newPath);
 
-            let tabData = null;
-            let actualOldKey = oldKey;
+            let tabData: TabData | null = null;
+            let actualOldKey: string | null = oldKey;
             if (targetUniqueKey != null) {
                 actualOldKey = norm(targetUniqueKey);
                 tabData = this.tabs.get(actualOldKey) || null;
@@ -5377,7 +5573,7 @@ void hello() {
             } else if (oldPath === null) {
                 // 仅未命名文件另存为允许按当前激活标签定位。
                 actualOldKey = this.activeTabKey;
-                const active = this.tabs.get(actualOldKey);
+                const active = this.tabs.get(actualOldKey as string);
                 if (active && !active.filePath && !this.isNonFileTab(active)) {
                     tabData = active;
                 }
@@ -5401,7 +5597,7 @@ void hello() {
                 this.tabs.delete(newKey);
             }
 
-            this.tabs.delete(actualOldKey);
+            this.tabs.delete(actualOldKey as string);
             const previousPath = tabData.filePath;
             tabData.filePath = newPath;
             tabData.uniqueKey = newKey;
@@ -5421,12 +5617,12 @@ void hello() {
                     if (group.activeTabKey === actualOldKey) {
                         group.activeTabKey = newKey;
                     }
-                    if (group.tabs && group.tabs.has(actualOldKey)) {
-                        group.tabs.delete(actualOldKey);
+                    if (group.tabs && group.tabs.has(actualOldKey as string)) {
+                        group.tabs.delete(actualOldKey as string);
                         group.tabs.set(newKey, tabData);
                     }
                     if (Array.isArray(group.tabOrder)) {
-                        const idx = group.tabOrder.indexOf(actualOldKey);
+                        const idx = group.tabOrder.indexOf(actualOldKey as string);
                         if (idx !== -1) group.tabOrder[idx] = newKey;
                     }
                 }
@@ -5435,7 +5631,7 @@ void hello() {
             try {
                 let tabEl = tabData.element;
                 if (!tabEl && tabData.tabId) {
-                    tabEl = document.querySelector(`.tab[data-tab-id="${tabData.tabId}"]`);
+                    tabEl = document.querySelector(`.tab[data-tab-id="${tabData.tabId}"]`) as HTMLElement | null;
                 }
                 if (tabEl) {
                     tabEl.dataset.uniqueKey = newKey;
@@ -5463,10 +5659,10 @@ void hello() {
                 // both cases so subsequent saves and compiles use the renamed file.
                 const editorManager = this.monacoEditorManager || window.monacoEditorManager || window.editorManager;
                 if (editorManager && tabData.tabId && !isPreview) {
-                    if (typeof editorManager.updateTabFilePath === 'function') {
-                        editorManager.updateTabFilePath(tabData.tabId, newPath);
+                    const mm = editorManager as { updateTabFilePath?: (tabId: string, path: string) => void; tabIdToFilePath?: Map<string, string>; editors?: Map<string, { filePath?: string; fileName?: string }> };
+                    if (typeof mm.updateTabFilePath === 'function') {
+                        mm.updateTabFilePath(tabData.tabId, newPath);
                     } else {
-                        const mm = editorManager;
                         try { mm.tabIdToFilePath && mm.tabIdToFilePath.set(tabData.tabId, newPath); } catch (_) { }
                         try {
                             const ed = mm.editors && mm.editors.get(tabData.tabId);
@@ -5485,7 +5681,7 @@ void hello() {
 
             // Markdown 预览与源文件共用路径，但拥有独立的标签 key。
             if (!isPreview) {
-                const previewKey = actualOldKey + '::preview';
+                const previewKey = (actualOldKey as string) + '::preview';
                 const preview = this.tabs.get(previewKey);
                 if (preview && preview.viewType === 'markdown-preview') {
                     preview.sourceTabKey = newKey;
@@ -5499,7 +5695,7 @@ void hello() {
 
 
 
-    updateTabPathsUnderDirectory(oldDir, newDir) {
+    updateTabPathsUnderDirectory(oldDir: string, newDir: string) {
         if (!oldDir || !newDir) return;
         const oldPrefix = this.normalizePathSlashes(oldDir).replace(/\/+$/, '') + '/';
         const newPrefix = this.normalizePathSlashes(newDir).replace(/\/+$/, '') + '/';
@@ -5514,7 +5710,7 @@ void hello() {
         }
     }
 
-    setFilePath(fileName, filePath) {
+    setFilePath(fileName: string, filePath: string) {
         const tab = this.getTabByFileName(fileName);
         if (tab) {
             tab.filePath = filePath;
@@ -5527,8 +5723,8 @@ void hello() {
         this.closeWelcomePage();
 
         if (window.sidebar && window.sidebar.panels && window.sidebar.panels.files) {
-            const fileExplorer = window.sidebar.panels.files;
-            if (fileExplorer && fileExplorer.createNewFile) {
+            const fileExplorer = window.sidebar.panels.files as { createNewFile?: () => void } | undefined;
+            if (fileExplorer && typeof fileExplorer.createNewFile === 'function') {
                 await fileExplorer.createNewFile();
                 return;
             }
@@ -5537,11 +5733,11 @@ void hello() {
         logError('TabManager: 文件管理器不可用，无法创建新文件');
         if (window.dialogManager) {
             try { logError('[DialogError]', { message: '请先打开一个工作区文件夹', from: 'TabManager.createNewCppFile' }); } catch (_) { }
-            window.dialogManager.showError('请先打开一个工作区文件夹');
+            window.dialogManager?.showError('请先打开一个工作区文件夹');
         }
     }
 
-    updateAllEditorsSettings(settings) {
+    updateAllEditorsSettings(settings: Record<string, unknown>) {
         if (!this.monacoEditorManager) {
             this.tryGetEditorManagerReference();
         }
@@ -5589,7 +5785,9 @@ void hello() {
 
         const editorArea = document.querySelector('.editor-area');
         if (editorArea) {
-            editorArea.style.display = 'block';
+            if (editorArea.style) {
+                editorArea.style.display = 'block';
+            }
             editorArea.innerHTML = '';
         }
 
@@ -5599,8 +5797,8 @@ void hello() {
             this.monacoEditorManager.currentFileName = null;
         }
 
-        if (window.sidebarManager && window.sidebarManager.enableResize) {
-            window.sidebarManager.enableResize();
+        if (window.sidebarManager && window.sidebarManager?.enableResize) {
+            window.sidebarManager?.enableResize();
         }
     }
 }
@@ -5608,6 +5806,7 @@ void hello() {
 let tabManager;
 document.addEventListener('DOMContentLoaded', () => {
     tabManager = new TabManager();
-    window.tabManager = tabManager;
+    const tm: unknown = tabManager;
+    window.tabManager = tm as Window['tabManager'];
     logInfo('标签页管理器已初始化');
 });
