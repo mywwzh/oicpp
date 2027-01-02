@@ -46,13 +46,13 @@ async function setUserIconPath() {
 async function initializeApp() {
     try {
         logInfo('初始化标题栏管理器...');
-        window.titlebarManager = new TitlebarManager();
+        window.titlebarManager = new (window.TitlebarManager as new () => InstanceType<typeof import('./titlebar').default>)();
   
         logInfo('初始化侧边栏管理器...');
         window.sidebarManager = new SidebarManager();
-        window.sampleTester = window.sidebarManager.getPanelManager('samples');
-        window.codeComparer = window.sidebarManager.getPanelManager('compare');
-        window.cloudSyncPanel = window.sidebarManager.getPanelManager('cloud');
+        window.sampleTester = window.sidebarManager.getPanelManager('samples') as SampleTester;
+        window.codeComparer = window.sidebarManager.getPanelManager('compare') as CodeComparer;
+        window.cloudSyncPanel = window.sidebarManager.getPanelManager('cloud') as CloudSyncPanel;
 
         setTimeout(() => {
             window.sidebarManager.updateFileExplorerButtons();
@@ -68,10 +68,10 @@ async function initializeApp() {
         };
         
         logInfo('初始化标签页管理器...');
-        window.tabManager = new TabManager();
+        window.tabManager = new TabManager() as Window['tabManager'];
 
         logInfo('初始化主应用...');
-        window.oicppApp = new OICPPApp();
+        window.oicppApp = new window.OICPPApp();
         logInfo('OICPPApp 实例已创建');
         await window.oicppApp.init();
    
@@ -81,15 +81,16 @@ async function initializeApp() {
         try {
             if (window.electronAPI && window.electronAPI.onRequestSaveAll) {
                 window.electronAPI.onRequestSaveAll(async () => {
-                    let result = { success: true, failures: [] };
+                    let result: { success: boolean; failures: { fileName: string; error: string }[] } = { success: true, failures: [] };
                     try {
                         if (window.tabManager && typeof window.tabManager.saveAllFiles === 'function') {
-                            result = await window.tabManager.saveAllFiles();
+                            result = (await window.tabManager.saveAllFiles()) as { success: boolean; failures: { fileName: string; error: string }[] };
                         } else if (window.oicppApp?.saveCurrentFile) {
                             await window.oicppApp.saveCurrentFile();
                         }
                     } catch (e) {
-                        result = { success: false, failures: [{ fileName: '', error: e?.message || String(e) }] };
+                        const errMsg = (e as { message?: string } | null | undefined)?.message || String(e);
+                        result = { success: false, failures: [{ fileName: '', error: errMsg }] };
                     }
                     if (result && result.success === false) {
                         const failures = Array.isArray(result.failures) ? result.failures : [];
@@ -113,14 +114,15 @@ async function initializeApp() {
         
     } catch (error) {
         logError('应用初始化失败:', error);
-        showErrorMessage((window.i18n ? window.i18n.t('app.appInitFailed', {msg: error.message}) : '应用初始化失败: ' + error.message));
+        const errMsg = (error as { message: string }).message;
+        showErrorMessage((window.i18n ? window.i18n.t('app.appInitFailed', {msg: errMsg}) : '应用初始化失败: ' + errMsg));
     }
 }
 
 function setupDefaultContent() {
     setTimeout(function() {
         try {
-            const fileExplorer = window.sidebarManager?.getPanelManager?.('files');
+            const fileExplorer = window.sidebarManager?.getPanelManager?.('files') as { hasWorkspace?: boolean } | undefined;
             const hasWorkspace = !!(fileExplorer && fileExplorer.hasWorkspace);
             if (hasWorkspace) {
                 logInfo('检测到已打开工作区，跳过欢迎页面');
@@ -137,14 +139,14 @@ function setupDefaultContent() {
             }
         } catch (error) {
             logError('显示欢迎页面时出错:', error);
-            if (window.tabManager && typeof window.tabManager.createNewCppFile === 'function') {
-                window.tabManager.createNewCppFile();
+            if (window.tabManager && typeof (window.tabManager as { createNewCppFile?: () => void }).createNewCppFile === 'function') {
+                (window.tabManager as { createNewCppFile: () => void }).createNewCppFile();
             }
         }
     }, 1000); 
 }
 
-function showErrorMessage(message) {
+function showErrorMessage(message: string) {
     const safeMessage = String(message ?? '').split(/\r?\n/)[0].trim() || '发生错误，请稍后重试';
     try {
         logWarn('[RendererErrorToastSuppressed]', safeMessage);

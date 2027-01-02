@@ -10,6 +10,13 @@
  *   __('message.updateDownloading', { version: ' v2.0', progress: 50 });
  */
 class I18nManager {
+    _messages: Record<string, unknown>;
+    _fallbackMessages: Record<string, unknown>;
+    _currentLang: string;
+    _loaded: boolean;
+    _readyPromise: Promise<void> | null;
+    _listeners: ((lang: string) => void)[];
+    _observer: MutationObserver | null = null;
     constructor() {
         this._messages = {};
         this._fallbackMessages = {};
@@ -54,8 +61,9 @@ class I18nManager {
             if (window.electronIPC && window.electronIPC.on) {
                 const originalOn = window.electronIPC.on.bind(window.electronIPC);
                 window.electronIPC.on('settings-changed', async (_event, _settingsType, newSettings) => {
-                    if (newSettings && newSettings.language && newSettings.language !== this._currentLang) {
-                        this._currentLang = newSettings.language;
+                    const ns = newSettings as { language?: string } | undefined;
+                    if (ns && ns.language && ns.language !== this._currentLang) {
+                        this._currentLang = ns.language;
                         await this._loadCurrentLanguage();
                         this._notifyListeners();
                         this._applyToDOM();
@@ -77,14 +85,14 @@ class I18nManager {
             if (window.electronAPI && typeof window.electronAPI.getLanguageFile === 'function') {
                 const messages = await window.electronAPI.getLanguageFile(this._currentLang);
                 if (messages) {
-                    this._messages = messages;
+                    this._messages = messages as Record<string, unknown>;
                     this._loaded = true;
 
                     // Also try to load fallback (Chinese)
                     if (this._currentLang !== 'zh-cn') {
                         const fallback = await window.electronAPI.getLanguageFile('zh-cn');
                         if (fallback) {
-                            this._fallbackMessages = fallback;
+                            this._fallbackMessages = fallback as Record<string, unknown>;
                         }
                     }
                 }
@@ -100,7 +108,7 @@ class I18nManager {
      * @param {object} [params] - Template parameters for substitution
      * @returns {string}
      */
-    t(key, params) {
+    t(key: string, params?: Record<string, unknown>) {
         if (!key || typeof key !== 'string') {
             return key || '';
         }
@@ -119,7 +127,7 @@ class I18nManager {
         }
 
         if (params && typeof params === 'object') {
-            return value.replace(/\{(\w+)\}/g, (match, paramName) => {
+            return (value as string).replace(/\{(\w+)\}/g, (match: string, paramName: string) => {
                 const paramValue = params[paramName];
                 return paramValue !== undefined && paramValue !== null ? String(paramValue) : match;
             });
@@ -131,7 +139,7 @@ class I18nManager {
     /**
      * Short alias for t()
      */
-    translate(key, params) {
+    translate(key: string, params?: Record<string, unknown>) {
         return this.t(key, params);
     }
 
@@ -159,7 +167,7 @@ class I18nManager {
     /**
      * Set language and save to settings.
      */
-    async setLanguage(langCode) {
+    async setLanguage(langCode: string) {
         if (!langCode || langCode === this._currentLang) return;
         try {
             if (window.electronAPI && typeof window.electronAPI.updateSettings === 'function') {
@@ -175,7 +183,7 @@ class I18nManager {
      * @param {Function} callback
      * @returns {Function} Unsubscribe function
      */
-    onChange(callback) {
+    onChange(callback: (lang: string) => void) {
         if (typeof callback !== 'function') return () => {};
         this._listeners.push(callback);
         return () => {
@@ -216,12 +224,12 @@ class I18nManager {
                 const text = this.t(key);
                 // 元素内部如果有子元素（复选框、图标等），不能直接覆盖 textContent，
                 // 否则会把 checkbox / svg 一起删掉。只替换文字节点。
-                if (el.children.length === 0) {
+                if (el.children?.length === 0) {
                     el.textContent = text;
                     return;
                 }
                 const textNodes = Array.from(el.childNodes).filter(node => node.nodeType === 3);
-                const target = textNodes.find(node => node.nodeValue.trim()) || textNodes[textNodes.length - 1];
+                const target = textNodes.find(node => node.nodeValue?.trim()) || textNodes[textNodes.length - 1];
                 if (target) {
                     target.nodeValue = text;
                 } else {
@@ -233,7 +241,7 @@ class I18nManager {
             document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
                 const key = el.getAttribute('data-i18n-placeholder');
                 if (key) {
-                    el.placeholder = this.t(key);
+                    (el as HTMLInputElement).placeholder = this.t(key);
                 }
             });
 
@@ -241,7 +249,7 @@ class I18nManager {
             document.querySelectorAll('[data-i18n-title]').forEach(el => {
                 const key = el.getAttribute('data-i18n-title');
                 if (key) {
-                    el.title = this.t(key);
+                    (el as HTMLElement).title = this.t(key);
                 }
             });
 
@@ -264,11 +272,12 @@ class I18nManager {
                     if (mutation.type === 'childList' && mutation.addedNodes.length > 0) {
                         for (const node of mutation.addedNodes) {
                             if (node.nodeType === 1) { // Element
-                                if (node.hasAttribute && (
-                                    node.hasAttribute('data-i18n') ||
-                                    node.hasAttribute('data-i18n-placeholder') ||
-                                    node.hasAttribute('data-i18n-title') ||
-                                    node.querySelector('[data-i18n],[data-i18n-placeholder],[data-i18n-title]')
+                                const el = node as Element;
+                                if (el.hasAttribute && (
+                                    el.hasAttribute('data-i18n') ||
+                                    el.hasAttribute('data-i18n-placeholder') ||
+                                    el.hasAttribute('data-i18n-title') ||
+                                    el.querySelector('[data-i18n],[data-i18n-placeholder],[data-i18n-title]')
                                 )) {
                                     needsTranslate = true;
                                     break;
@@ -282,22 +291,22 @@ class I18nManager {
                     this._applyToDOM();
                 }
             });
-            this._observer.observe(document.body, {
+            this._observer.observe(document.body as Node, {
                 childList: true,
                 subtree: true
             });
         } catch (_) {}
     }
 
-    _getNested(obj, key) {
+    _getNested(obj: Record<string, unknown>, key: string) {
         if (!obj || !key) return undefined;
         const keys = key.split('.');
-        let current = obj;
+        let current: Record<string, unknown> | null = obj;
         for (const k of keys) {
             if (current === null || current === undefined || typeof current !== 'object') {
                 return undefined;
             }
-            current = current[k];
+            current = current[k] as Record<string, unknown>;
         }
         return current;
     }

@@ -129,20 +129,22 @@
         `.trim()
     };
 
-    function svg(name) {
-        return ICONS[name] || '';
+    function svg(name: string) {
+        return ICONS[name as keyof typeof ICONS] || '';
     }
 
-    function hydrate(root) {
+    function hydrate(root?: HTMLElement | Document | null) {
         const host = root || document;
         if (!host || !host.querySelectorAll) return;
-        host.querySelectorAll('[data-ui-icon]').forEach((el) => {
+        const elements = host.querySelectorAll('[data-ui-icon]');
+        for (let i = 0; i < elements.length; i++) {
+            const el = elements[i] as HTMLElement;
             const name = el.getAttribute('data-ui-icon');
-            if (!name) return;
+            if (!name) continue;
             const markup = svg(name);
-            if (!markup) return;
+            if (!markup) continue;
             el.innerHTML = markup;
-        });
+        }
     }
 
     window.uiIcons = {

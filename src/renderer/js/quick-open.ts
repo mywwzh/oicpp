@@ -1,16 +1,16 @@
 (function () {
-    let allFiles = [];
+    let allFiles: { name: string; path: string }[] = [];
     let indexedRoot = '';
     let indexDirty = true;
-    const overlay = document.getElementById('quick-open-overlay');
-    const input = document.getElementById('quick-open-input');
-    const results = document.getElementById('quick-open-results');
-    const titleTrigger = document.getElementById('titlebar-quickopen');
+    const overlay = document.getElementById('quick-open-overlay') as HTMLElement;
+    const input = document.getElementById('quick-open-input') as HTMLInputElement;
+    const results = document.getElementById('quick-open-results') as HTMLElement;
+    const titleTrigger = document.getElementById('titlebar-quickopen') as HTMLElement | null;
     let activeIndex = -1;
 
     if (!overlay || !input || !results) return;
 
-    function fuzzyScore(query, fullPath) {
+    function fuzzyScore(query: string, fullPath: string) {
         if (!query) return 0;
         const q = query.toLowerCase();
         const p = fullPath.toLowerCase();
@@ -30,16 +30,16 @@
         return score;
     }
 
-    function render(list) {
+    function render(list: { name: string; path: string }[]) {
         results.innerHTML = '';
         if (list.length === 0) {
             const empty = document.createElement('div');
             empty.className = 'quick-open-empty';
             empty.textContent = window.i18n ? window.i18n.t('panel.noMatch') : '未找到匹配项';
-            results.appendChild(empty);
+            results.appendChild(empty as Node);
             return;
         }
-        list.forEach((item, idx) => {
+        list.forEach((item: { name: string; path: string }, idx: number) => {
             const row = document.createElement('div');
             row.className = 'quick-open-item';
             if (idx === activeIndex) row.classList.add('active');
@@ -49,19 +49,19 @@
             const sub = document.createElement('div');
             sub.className = 'sub';
             sub.textContent = item.path;
-            row.appendChild(name);
-            row.appendChild(sub);
+            row.appendChild(name as Node);
+            row.appendChild(sub as Node);
             row.addEventListener('click', () => openFile(item));
-            results.appendChild(row);
+            results.appendChild(row as Node);
         });
     }
 
-    let lastList = [];
+    let lastList: { name: string; path: string }[] = [];
     function markIndexDirty() {
         indexDirty = true;
     }
 
-    function search(query) {
+    function search(query: string) {
         if (!query) {
             lastList = allFiles.slice(0, 100);
             activeIndex = lastList.length ? 0 : -1;
@@ -78,7 +78,7 @@
     }
 
     async function ensureIndex() {
-        const fileExplorer = window.sidebarManager?.panels?.files;
+        const fileExplorer = window.sidebarManager?.panels?.files as { currentPath?: string; workspacePath?: string } | undefined;
         const root = fileExplorer?.currentPath || fileExplorer?.workspacePath || '';
         if (!root) return false;
         if (!indexDirty && indexedRoot === root && allFiles.length > 0) return true;
@@ -109,7 +109,7 @@
         overlay.classList.remove('open');
     }
 
-    async function openFile(item) {
+    async function openFile(item: { name: string; path: string }) {
         try {
             const isPdf = item?.name?.toLowerCase?.().endsWith('.pdf');
             if (isPdf) {
@@ -123,10 +123,12 @@
             }
             const content = await window.electronAPI.readFileContent(item.path);
             const fileName = item.name;
-            if (window.tabManager?.openFile) {
-                window.tabManager.openFile(fileName, content, false, item.path);
-            } else if (window.editorManager?.openFile) {
-                window.editorManager.openFile(item.path, content);
+            const tabManager = window.tabManager as { openFile?: (name: string, content: string, flag: boolean, path: string) => void } | null | undefined;
+            const editorManager = window.editorManager as { openFile?: (path: string, content: string) => void } | null | undefined;
+            if (tabManager?.openFile) {
+                tabManager.openFile(fileName, content, false, item.path);
+            } else if (editorManager?.openFile) {
+                editorManager.openFile(item.path, content);
             }
             close();
         } catch (e) {
@@ -135,7 +137,7 @@
     }
     input.addEventListener('input', () => search(input.value.trim()));
     input.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') { e.preventDefault(); close(); }
+        if (e.key === 'Escape') { (e as { preventDefault: () => void }).preventDefault(); close(); }
         if (e.key === 'Enter') {
             const list = lastList;
             if (list.length > 0) {
@@ -144,7 +146,7 @@
             }
         }
         if (e.key === 'ArrowDown') {
-            e.preventDefault();
+            (e as KeyboardEvent).preventDefault();
             const list = lastList;
             if (list.length) {
                 activeIndex = Math.min((activeIndex < 0 ? -1 : activeIndex) + 1, list.length - 1);
@@ -153,7 +155,7 @@
             }
         }
         if (e.key === 'ArrowUp') {
-            e.preventDefault();
+            (e as KeyboardEvent).preventDefault();
             const list = lastList;
             if (list.length) {
                 activeIndex = Math.max((activeIndex < 0 ? 0 : activeIndex) - 1, 0);
@@ -166,7 +168,7 @@
     function ensureActiveVisible() {
         const items = results.querySelectorAll('.quick-open-item');
         if (!items || !items.length || activeIndex < 0) return;
-        const el = items[activeIndex];
+        const el = items[activeIndex] as HTMLElement;
         if (!el) return;
         const rTop = results.scrollTop;
         const rBottom = rTop + results.clientHeight;
@@ -177,9 +179,9 @@
     }
 
     document.addEventListener('keydown', async (e) => {
-        const isInEditor = e.target.closest?.('.monaco-editor');
+        const isInEditor = (e.target as Element).closest?.('.monaco-editor');
         if ((e.ctrlKey || e.metaKey) && (e.key === 'p' || e.key === 'P')) {
-            e.preventDefault();
+            (e as KeyboardEvent).preventDefault();
             const ok = await ensureIndex();
             if (ok) open();
         }

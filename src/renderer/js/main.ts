@@ -1,4 +1,119 @@
-﻿class OICPPApp {
+﻿interface AppSettings {
+    theme?: string;
+    fontSize?: number;
+    terminalFontSize?: number;
+    syntaxCheckEnabled?: boolean;
+    syntaxColorsByTheme?: Record<string, unknown>;
+    syntaxFontStyles?: Record<string, unknown>;
+    syntaxColors?: Record<string, unknown>;
+    tabSize?: number;
+    formatterIndentStyle?: string;
+    clangFormatStyle?: string | null;
+    clangFormatRaw?: string;
+    wordWrap?: boolean;
+    enableAutoCompletion?: boolean;
+    glassEffectEnabled?: boolean;
+    backgroundImage?: string;
+    compilerPath?: string;
+    compilerArgs?: string;
+    runMode?: string;
+    testlibPath?: string;
+    debuggerPath?: string;
+    gdbPath?: string;
+    font?: string;
+    terminalStartupCommand?: string;
+    autoSave?: boolean;
+    autoSaveInterval?: number;
+    language?: string;
+    lastOpen?: string;
+    foldingEnabled?: boolean;
+    stickyScrollEnabled?: boolean;
+    cppTemplate?: string;
+    keybindings?: Record<string, string>;
+    [key: string]: unknown;
+}
+
+// DOM lib 的 Element/HTMLElement 在 TS 5.8.3 中 querySelector/style 等成员因 Node 与 ParentNode
+// 冲突而推断为 unknown/不可调用。此处用于渲染层 DOM 操作的受控类型，避免在 main.ts 里反复断言。
+interface DomLike {
+    querySelector(selector: string): DomLike | null;
+    closest(selector: string): DomLike | null;
+    classList: DOMTokenList;
+    className: string;
+    style: CSSStyleDeclaration;
+    dataset: { [key: string]: string };
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    removeAttribute(name: string): void;
+    textContent: string | null;
+    innerHTML: string;
+    title: string;
+    addEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions): void;
+    appendChild(node: Node): Node;
+}
+
+// document.querySelector 的调用在当前 TS/lib.dom 组合中会因 Element 与 Node/ParentNode 的成员冲突
+// 被推断为 "possibly undefined"，因此通过此受控入口统一调用，返回 DomLike 以便安全访问
+// querySelector/style/closest 等成员。
+const domQuery = (selector: string): DomLike | null =>
+    (document.querySelector as (selector: string) => DomLike | null)(selector);
+
+// 捕获的错误在 strict 模式下为 unknown，统一提取 message 以避免反复断言。
+function formatErrorForLog(error: unknown): unknown {
+    return (error as { message?: string })?.message || error;
+}
+
+// Monaco EditorLike 在 monaco-editor-manager.ts 中仅声明了部分成员，渲染层仍会调用
+// getValue / filePath 等运行期存在的方法，在此做受控补全以避免反复断言。
+interface EditorEx extends EditorLike {
+    getValue(): string;
+    highlightLine(line: number): void;
+    setValue(value: string): void;
+}
+
+interface AutoSaveController {
+    timerId: ReturnType<typeof setTimeout> | null;
+    enabled: boolean;
+    intervalMs: number;
+    running: boolean;
+}
+
+class OICPPApp {
+    currentFile: unknown;
+    files: Map<string, unknown>;
+    settings: AppSettings;
+    editorManager: MonacoEditorManager | null;
+    compilerManager: CompilerManager | null;
+    initialized: boolean;
+    accountLoggedIn: boolean;
+    accountInfo: unknown;
+    _accountIpcBound: boolean;
+    isDebugging: boolean;
+    _debugPhase: string;
+    _debugStarting: boolean;
+    _autoContinueOnStart: boolean;
+    _debugSessionId: number | null;
+    _debugExited: boolean;
+    _debugTerminalId: string | null;
+    _debugTerminalBridgeEnabled: boolean;
+    _debugSessionTerminalId: string | null;
+    terminalPanel: IntegratedTerminalPanelInstance | null;
+    editor: unknown;
+    _origUpdateStatusBar: unknown;
+    updateDownloadState: {
+        autoChecking: boolean;
+        downloading: boolean;
+        version: string;
+        progress: number;
+        pendingInstall: boolean;
+        pendingVersion: string;
+    };
+    autoSaveController: AutoSaveController;
+    supportedDropTextExtensions: Set<string>;
+    _isWindowsPlatform: boolean | undefined;
+    _isMacPlatform: boolean | undefined;
+    _pendingCtrlKFolderTimer: ReturnType<typeof setTimeout> | null;
+    _ctrlKChordPending: boolean;
     constructor() {
         this.currentFile = null;
         this.files = new Map();
@@ -18,14 +133,16 @@
             glassEffectEnabled: false
         };
         this.editorManager = null;
+        this.compilerManager = null;
         this.initialized = false;
         this.accountLoggedIn = false;
         this.accountInfo = null;
         this._accountIpcBound = false;
     this.isDebugging = false;
     this._debugPhase = 'idle';
+    this._debugStarting = false;
     this._autoContinueOnStart = false;
-    this._debugSessionId = 0;
+    this._debugSessionId = null;
     this._debugExited = false;
     this._debugTerminalId = null;
     this._debugTerminalBridgeEnabled = false;
@@ -52,8 +169,8 @@
         this._ctrlKChordPending = false;
     }
 
-    t(key, params, fallback) {
-        return window.i18n?.t?.(key, params) || fallback || key;
+    t(key: string, params?: Record<string, unknown> | null, fallback?: string): string {
+        return window.i18n?.t?.(key, params as Record<string, unknown> | undefined) || fallback || key;
     }
 
     async init() {
@@ -73,7 +190,7 @@
             
             let attempts = 0;
             while (attempts < 100) {
-                if (this.editorManager.isInitialized) {
+                if (this.editorManager?.isInitialized) {
                     logInfo('编辑器管理器初始化完成');
                     break;
                 }
@@ -90,8 +207,9 @@
             this.setupIPC();
             await this.initAccountMenu();
             await this.loadSettings();
-            if (typeof IntegratedTerminalPanel !== 'undefined') {
-                this.terminalPanel = new IntegratedTerminalPanel({
+            const PanelClass = window.IntegratedTerminalPanel;
+            if (typeof PanelClass !== 'undefined') {
+                this.terminalPanel = new PanelClass({
                     getApp: () => this
                 });
                 await this.terminalPanel.init();
@@ -140,12 +258,13 @@
         });
 
         document.addEventListener('contextmenu', (e) => {
-            const isInEditor = e.target.closest('.monaco-editor') || 
-                              e.target.closest('.monaco-editor-container') ||
-                              e.target.classList.contains('monaco-editor') ||
-                              e.target.classList.contains('monaco-editor-container');
+            const target = e.target as Element | null;
+            const isInEditor = target?.closest('.monaco-editor') ||
+                              target?.closest('.monaco-editor-container') ||
+                              target?.classList?.contains('monaco-editor') ||
+                              target?.classList?.contains('monaco-editor-container');
 
-            const isInCloudPanel = e.target.closest('#cloud-panel') || e.target.closest('.cloud-tree');
+            const isInCloudPanel = target?.closest('#cloud-panel') || target?.closest('.cloud-tree');
             if (isInCloudPanel) {
                 return;
             }
@@ -159,7 +278,8 @@
         });
 
         document.addEventListener('settings-changed', (e) => {
-            this.applySettings(e.detail.type, e.detail.settings);
+            const detail = (e as CustomEvent).detail;
+            this.applySettings(detail.type, detail.settings);
         });
 
         this.setupMenuBarEvents();
@@ -167,18 +287,19 @@
 
     setupMenuBarEvents() {
         document.addEventListener('click', (e) => {
-            if (e.target.classList.contains('menu-dropdown-item') || 
-                e.target.closest('.menu-dropdown-item')) {
+            const target = e.target as Element | null;
+            if (target?.classList?.contains('menu-dropdown-item') ||
+                target?.closest('.menu-dropdown-item')) {
                 
-                const menuItem = e.target.classList.contains('menu-dropdown-item') ? 
-                    e.target : e.target.closest('.menu-dropdown-item');
+                const menuItem = target?.classList?.contains('menu-dropdown-item') ?
+                    target : target?.closest('.menu-dropdown-item');
                 if (!menuItem) {
                     return;
                 }
 
-                if (menuItem.classList.contains('disabled') || menuItem.getAttribute('aria-disabled') === 'true') {
+                if (menuItem.classList?.contains('disabled') || menuItem.getAttribute('aria-disabled') === 'true') {
                     e.preventDefault();
-                    const blockedAction = menuItem.dataset.action;
+                    const blockedAction = menuItem.dataset?.action;
                     if (blockedAction === 'check-update') {
                         if (this.updateDownloadState.pendingInstall) {
                             this.showMessage(window.i18n ? window.i18n.t('message.updatePendingInstall') : '已有更新等待安装，请先退出 OICPP 完成安装', 'info');
@@ -194,7 +315,7 @@
                     return;
                 }
                 
-                const action = menuItem.dataset.action;
+                const action = menuItem.dataset?.action;
                 if (action) {
                     this.handleMenuAction(action);
                 }
@@ -202,11 +323,12 @@
         });
 
         document.addEventListener('mouseover', (e) => {
-            if (e.target.classList.contains('menu-item')) {
+            const target: HTMLElement | null = e.target as HTMLElement | null;
+            if (target?.classList.contains('menu-item')) {
                 document.querySelectorAll('.menu-dropdown.active').forEach(menu => {
                     menu.classList.remove('active');
                 });
-                const dropdown = e.target.querySelector('.menu-dropdown');
+                const dropdown = (target as DomLike).querySelector('.menu-dropdown');
                 if (dropdown) {
                     dropdown.classList.add('active');
                 }
@@ -214,7 +336,8 @@
         });
 
         document.addEventListener('click', (e) => {
-            if (!e.target.closest('.menu-bar')) {
+            const target = e.target as Element | null;
+            if (!(target as Element).closest('.menu-bar')) {
                 document.querySelectorAll('.menu-dropdown.active').forEach(menu => {
                     menu.classList.remove('active');
                 });
@@ -222,7 +345,7 @@
         });
     }
 
-    async handleMenuAction(action) {
+    async handleMenuAction(action: string) {
         logInfo('菜单动作:', action);
         
         switch (action) {
@@ -362,18 +485,18 @@
             this.accountInfo = status?.user || null;
             logInfo('[Account] 获取登录状态:', {
                 loggedIn: this.accountLoggedIn,
-                user: this.accountInfo?.username || ''
+                user: (this.accountInfo as { username?: string } | null)?.username || ''
             });
         } catch (error) {
-            logWarn('获取登录状态失败:', error?.message || error);
+            logWarn('获取登录状态失败:', formatErrorForLog(error));
         }
         this.updateAccountMenu();
     }
 
     updateAccountMenu() {
-        const loginItem = document.querySelector('.menu-dropdown-item[data-action="ide-login"]');
-        const accountItem = document.querySelector('.menu-dropdown-item[data-action="ide-account"]');
-        const logoutItem = document.querySelector('.menu-dropdown-item[data-action="ide-logout"]');
+        const loginItem = domQuery('.menu-dropdown-item[data-action="ide-login"]') as DomLike | null;
+        const accountItem = domQuery('.menu-dropdown-item[data-action="ide-account"]') as DomLike | null;
+        const logoutItem = domQuery('.menu-dropdown-item[data-action="ide-logout"]') as DomLike | null;
 
         try {
             if (window.sidebarManager && typeof window.sidebarManager.setCloudPanelVisible === 'function') {
@@ -385,7 +508,7 @@
         if (!loginItem || !accountItem || !logoutItem) return;
 
         const accountLabel = accountItem.querySelector('span') || accountItem;
-        const username = this.accountInfo?.username || '';
+        const username = (this.accountInfo as { username?: string } | null)?.username || '';
 
         if (this.accountLoggedIn) {
             loginItem.style.display = 'none';
@@ -411,14 +534,14 @@
             return;
         }
         try {
-            const result = await window.electronAPI.startIdeLogin();
+            const result = (await window.electronAPI.startIdeLogin()) as { ok?: boolean; message?: string } | null;
             if (result && result.ok === false && result.message) {
                 this.showMessage(result.message, 'warning');
             } else {
                 this.showMessage(this.t('message.browserOpenedForLogin', null, 'Browser opened. Please complete sign-in.'), 'info');
             }
         } catch (error) {
-            this.showMessage(this.t('message.loginStartFailed', { error: error?.message || error }, `Failed to start login: ${error?.message || error}`), 'error');
+            this.showMessage(this.t('message.loginStartFailed', { error: formatErrorForLog(error) }, `Failed to start login: ${formatErrorForLog(error)}`), 'error');
         }
     }
 
@@ -438,12 +561,12 @@
             return;
         }
         try {
-            const result = await window.electronAPI.logoutIdeAccount();
+            const result = (await window.electronAPI.logoutIdeAccount()) as { ok?: boolean } | null;
             if (result && result.ok) {
                 this.showMessage(this.t('message.logoutSuccess', null, 'Logged out'), 'success');
             }
         } catch (error) {
-            this.showMessage(this.t('message.logoutFailed', { error: error?.message || error }, `Failed to log out: ${error?.message || error}`), 'error');
+            this.showMessage(this.t('message.logoutFailed', { error: formatErrorForLog(error) }, `Failed to log out: ${formatErrorForLog(error)}`), 'error');
         } finally {
             if (window.electronAPI && typeof window.electronAPI.openExternal === 'function') {
                 try { window.electronAPI.openExternal('https://auth.mywwzh.top/logout'); } catch (_) { }
@@ -452,7 +575,7 @@
     }
 
     updateCheckUpdateMenuItem(state = this.updateDownloadState) {
-        const menuItem = document.querySelector('.menu-dropdown-item[data-action="check-update"]');
+        const menuItem = domQuery('.menu-dropdown-item[data-action="check-update"]') as DomLike | null;
         if (!menuItem) {
             return;
         }
@@ -493,7 +616,7 @@
         }
     }
 
-    applyUpdateDownloadStatus(payload = {}) {
+    applyUpdateDownloadStatus(payload: Record<string, unknown> = {}) {
         const progressRaw = Number(payload.progress);
         const progress = Number.isFinite(progressRaw)
             ? Math.max(0, Math.min(100, Math.round(progressRaw)))
@@ -502,10 +625,10 @@
         this.updateDownloadState = {
             autoChecking: !!payload.autoChecking,
             downloading: !!payload.downloading,
-            version: payload.version || '',
+            version: (payload.version || '') as string,
             progress,
             pendingInstall: !!payload.pendingInstall,
-            pendingVersion: payload.pendingVersion || ''
+            pendingVersion: (payload.pendingVersion || '') as string
         };
 
         this.updateCheckUpdateMenuItem(this.updateDownloadState);
@@ -579,7 +702,7 @@
 
             window.electronAPI.onSettingsChanged((_event, settingsType, newSettings) => {
                 logInfo(`收到设置变化通知: ${settingsType}`, newSettings);
-                this.applySettings(settingsType, newSettings);
+                this.applySettings(settingsType as string | null, newSettings);
                 if (newSettings && Object.prototype.hasOwnProperty.call(newSettings, 'codeSnippets')) {
                     try { window.monacoEditorManager?.refreshUserSnippets?.(); } catch (_) {}
                 }
@@ -609,9 +732,10 @@
             });
 
             window.electronAPI.onFileOpened((event, data) => {
-                try { logInfo('[渲染进程] 收到 file-opened:', { fileName: data?.fileName, filePath: data?.filePath, contentBytes: (data?.content || '').length }); } catch (_) {}
-                if (data && data.filePath !== undefined && data.content !== undefined) {
-                    this.openFile(data.filePath, data.content);
+                const fileData = typeof data === 'string' ? { filePath: data, content: '' } : (data as { filePath?: string; content?: string; fileName?: string } | null);
+                try { logInfo('[渲染进程] 收到 file-opened:', { fileName: fileData?.fileName, filePath: fileData?.filePath, contentBytes: (fileData?.content || '').length }); } catch (_) {}
+                if (fileData && fileData.filePath !== undefined && fileData.content !== undefined) {
+                    this.openFile(fileData.filePath, fileData.content);
                 } else if (typeof data === 'string') {
                     this.openFile(data, '');
                 }
@@ -631,16 +755,17 @@
             });
 
             window.electronAPI.onFileOpenedFromArgs((data) => {
-                logInfo('收到命令行文件打开请求:', data);
-                if (!data || !data.path) {
+                const openData = data as { path: string; fileName?: string; content?: string; viewType?: string };
+                logInfo('收到命令行文件打开请求:', openData);
+                if (!openData || !openData.path) {
                     return;
                 }
 
-                const fileName = data.fileName || (data.path.split(/[\\/]/).pop() || 'untitled.cpp');
-                const content = data.content ?? '';
-                const openOptions = { filePath: data.path };
-                if (data.viewType) {
-                    openOptions.viewType = data.viewType;
+                const fileName = openData.fileName || (openData.path.split(/[\\/]/).pop() || 'untitled.cpp');
+                const content = openData.content ?? '';
+                const openOptions: { filePath: string; viewType?: string } = { filePath: openData.path };
+                if (openData.viewType) {
+                    openOptions.viewType = openData.viewType;
                 }
 
                 const tryOpenWithTabManager = () => {
@@ -673,25 +798,25 @@
             });
 
             window.electronAPI.onApplySettingsPreview((previewSettings) => {
-                this.applySettings('editor', previewSettings);
+                this.applySettings('editor', previewSettings as Record<string, unknown>);
             });
 
             window.electronAPI.onSettingsApplied((finalSettings) => {;
-                this.applySettings('editor', finalSettings);
+                this.applySettings('editor', finalSettings as Record<string, unknown>);
                 this.forceRefreshEditor(); // 强制刷新以应用字体等
                 try { window.monacoEditorManager?.refreshUserSnippets?.(); } catch (_) {}
             });
 
             if (typeof window.electronAPI.onUpdateDownloadStatus === 'function') {
                 window.electronAPI.onUpdateDownloadStatus((payload) => {
-                    this.applyUpdateDownloadStatus(payload || {});
+                    this.applyUpdateDownloadStatus((payload || {}) as Record<string, unknown>);
                 });
             }
 
             if (typeof window.electronAPI.getUpdateDownloadStatus === 'function') {
                 window.electronAPI.getUpdateDownloadStatus()
-                    .then((payload) => this.applyUpdateDownloadStatus(payload || {}))
-                    .catch((error) => logWarn('读取更新下载状态失败:', error?.message || error));
+                    .then((payload) => this.applyUpdateDownloadStatus((payload || {}) as Record<string, unknown>))
+                    .catch((error) => logWarn('读取更新下载状态失败:', formatErrorForLog(error)));
             }
 
             if (typeof window.electronAPI.onAppToast === 'function') {
@@ -721,7 +846,7 @@
             logInfo('[启动] 渲染进程拉取自动恢复工作区:', folderPath);
             this.onFolderOpened(folderPath);
         } catch (error) {
-            logWarn('启动时恢复工作区失败:', error?.message || error);
+            logWarn('启动时恢复工作区失败:', formatErrorForLog(error));
         }
     }
 
@@ -753,10 +878,10 @@
         }
     }
 
-    applySettings(settingsType = null, newSettings = null) {
+    applySettings(settingsType: string | null = null, newSettings: Record<string, unknown> | null = null) {
         const previousCompilerPath = this.settings.compilerPath || '';
         if (newSettings) {
-            this.settings = { ...this.settings, ...newSettings };
+            this.settings = { ...this.settings, ...(newSettings || {}) };
         }
         
         if (window.monacoEditorManager && typeof window.monacoEditorManager.loadKeybindingsFromSettings === 'function') {
@@ -769,7 +894,7 @@
 
         this.updateEditorSettings();
         
-        this.applyTheme(this.settings.theme);
+        this.applyTheme(this.settings.theme as string);
         this.applyGlassEffectSetting();
         this.applyBackgroundImageSetting();
         
@@ -788,14 +913,16 @@
         if (newSettings && Object.prototype.hasOwnProperty.call(newSettings, 'compilerPath') && previousCompilerPath !== currentCompilerPath) {
             logInfo('[LSP] 编译器路径发生更改，正在重启LSP:', previousCompilerPath, '->', currentCompilerPath);
             try {
-                const restartPromise = window.monacoEditorManager?.restartLspWithCompiler?.(currentCompilerPath);
+                const restartPromise = window.monacoEditorManager?.restartLspWithCompiler?.(currentCompilerPath) as { catch?: (onRejected: (err: unknown) => void) => void } | null;
                 if (restartPromise && typeof restartPromise.catch === 'function') {
                     restartPromise.catch((err) => {
-                        logWarn('[LSP] 触发重启失败:', err?.message || err);
+                        const e = err as { message?: string } | undefined;
+                        logWarn('[LSP] 触发重启失败:', e?.message || err);
                     });
                 }
             } catch (err) {
-                logWarn('[LSP] 触发重启失败:', err?.message || err);
+                const e = err as { message?: string } | undefined;
+                logWarn('[LSP] 触发重启失败:', e?.message || err);
             }
         }
 
@@ -848,13 +975,13 @@
         };
     }
 
-    resolveShortcutLabel(keybindingKey) {
+    resolveShortcutLabel(keybindingKey: string): string {
         const defaults = this.getDefaultKeybindings();
         const fromSettings = this.settings?.keybindings?.[keybindingKey];
         if (typeof fromSettings === 'string' && fromSettings.trim()) {
             return fromSettings.trim();
         }
-        return defaults[keybindingKey] || '';
+        return (defaults as Record<string, string>)[keybindingKey] || '';
     }
 
     updateMenuShortcutHints() {
@@ -869,7 +996,7 @@
         ];
 
         mappings.forEach((item) => {
-            const node = document.querySelector(`.menu-dropdown-item[data-action="${item.action}"] .menu-shortcut`);
+            const node = domQuery(`.menu-dropdown-item[data-action="${item.action}"] .menu-shortcut`);
             if (!node) {
                 return;
             }
@@ -982,7 +1109,7 @@
         }
     }
 
-    applyTheme(theme) {
+    applyTheme(theme: string) {
         const resolvedTheme = typeof theme === 'string' && theme.trim().length > 0 ? theme.trim() : 'dark';
         const body = document.body;
         if (!body) {
@@ -990,7 +1117,7 @@
         }
 
         const root = document.documentElement;
-        const titlebar = document.querySelector('.titlebar');
+        const titlebar = domQuery('.titlebar');
         const normalized = resolvedTheme.toLowerCase();
         const isLightTheme = normalized.includes('light');
         const tone = isLightTheme ? 'light' : 'dark';
@@ -1020,7 +1147,7 @@
     }
     
     applyThemeSettings() {
-        this.applyTheme(this.settings.theme);
+        this.applyTheme(this.settings.theme as string);
         this.applyGlassEffectSetting();
     }
 
@@ -1164,7 +1291,7 @@
         `;
     }
     
-    notifyThemeChange(theme) {
+    notifyThemeChange(theme: string) {
         logInfo('通知主题变更:', theme);
     }
 
@@ -1195,9 +1322,10 @@
         componentsToUpdate.forEach(selector => {
             const elements = document.querySelectorAll(selector);
             elements.forEach(element => {
-                element.style.display = 'none';
+                const el = element as DomLike;
+                el.style.display = 'none';
                 void element.offsetHeight;
-                element.style.display = '';
+                el.style.display = '';
             });
         });
     }
@@ -1237,14 +1365,14 @@
         this.updateEditorCSSVariables(editorSettings);
     }
     
-    updateEditorCSSVariables(settings) {
+    updateEditorCSSVariables(settings: Record<string, unknown>) {
         const root = document.documentElement;
         
         if (settings.font) {
-            root.style.setProperty('--editor-font-family', settings.font);
+            root.style.setProperty('--editor-font-family', settings.font as string);
         }
         if (settings.fontSize) {
-            root.style.setProperty('--editor-font-size', settings.fontSize + 'px');
+            root.style.setProperty('--editor-font-size', (settings.fontSize as string) + 'px');
         }
     }
 
@@ -1254,7 +1382,7 @@
 
     handleResize() {
         if (this.editorManager && this.editorManager.currentEditor) {
-            this.editorManager.currentEditor.focus();
+            (this.editorManager.currentEditor.focus as () => void)();
         }
     }
 
@@ -1276,7 +1404,7 @@
         }, 600);
     }
 
-    handleKeyDown(e) {
+    handleKeyDown(e: KeyboardEvent) {
         const key = (e.key || '').toLowerCase();
         if (this._ctrlKChordPending && !((e.ctrlKey || e.metaKey) && !e.altKey && key === 'k')) {
             this.clearPendingCtrlKFolder();
@@ -1288,11 +1416,11 @@
             activeElement?.closest?.('#integrated-terminal-panel') ||
             activeElement?.closest?.('.xterm')
         );
-        const isInEditor = e.target.closest('.monaco-editor') || 
-                          e.target.closest('.monaco-editor-container') ||
-                          e.target.classList.contains('monaco-editor') ||
-                          e.target.classList.contains('monaco-editor-container');
-        const matches = (action) => {
+        const isInEditor = (e.target as HTMLElement).closest('.monaco-editor') ||
+                          (e.target as HTMLElement).closest('.monaco-editor-container') ||
+                          (e.target as HTMLElement).classList.contains('monaco-editor') ||
+                          (e.target as HTMLElement).classList.contains('monaco-editor-container');
+        const matches = (action: string) => {
             return this.editorManager && typeof this.editorManager.doesEventMatchShortcut === 'function'
                 ? this.editorManager.doesEventMatchShortcut(e, action)
                 : false;
@@ -1300,7 +1428,7 @@
         const isInputLike = this.editorManager && typeof this.editorManager.isInputLikeTarget === 'function'
             ? this.editorManager.isInputLikeTarget(e.target)
             : false;
-        const handle = (fn) => {
+        const handle = (fn: () => void) => {
             e.preventDefault();
             e.stopPropagation();
             fn();
@@ -1356,7 +1484,8 @@
             if (matches('compileCode')) return handle(() => this.compileCode());
             if (matches('runAllSamples')) return handle(() => this.runAllSamples());
             if (matches('cloudCompile') && this.compilerManager && typeof this.compilerManager.cloudCompileCurrentFile === 'function') {
-                return handle(() => this.compilerManager.cloudCompileCurrentFile());
+                const cm = this.compilerManager;
+                return handle(() => cm.cloudCompileCurrentFile());
             }
             if (matches('openTerminal')) return handle(() => this.openIntegratedTerminal());
 
@@ -1375,7 +1504,7 @@
                 tagName: target?.tagName || null,
                 id: target?.id || null,
                 className: typeof target?.className === 'string' ? target.className : null,
-                role: typeof target?.getAttribute === 'function' ? (target.getAttribute('role') || null) : null,
+                role: typeof target?.getAttribute === 'function' ? ((target as HTMLElement).getAttribute('role') || null) : null,
                 isContentEditable: !!target?.isContentEditable
             };
             const currentEditorInfo = {
@@ -1386,7 +1515,7 @@
             };
             logInfo(`全局Ctrl+Z事件被检测到，目标元素:`, targetInfo);
             logInfo(`当前活跃编辑器:`, currentEditorInfo);
-            logInfo(`当前标签页ID:`, this.editorManager ? this.editorManager.currentTabId : '无');
+            logInfo(`当前标签页ID:`, (this.editorManager as { currentTabId?: string | null })?.currentTabId || '无');
         }
         
         if ((e.ctrlKey || e.metaKey) && !e.altKey) {
@@ -1427,13 +1556,14 @@
             if (matches('compileCode')) return handle(() => this.compileCode());
             if (matches('runAllSamples')) return handle(() => this.runAllSamples());
             if (matches('cloudCompile') && this.compilerManager && typeof this.compilerManager.cloudCompileCurrentFile === 'function') {
-                return handle(() => this.compilerManager.cloudCompileCurrentFile());
+                const cm = this.compilerManager;
+                return handle(() => cm.cloudCompileCurrentFile());
             }
             if (matches('openTerminal')) return handle(() => this.openIntegratedTerminal());
         }
     }
 
-    async handleFileDrop(e) {
+    async handleFileDrop(e: DragEvent) {
         const types = Array.from(e?.dataTransfer?.types || []);
         const isTabDrag = types.includes('application/oicpp-tab') || Boolean(window.tabManager?.tabDragInProgress);
         if (isTabDrag) {
@@ -1446,25 +1576,26 @@
         }
 
         for (const file of files) {
+            const droppedFile = file as { name?: string; path?: string };
             try {
-                await this.openDroppedFile(file);
+                await this.openDroppedFile(droppedFile);
             } catch (error) {
                 logError('打开拖拽文件失败:', error);
                 if (window.dialogManager?.showError) {
-                    const displayName = file?.name || '未知文件';
-                    window.dialogManager.showError(`无法打开 ${displayName}\n${error?.message || String(error)}`);
+                    const displayName = droppedFile?.name || '未知文件';
+                    window.dialogManager.showError(`无法打开 ${displayName}\n${formatErrorForLog(error)}`);
                 }
             }
         }
     }
 
-    async openDroppedFile(file, options = {}) {
+    async openDroppedFile(file: { name?: string; path?: string; text?: () => Promise<string> } | null, options: Record<string, unknown> = {}) {
         if (!file && !options?.filePath) {
             return;
         }
 
 
-        let fileName = null;
+        let fileName: string | null = null;
         const overrideName = typeof options?.fileName === 'string' && options.fileName.trim()
             ? options.fileName.trim()
             : null;
@@ -1494,7 +1625,7 @@
             : null;
 
         const tabManager = window.tabManager;
-        const preferredGroupId = options?.groupId || null;
+        const preferredGroupId = (options?.groupId as string | undefined) || null;
         const activeGroupId = preferredGroupId || tabManager?.activeGroupId || tabManager?.groupOrder?.[0] || 'group-1';
 
         const overrideRawPath = typeof options?.filePath === 'string' && options.filePath.trim()
@@ -1504,7 +1635,7 @@
         const fileRawPath = typeof file?.path === 'string' && file.path.trim() ? file.path.trim() : null;
         const normalizedFilePath = fileRawPath ? this.normalizeFilePathCandidate(fileRawPath) : null;
 
-        const candidatePathSet = new Set();
+        const candidatePathSet = new Set<string>();
         if (normalizedOverridePath) {
             candidatePathSet.add(normalizedOverridePath);
         }
@@ -1513,7 +1644,7 @@
         }
         const candidatePaths = Array.from(candidatePathSet);
 
-        let normalizedPath = null;
+        let normalizedPath: string | null = null;
         for (const candidate of candidatePaths) {
             if (await this.checkFileExistsSafe(candidate)) {
                 normalizedPath = candidate;
@@ -1535,11 +1666,12 @@
 
                 if (!pdfPath && !base64Data && fallbackPaths.length > 0 && window.electronAPI?.readFileBuffer) {
                     for (const candidate of fallbackPaths) {
-                        if (!candidate) {
+                        const candidatePath = typeof candidate === 'string' ? candidate : String(candidate || '');
+                        if (!candidatePath) {
                             continue;
                         }
                         try {
-                            const fetched = await window.electronAPI.readFileBuffer(candidate);
+                            const fetched = await window.electronAPI.readFileBuffer(candidatePath);
                             const trimmed = typeof fetched === 'string' ? fetched.trim() : '';
                             if (trimmed) {
                                 base64Data = trimmed;
@@ -1570,7 +1702,7 @@
                     throw new Error('无法获取 PDF 文件数据');
                 }
 
-                await tabManager.openFile(fileName, '', false, {
+                await tabManager.openFile(String(fileName || ''), '', false, {
                     filePath: pdfPath,
                     groupId: activeGroupId,
                     viewType: 'pdf',
@@ -1581,7 +1713,7 @@
                 return;
             }
 
-            let content = null;
+            let content: string | null = null;
             if (normalizedPath && window.electronAPI?.readFileContent) {
                 try {
                     content = await window.electronAPI.readFileContent(normalizedPath);
@@ -1596,7 +1728,7 @@
             }
 
             await tabManager.openFile(fileName, content ?? '', false, {
-                filePath: normalizedPath || null,
+                filePath: normalizedPath || null as string | null,
                 groupId: activeGroupId
             });
             logInfo('已打开拖拽的文件:', fileName);
@@ -1619,14 +1751,14 @@
         }
     }
 
-    isSupportedTextFileExtension(ext) {
+    isSupportedTextFileExtension(ext: unknown): boolean {
         if (!ext || !this.supportedDropTextExtensions) {
             return false;
         }
-        return this.supportedDropTextExtensions.has(ext);
+        return this.supportedDropTextExtensions.has(ext as string);
     }
 
-    async checkFileExistsSafe(filePath) {
+    async checkFileExistsSafe(filePath: string): Promise<boolean> {
         if (!filePath || !window.electronAPI?.checkFileExists) {
             return false;
         }
@@ -1642,7 +1774,7 @@
         }
     }
 
-    async ensurePdfFilePath(file, fileName, existingPath, base64Override = null) {
+    async ensurePdfFilePath(file: unknown, fileName: string, existingPath: string | null, base64Override: string | null = null) {
         if (existingPath) {
             const sanitized = this.normalizeFilePathCandidate(existingPath);
             return { filePath: sanitized || existingPath, isTempFile: false, base64Data: null };
@@ -1680,7 +1812,7 @@
         return { filePath: existingPath || null, isTempFile: false, base64Data: null };
     }
 
-    async tryPersistPdfToTemp(fileName, base64Data) {
+    async tryPersistPdfToTemp(fileName: string, base64Data: string) {
         if (!window.electronAPI?.saveBinaryTempFile) {
             return null;
         }
@@ -1700,13 +1832,13 @@
         return null;
     }
 
-    arrayBufferToBase64(arrayBuffer) {
+    arrayBufferToBase64(arrayBuffer: ArrayBuffer | Buffer): string {
         try {
             if (!arrayBuffer) {
                 return '';
             }
             if (typeof window.Buffer !== 'undefined') {
-                return window.Buffer.from(arrayBuffer).toString('base64');
+                return window.Buffer.from(arrayBuffer as unknown as Uint8Array).toString('base64');
             }
             const bytes = new Uint8Array(arrayBuffer);
             let binary = '';
@@ -1746,7 +1878,7 @@
         return this._isMacPlatform;
     }
 
-    normalizeFilePathCandidate(candidate) {
+    normalizeFilePathCandidate(candidate: unknown) {
         if (candidate == null) {
             return '';
         }
@@ -1787,7 +1919,7 @@
         return normalized;
     }
 
-    async readFileAsArrayBuffer(file) {
+    async readFileAsArrayBuffer(file: File) {
         if (!file) {
             return null;
         }
@@ -1815,12 +1947,12 @@
         return null;
     }
 
-    async readFileAsBase64(file) {
+    async readFileAsBase64(file: { arrayBuffer?: () => Promise<ArrayBufferLike> } | { text?: () => Promise<string> } | null): Promise<string> {
         if (!file) {
             return '';
         }
         try {
-            if (typeof file.arrayBuffer === 'function' && typeof window.Buffer !== 'undefined') {
+            if ('arrayBuffer' in file && typeof file.arrayBuffer === 'function' && typeof window.Buffer !== 'undefined') {
                 const buffer = await file.arrayBuffer();
                 return window.Buffer.from(buffer).toString('base64');
             }
@@ -1842,24 +1974,24 @@
                         }
                     };
                     reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
-                    reader.readAsDataURL(file);
+                    reader.readAsDataURL(file as Blob);
                 });
             } catch (error) {
                 logWarn('通过 readAsDataURL 读取拖拽文件失败:', error);
             }
         }
 
-        const buffer = await this.readFileAsArrayBuffer(file);
-        return this.arrayBufferToBase64(buffer);
+        const buffer = await this.readFileAsArrayBuffer(file as File);
+        return this.arrayBufferToBase64(buffer as ArrayBuffer);
     }
 
-    showContextMenu(e) {
+    showContextMenu(e: MouseEvent) {
         logInfo('显示右键菜单');
     }
 
     async createNewCppFile() {
         logInfo('创建新的C++文件');
-        const fileExplorer = window.sidebarManager?.panels?.files;      
+        const fileExplorer = window.sidebarManager?.panels?.files as unknown as { hasWorkspace: boolean; createNewFile?: () => void } | null;
         if (!fileExplorer || !fileExplorer.hasWorkspace) {
             logWarn('没有打开的工作区，无法创建新文件');
             if (window.dialogManager) {
@@ -1880,7 +2012,7 @@
 
     generateTempCppFileName() {
         const now = new Date();
-        const pad = (n) => String(n).padStart(2, '0');
+        const pad = (n: number) => String(n).padStart(2, '0');
         const datePart = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
         const timePart = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
         return `temp_${datePart}_${timePart}_${Date.now().toString().slice(-4)}.cpp`;
@@ -1921,16 +2053,16 @@
             this.showMessage(this.t('message.tempFileCreated', null, 'Temporary file created. It will be deleted when the IDE exits.'), 'success');
         } catch (error) {
             logError('新建临时文件失败:', error);
-            this.showMessage(this.t('message.tempFileCreateFailed', { error: error?.message || error }, `Failed to create temporary file: ${error?.message || error}`), 'error');
+            this.showMessage(this.t('message.tempFileCreateFailed', { error: formatErrorForLog(error) }, `Failed to create temporary file: ${formatErrorForLog(error)}`), 'error');
         }
     }
 
-    openFile(filePath, content) {
+    openFile(filePath?: string, content?: string) {
         if (typeof filePath === 'string' && typeof content === 'string') {
             try { logInfo('[渲染进程] 直接打开指定文件内容（不弹窗）:', { filePath, contentBytes: content.length }); } catch (_) {}
             const fileName = (filePath.split(/[\\\/]/).pop()) || filePath;
             if (window.tabManager) {
-                window.tabManager.openFile(fileName, content, false, filePath);
+                window.tabManager.openFile(fileName, content, false, { filePath });
             } else if (this.editorManager) {
                 this.editorManager.openFile(filePath, content);
             } else {
@@ -1946,12 +2078,14 @@
             input.type = 'file';
             input.accept = '.cpp,.c,.h,.hpp,.cc,.cxx,.txt,.in,.out,.ans,.py';
             input.onchange = (e) => {
-                const file = e.target.files[0];
+                const target = e.target as HTMLInputElement | null;
+                const file = target?.files?.[0];
                 if (file) {
                     const reader = new FileReader();
                     reader.onload = (event) => {
-                        if (this.editorManager) {
-                            this.editorManager.openFile(file.name, event.target.result);
+                        const result = (event.target as FileReader | null)?.result;
+                        if (this.editorManager && typeof result === 'string') {
+                            this.editorManager.openFile(file.name, result);
                         }
                     };
                     reader.readAsText(file);
@@ -1961,10 +2095,10 @@
         }
     }
 
-    openFolder() {
+    async openFolder(): Promise<void> {
     const isLinux = (window.process && window.process.platform === 'linux');
     if (isLinux && window.folderPicker) {
-            window.folderPicker.show({ startPath: this.settings.lastOpen || '/' }).then(sel => {
+            (window.folderPicker as { show: (opts: { startPath: string }) => Promise<string | null> }).show({ startPath: this.settings.lastOpen || '/' }).then(sel => {
                 if (sel) {
                     if (window.electronAPI) {
             window.electronAPI.openRecentFile ? window.electronAPI.openRecentFile(sel) : this.onFolderOpened(sel);
@@ -1979,12 +2113,12 @@
         alert('打开文件夹功能需要在 Electron 环境中运行');
     }
 
-    setWorkspace(path) {
+    setWorkspace(path: string | null) {
         logInfo('设置工作区:', path);
         if (window.sidebarManager) {
-            const fileExplorer = window.sidebarManager.getPanelManager('files');
-            if (fileExplorer) {
-                fileExplorer.setWorkspace(path);
+            const fileExplorer = window.sidebarManager.getPanelManager('files') as { setWorkspace?: (path: string) => void; clearWorkspace?: () => void } | null;
+            if (fileExplorer?.setWorkspace) {
+                fileExplorer.setWorkspace(path as string);
             }
         }
         // 工作区根目录变化后重新计算标签页路径
@@ -1996,8 +2130,8 @@
     clearWorkspace() {
         logInfo('清除工作区');
         if (window.sidebarManager) {
-            const fileExplorer = window.sidebarManager.getPanelManager('files');
-            if (fileExplorer) {
+            const fileExplorer = window.sidebarManager.getPanelManager('files') as { setWorkspace?: (path: string) => void; clearWorkspace?: () => void } | null;
+            if (fileExplorer?.clearWorkspace) {
                 fileExplorer.clearWorkspace();
             }
         }
@@ -2016,7 +2150,7 @@
         }
     }
 
-    isCloudFilePath(filePath) {
+    isCloudFilePath(filePath: unknown): boolean {
         if (typeof filePath !== 'string') return false;
         return /^cloud:/i.test(filePath);
     }
@@ -2030,7 +2164,7 @@
         return true;
     }
 
-    async openIntegratedTerminal(options = {}) {
+    async openIntegratedTerminal(options: Record<string, unknown> = {}) {
         if (!this.terminalPanel) {
             this.showMessage(this.t('message.terminalUninitialized', null, 'The integrated terminal is not initialized'), 'error');
             return;
@@ -2041,14 +2175,14 @@
         });
     }
 
-    async openIntegratedTerminalAndRunExecutable(executablePath, options = {}) {
+    async openIntegratedTerminalAndRunExecutable(executablePath: string, options: Record<string, unknown> = {}) {
         if (!this.terminalPanel) {
             throw new Error('内置终端组件未初始化');
         }
         return this.terminalPanel.runExecutableInNewTerminal(executablePath, options);
     }
 
-    bindDebugTerminalBridge(terminalId, { echo = true } = {}) {
+    bindDebugTerminalBridge(terminalId: string, { echo = true }: { echo?: boolean } = {}) {
         if (!this.terminalPanel || !terminalId || typeof require === 'undefined') {
             return false;
         }
@@ -2073,7 +2207,7 @@
         }
     }
 
-    sanitizeDebugTerminalOutput(data) {
+    sanitizeDebugTerminalOutput(data: unknown): string {
         let text = String(data ?? '');
         if (!text) {
             return '';
@@ -2133,17 +2267,17 @@
         this._debugSessionTerminalId = null;
     }
 
-    appendDebugTerminalOutput(data, terminalId, raw = false) {
+    appendDebugTerminalOutput(data: unknown, terminalId?: string | null, raw = false) {
         if (!this.terminalPanel) {
             return;
         }
 
-        const text = raw ? data : this.sanitizeDebugTerminalOutput(data);
+        const text = raw ? (data as string) : this.sanitizeDebugTerminalOutput(data);
         if (!text) {
             return;
         }
 
-        let targetTerminalId = terminalId || this._debugTerminalId;
+        let targetTerminalId = (terminalId as string | undefined) || this._debugTerminalId;
         if (!targetTerminalId && this.terminalPanel.activeId) {
             targetTerminalId = this.terminalPanel.activeId;
         }
@@ -2172,7 +2306,7 @@
         return !!(typeof process !== 'undefined' && (process.platform === 'linux' || process.platform === 'darwin'));
     }
 
-    async resolveTerminalTTYForDebug(terminalId) {
+    async resolveTerminalTTYForDebug(terminalId: string) {
         if (!this.isUnixLikePlatform()) {
             return null;
         }
@@ -2181,7 +2315,7 @@
         }
 
         const maxAttempts = 12;
-        let lastResult = null;
+        let lastResult: { tty?: string } | null = null;
         for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
             try {
                 const result = await window.electronAPI.getTerminalTTY(terminalId);
@@ -2205,14 +2339,14 @@
         return null;
     }
 
-    async resolveLinuxTerminalTTYForDebug(terminalId) {
+    async resolveLinuxTerminalTTYForDebug(terminalId: string) {
         return this.resolveTerminalTTYForDebug(terminalId);
     }
 
     async saveFile() {
         if (this.editorManager && this.editorManager.currentEditor) {
             const editor = this.editorManager.currentEditor;
-            const content = editor.getValue();
+            const content = (editor as EditorEx).getValue();
             const filePath = editor.getFilePath ? editor.getFilePath() : null;
             
             logInfo('保存文件 - 文件路径:', filePath, '内容长度:', content ? content.length : 'undefined');
@@ -2221,7 +2355,7 @@
                     if (this.isCloudFilePath(String(filePath))) {
                         const ok = await this.saveCloudFileToServer(filePath, content);
                         if (ok && window.tabManager?.markTabAsSavedByUniqueKey) {
-                            window.tabManager.markTabAsSavedByUniqueKey(filePath);
+                            window.tabManager.markTabAsSavedByUniqueKey(filePath as string);
                         }
                         return;
                     }
@@ -2232,7 +2366,7 @@
                             if (window.tabManager.markTabAsSavedByUniqueKey) {
                                 window.tabManager.markTabAsSavedByUniqueKey(filePath.replace(/\\/g, '/'));
                             } else {
-                                const fileName = filePath.split(/[\\/]/).pop();
+                                const fileName = (filePath.split(/[\\/]/).pop() as string);
                                 window.tabManager.markTabAsSaved(fileName);
                             }
                         }
@@ -2244,21 +2378,21 @@
                     try {
                         const manager = window.tabManager;
                         const sourceTab = Array.from(manager?.tabs?.values() || []).find(tab =>
-                            this.editorManager.editors?.get(tab.tabId) === editor);
-                        const newPath = await window.electronAPI.saveAsFile(content);
+                            (this.editorManager as MonacoEditorManager).editors?.get(tab.tabId as string) === editor);
+                        const newPath = (await window.electronAPI.saveAsFile(content)) as string | null;
                         if (newPath) {
                             // 对话框打开期间可能切换标签页，另存为只绑定发起保存的编辑器。
-                            if (sourceTab && manager.getTabDataByTabId(sourceTab.tabId) === sourceTab) {
+                            if (sourceTab && manager.getTabDataByTabId(sourceTab.tabId as string) === sourceTab) {
                                 manager.updateTabPathBySource(null, newPath, null, sourceTab.uniqueKey);
                             } else if (!sourceTab) {
                                 editor.filePath = newPath;
-                                editor.getFilePath = () => editor.filePath;
+                                editor.getFilePath = () => editor.filePath as string | null;
                             }
                             if (window.tabManager) {
                                 if (window.tabManager.markTabAsSavedByUniqueKey) {
                                     window.tabManager.markTabAsSavedByUniqueKey(newPath.replace(/\\/g, '/'));
                                 } else {
-                                    const fileName = newPath.split(/[\\/]/).pop();
+                                    const fileName = (newPath.split(/[\\/]/).pop() as string);
                                     window.tabManager.markTabAsSaved(fileName);
                                 }
                             }
@@ -2283,7 +2417,7 @@
 
     saveFileAs() {
         if (this.editorManager && this.editorManager.currentEditor) {
-            const content = this.editorManager.currentEditor.getValue();
+            const content = (this.editorManager.currentEditor as EditorEx).getValue();
             if (window.electronAPI) {
                 window.electronAPI.saveAsFile(content);
             } else {
@@ -2304,7 +2438,7 @@
                     if (this.isCloudFilePath(String(filePath))) {
                         const ok = await this.saveCloudFileToServer(filePath, content);
                         if (ok && window.tabManager?.markTabAsSavedByUniqueKey) {
-                            window.tabManager.markTabAsSavedByUniqueKey(filePath);
+                            window.tabManager.markTabAsSavedByUniqueKey(filePath as string);
                         }
                         return;
                     }
@@ -2313,7 +2447,7 @@
                         if (window.tabManager.markTabAsSavedByUniqueKey) {
                             window.tabManager.markTabAsSavedByUniqueKey(filePath.replace(/\\/g, '/'));
                         } else {
-                            const fileName = filePath.split(/[\\/]/).pop();
+                            const fileName = (filePath.split(/[\\/]/).pop()) || '';
                             window.tabManager.markTabAsSaved(fileName);
                         }
                     }
@@ -2339,7 +2473,7 @@
             window.electronAPI.openCompilerSettings();
         } else if (typeof require !== 'undefined') {
             try {
-                const { ipcRenderer } = require('electron');
+                const { ipcRenderer } = require('electron') as { ipcRenderer: { invoke(channel: string, ...args: unknown[]): Promise<unknown> } };
                 ipcRenderer.invoke('open-compiler-settings').catch(error => {
                     logError('打开编译器设置失败:', error);
                 });
@@ -2368,9 +2502,9 @@
         }
     }
 
-    async saveCloudFileToServer(filePath, content) {
+    async saveCloudFileToServer(filePath: string, content: string) {
         try {
-            const cloudPanel = window.sidebarManager?.getPanelManager?.('cloud') || window.cloudSyncPanel;
+            const cloudPanel = (window.sidebarManager?.getPanelManager?.('cloud') || window.cloudSyncPanel) as { saveCloudFile?: (path: string, content: string) => Promise<boolean> } | null;
             if (!cloudPanel || typeof cloudPanel.saveCloudFile !== 'function') {
                 this.showMessage(this.t('message.cloudSyncNotReady', null, 'Cloud sync panel is not ready'), 'error');
                 return false;
@@ -2382,7 +2516,7 @@
             }
             return ok;
         } catch (error) {
-            this.showMessage(this.t('message.cloudSaveFailed', { error: error?.message || error }, `Failed to save to cloud: ${error?.message || error}`), 'error');
+            this.showMessage(this.t('message.cloudSaveFailed', { error: formatErrorForLog(error) }, `Failed to save to cloud: ${formatErrorForLog(error)}`), 'error');
             return false;
         }
     }
@@ -2402,7 +2536,7 @@
         if (window.electronAPI && window.electronAPI.openBackupSettings) {
             window.electronAPI.openBackupSettings();
         } else if (typeof require !== 'undefined') {
-            const { ipcRenderer } = require('electron');
+            const { ipcRenderer } = require('electron') as { ipcRenderer: { invoke(channel: string, ...args: unknown[]): Promise<unknown> } };
             ipcRenderer.invoke('open-backup-settings').catch(error => {
                 logError('打开设置备份设置失败:', error);
             });
@@ -2503,61 +2637,63 @@
             const { ipcRenderer } = require('electron');
             
             if (!window.debugIPCInitialized) {
-            ipcRenderer.on('debug-started', (event, data) => {
+            ipcRenderer.on('debug-started', (event: unknown, data: { executable?: unknown; sourceFile?: unknown; [key: string]: unknown }) => {
                 logInfo('[前端] 收到debug-started事件:', data);
                 this.onDebugStarted(data);
             });
-            ipcRenderer.on('debug-stopped', (event, data) => {
+            ipcRenderer.on('debug-stopped', (event: unknown, data: { reason?: unknown; success?: unknown; [key: string]: unknown }) => {
                 logInfo('[前端] 收到debug-stopped事件:', data);
                 this.onDebugStopped(data);
             });
-            ipcRenderer.on('debug-running', (event) => {
+            ipcRenderer.on('debug-running', (event: unknown) => {
                 logInfo('[前端] 收到debug-running事件');
                 this.onDebugRunning();
                 try { window.monacoEditorManager?.clearAllExecHighlights?.(); } catch (_) {}
             });
 
-            ipcRenderer.on('debug-program-exited', (event, data) => {
+            ipcRenderer.on('debug-program-exited', (event: unknown, data: { exitCode?: unknown; [key: string]: unknown }) => {
                 this.onProgramExited(data);
             });
 
-            ipcRenderer.on('debug-ready-waiting', (event, data) => {
+            ipcRenderer.on('debug-ready-waiting', (event: unknown, data: { message?: unknown; hasBreakpoints?: unknown; [key: string]: unknown }) => {
                 this.onDebugReadyWaiting(data);
             });
 
             ipcRenderer.removeAllListeners('debug-breakpoint-hit');
-            ipcRenderer.on('debug-breakpoint-hit', (event, data) => {
+            ipcRenderer.on('debug-breakpoint-hit', (event: unknown, data: { file?: unknown; line?: unknown; frame?: { file?: unknown; line?: unknown }; [key: string]: unknown }) => {
                 this.onBreakpointHit(data);
             });
 
-            ipcRenderer.on('debug-error', (event, error) => {
+            ipcRenderer.on('debug-error', (event: unknown, error: unknown) => {
                 this.onDebugError(error);
             });
 
-                ipcRenderer.on('debug-variables-updated', (event, variables) => {
+                ipcRenderer.on('debug-variables-updated', (event: unknown, variables: { local?: unknown; global?: unknown; watches?: unknown; [key: string]: unknown }) => {
                     this.onVariablesUpdated(variables);
                 });
 
-                ipcRenderer.on('debug-callstack-updated', (event, callStack) => {
+                ipcRenderer.on('debug-callstack-updated', (event: unknown, callStack: unknown) => {
                     this.onCallStackUpdated(callStack);
                 });
 
-                ipcRenderer.on('debug-terminal-output', (_event, payload) => {
+                ipcRenderer.on('debug-terminal-output', (_event: unknown, payload: string | { data?: unknown }) => {
                     const text = typeof payload === 'string'
                         ? payload
                         : String(payload?.data ?? '');
                     if (!text) return;
-                    this.appendDebugTerminalOutput(text, payload?.terminalId, payload?.raw);
+                    this.appendDebugTerminalOutput(text, (payload as { terminalId?: string } | null)?.terminalId, (payload as { raw?: boolean } | null)?.raw);
                 });
 
 
-                ipcRenderer.on('goto-source-location', async (event, frame) => {
+                ipcRenderer.on('goto-source-location', async (event: unknown, frame: unknown) => {
                     try {
-                        const file = frame?.file;
-                        const line = Number(frame?.line) || 1;
+                        const frameData = frame as { file?: string; line?: number } | null;
+                        const file = frameData?.file;
+                        const line = Number(frameData?.line) || 1;
                         if (!file) return;
-                        if (window.tabManager && typeof window.tabManager.openFileByPath === 'function') {
-                            await window.tabManager.openFileByPath(file);
+                        const tabMgr = window.tabManager as { openFileByPath?: (path: string) => void } | null;
+                        if (tabMgr && typeof tabMgr.openFileByPath === 'function') {
+                            await tabMgr.openFileByPath(file);
                         }
                         const ed = window.monacoEditorManager?.getCurrentEditor?.();
                         if (ed && typeof ed.highlightLine === 'function') {
@@ -2586,11 +2722,10 @@
 
     async prepareDebugStart() {
         logInfo('开始调试会话');
-        let debuggerStatus;
-        
+        let debuggerStatus: { available: boolean; message: string; debugger?: string } | undefined;
         try {
             this.showMessage(this.t('debug.checkingEnvironment', null, 'Checking debug environment...'), 'info');
-            debuggerStatus = await this.checkGDBAvailability();
+            debuggerStatus = await this.checkGDBAvailability() as { available: boolean; message: string; debugger?: string };
             
             if (!debuggerStatus.available) {
                 this.showMessage(debuggerStatus.message, 'error');
@@ -2631,7 +2766,7 @@
             if (this.getCurrentFilePath() !== currentFile) throw new Error('当前文件已切换，请在要调试的标签页重新开始。');
 
             const debugRunMode = this.resolveRunModeForCurrentPlatform();
-            let inferiorTTY = '';
+            let inferiorTTY: string = '';
             let useInputBridge = false;
             let terminalId = '';
             if (debugRunMode === 'integrated-terminal') {
@@ -2648,10 +2783,10 @@
                     throw new Error('内置终端创建失败：未获取到终端会话ID');
                 }
 
-                const privateTerminal = window.process?.platform === 'darwin' || debuggerStatus.debugger === 'lldb';
+                const privateTerminal = window.process?.platform === 'darwin' || debuggerStatus?.debugger === 'lldb';
                 useInputBridge = this.bindDebugTerminalBridge(terminalId, { echo: !privateTerminal });
                 if (this.isLinuxPlatform() && !privateTerminal && !useInputBridge) {
-                    inferiorTTY = await this.resolveTerminalTTYForDebug(terminalId);
+                    inferiorTTY = (await this.resolveTerminalTTYForDebug(terminalId)) || '';
                 }
 
                 if (!inferiorTTY && !useInputBridge) {
@@ -2707,7 +2842,7 @@
         }
     }
 
-    showDebugStatus(message) {
+    showDebugStatus(message: unknown) {
         const container = document.getElementById('debug-variables');
         if (container) {
             container.innerHTML = `
@@ -2719,7 +2854,7 @@
     }
 
     async compileBeforeDebug() {
-        return new Promise((resolve, reject) => {
+        return new Promise<void>((resolve, reject) => {
             logInfo('开始为调试编译代码...');
             
             if (!this.compilerManager) {
@@ -2756,7 +2891,7 @@
             
             let resolved = false;
             
-            const handleCompileResult = (success, error = null) => {
+            const handleCompileResult = (success: boolean, error: string | null = null) => {
                 if (resolved) return;
                 resolved = true;
                 
@@ -2773,14 +2908,14 @@
                 }
             };
             
-            const handleSuccess = (event) => {
-                logInfo('收到编译成功事件:', event.detail);
+            const handleSuccess = (event: Event) => {
+                logInfo('收到编译成功事件:', (event as CustomEvent).detail);
                 handleCompileResult(true);
             };
             
-            const handleError = (event) => {
-                logInfo('收到编译失败事件:', event.detail);
-                handleCompileResult(false, event.detail);
+            const handleError = (event: Event) => {
+                logInfo('收到编译失败事件:', (event as CustomEvent).detail);
+                handleCompileResult(false, (event as CustomEvent).detail as string | null);
             };
             
             window.addEventListener('compile-success', handleSuccess);
@@ -2790,7 +2925,7 @@
             try {
                 this.compilerManager.compileCurrentFile({ forDebug: true });
             } catch (error) {
-                handleCompileResult(false, error.message);
+                handleCompileResult(false, formatErrorForLog(error) as string | null | undefined);
                 return;
             }
             
@@ -2802,7 +2937,7 @@
         });
     }
 
-    async startDebugSession(currentFile, options = {}) {
+    async startDebugSession(currentFile: string, options: Record<string, unknown> = {}) {
         const { ipcRenderer } = require('electron');
         const starting = this.t('debug.startingSession', null, 'Starting debug session...');
         this.updateDebugStatus(starting);
@@ -2822,7 +2957,7 @@
         return [];
     }
 
-    getCurrentFilePath() {
+    getCurrentFilePath(): string | null {
         if (window.editorManager) {
             const currentEditor = window.editorManager.getCurrentEditor();
             if (currentEditor && currentEditor.filePath) {
@@ -2831,14 +2966,14 @@
         }
         
         if (this.editor && this.currentFile) {
-            return this.currentFile;
+            return this.currentFile as string | null;
         }
         
         return null;
     }
 
 
-    updateDebugControlsState(_isDebugging) {
+    updateDebugControlsState(_isDebugging: unknown) {
         const ids = [
             'debug-start', 'debug-continue', 'debug-step-over', 'debug-step-into',
             'debug-step-out', 'debug-stop', 'debug-add-watch', 'debug-refresh-vars'
@@ -2849,12 +2984,12 @@
         });
     }
 
-    onDebugStarted(data) {
+    onDebugStarted(data: { executable?: unknown; sourceFile?: unknown; [key: string]: unknown }) {
         logInfo('[前端] 调试已启动:', data);
         this.updateDebugControlsState(true);
         this._debugPhase = 'starting';
-        this.isDebugging = true;
-    this._debugSessionId++;
+    this.isDebugging = true;
+    this._debugSessionId = (this._debugSessionId || 0) + 1;
     this._debugExited = false;
         
         this.updateAllDebugPanels(this.t('debug.sessionStarted', null, 'Debug session started; program loaded'));
@@ -2872,7 +3007,7 @@
 - 查看右侧变量面板`);
     }
 
-    onDebugStopped(data) {
+    onDebugStopped(data: { reason?: unknown; success?: unknown; exitCode?: unknown; code?: unknown; file?: unknown; line?: unknown; frame?: { file?: unknown; line?: unknown }; [key: string]: unknown }) {
         logInfo('[前端] 调试已停止(原始事件):', data);
         const reason = String(data?.reason || '').toLowerCase();
         const isExit = reason.includes('program-exited') || reason === 'exited' || reason.includes('exit');
@@ -2929,7 +3064,7 @@
         this.showDebugInfo(`${prettyReason}${where}\n\n您可以继续执行(F6)或步过(F7)/步入(F8)/步出(Shift+F8)。`);
 
         if (file && line) {
-            try { this.highlightCurrentLine(file, line); } catch (_) {}
+            try { this.highlightCurrentLine(file as string | null, line); } catch (_) {}
         }
     }
 
@@ -2952,7 +3087,7 @@
         }
     }
 
-    onProgramExited(data) {
+    onProgramExited(data: { exitCode?: unknown; [key: string]: unknown }) {
         this._autoContinueOnStart = false;
         this._debugPhase = 'idle';
         this._debugExited = true;
@@ -2964,7 +3099,7 @@
     this.isDebugging = false;
     }
 
-    async onDebugReadyWaiting(data) {
+    async onDebugReadyWaiting(data: { message?: unknown; hasBreakpoints?: unknown; [key: string]: unknown }) {
         const sessionId = this._debugSessionId;
         const { ipcRenderer } = require('electron');
         try {
@@ -3042,7 +3177,7 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    updateAllDebugPanels(message) {
+    updateAllDebugPanels(message: unknown) {
         const containers = ['local-variables', 'global-variables', 'watch-variables', 'call-stack'];
         containers.forEach(id => {
             const container = document.getElementById(id);
@@ -3054,7 +3189,7 @@ ${data.message || '程序已加载，等待开始执行'}
         this.showDebugInfo(message);
     }
 
-    onDebugError(error) {
+    onDebugError(error: unknown) {
         const msg = this.stringifyError(error) || '';
         const lower = msg.toLowerCase();
     if (/running|not\s*stopped|already\s*running|already\s*started|target\s+is\s+executing|debugger\s+not\s+running|调试器未运行/.test(lower)) {
@@ -3062,7 +3197,7 @@ ${data.message || '程序已加载，等待开始执行'}
             this.updateDebugStatus('程序正在运行...');
             return;
         }
-        if (error?.fatal) {
+        if ((error as { fatal?: boolean } | null | undefined)?.fatal) {
             this._debugPhase = 'idle';
             this.isDebugging = false;
             this._debugExited = true;
@@ -3075,7 +3210,7 @@ ${data.message || '程序已加载，等待开始执行'}
         this.showMessage(this.t('debug.error', { error: msg }, `Debug error: ${msg}`), 'error');
     }
 
-    onVariablesUpdated(variables) {
+    onVariablesUpdated(variables: { local?: unknown; global?: unknown; watches?: unknown; [key: string]: unknown }) {
         logInfo('变量已更新');
         if (this.isModernDebugPanelMounted()) {
             return;
@@ -3083,7 +3218,7 @@ ${data.message || '程序已加载，等待开始执行'}
         this.updateVariablesDisplay(variables);
     }
 
-    onCallStackUpdated(callStack) {
+    onCallStackUpdated(callStack: unknown) {
         logInfo('调用堆栈已更新');
         if (this.isModernDebugPanelMounted()) {
             return;
@@ -3093,24 +3228,24 @@ ${data.message || '程序已加载，等待开始执行'}
 
     isModernDebugPanelMounted() {
         try {
-            const panelManager = window.sidebarManager?.getPanelManager?.('debug');
+            const panelManager = window.sidebarManager?.getPanelManager?.('debug') as { root?: { isConnected?: boolean } } | null;
             return Boolean(panelManager?.root && panelManager.root.isConnected);
         } catch (_) {
             return false;
         }
     }
 
-    onBreakpointHit(breakpoint) {
+    onBreakpointHit(breakpoint: { file?: unknown; line?: unknown; [key: string]: unknown }) {
         logInfo('[前端] 断点命中');
         try {
             const overlays = Array.from(document.querySelectorAll('.settings-dialog-overlay, .about-dialog-overlay, .update-dialog-overlay'));
             overlays.forEach(el => {
-                const hasDialog = !!el.querySelector('.settings-dialog, .about-dialog, .update-dialog');
+                const hasDialog = !!((el as DomLike).querySelector('.settings-dialog, .about-dialog, .update-dialog'));
                 if (!hasDialog) el.remove();
             });
         } catch (_) {}
 
-        const fileName = breakpoint.file ? breakpoint.file.split(/[\\/]/).pop() : '未知文件';
+        const fileName = breakpoint.file ? (breakpoint.file as string).split(/[\\/]/).pop() : '未知文件';
         this.updateDebugStatus(`断点命中: ${fileName}:${breakpoint.line} (${breakpoint.function || '未知函数'})`);
         
     const debugInfo = `断点命中！
@@ -3129,18 +3264,18 @@ ${data.message || '程序已加载，等待开始执行'}
         
         this.clearWaitingMessages();
         
-        this.highlightCurrentLine(breakpoint.file, breakpoint.line);
+        this.highlightCurrentLine(breakpoint.file as string | null, breakpoint.line as number | null);
         try {
-            document.querySelectorAll('.message-toast').forEach(n => n.style.pointerEvents = 'none');
+            document.querySelectorAll('.message-toast').forEach(n => ((n as DomLike).style.pointerEvents = 'none'));
         } catch (_) {}
     }
 
-    highlightCurrentLine(file, line) {
+    highlightCurrentLine(file: string | null, line: number | null) {
         try {
             if (window.editorManager && window.editorManager.currentEditor) {
-                const currentEditor = window.editorManager.currentEditor;
-                if (currentEditor.highlightLine) {
-                    currentEditor.highlightLine(line);
+                const currentEditor = window.editorManager.currentEditor as EditorEx | null;
+                if (currentEditor?.highlightLine) {
+                    currentEditor.highlightLine(line as number);
                 }
             }
         } catch (error) {
@@ -3153,7 +3288,7 @@ ${data.message || '程序已加载，等待开始执行'}
         containers.forEach(id => {
             const container = document.getElementById(id);
             if (container) {
-                const waitingMsg = container.querySelector('.waiting-debug-message');
+                const waitingMsg = (container as DomLike).querySelector('.waiting-debug-message');
                 if (waitingMsg) {
                     waitingMsg.style.display = 'none';
                 }
@@ -3171,21 +3306,21 @@ ${data.message || '程序已加载，等待开始执行'}
         });
     }
 
-    updateDebugStatus(message) {
-        const statusElement = document.querySelector('.debug-status');
+    updateDebugStatus(message: unknown) {
+        const statusElement = domQuery('.debug-status');
         if (statusElement) {
-            statusElement.textContent = message;
+            statusElement.textContent = message as string;
         }
         
         logInfo('[调试状态]', message);
     }
 
-    showDebugInfo(message) {
+    showDebugInfo(message: unknown) {
         const container = document.getElementById('debug-variables');
         if (container) {
-            let infoElement = container.querySelector('.debug-info-message');
+            let infoElement = (container as DomLike).querySelector('.debug-info-message');
             if (!infoElement) {
-                infoElement = document.createElement('div');
+                infoElement = document.createElement('div') as DomLike;
                 infoElement.className = 'debug-info-message';
                 infoElement.style.cssText = `
                     padding: 16px; 
@@ -3197,7 +3332,7 @@ ${data.message || '程序已加载，等待开始执行'}
                     font-size: 14px;
                     line-height: 1.5;
                 `;
-                container.insertBefore(infoElement, container.firstChild);
+                container.insertBefore(infoElement as unknown as Node, container.firstChild);
             }
             
             infoElement.innerHTML = `
@@ -3207,24 +3342,24 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    updateVariablesDisplay(variables) {
+    updateVariablesDisplay(variables: { local?: unknown; global?: unknown; watches?: unknown; [key: string]: unknown }) {
         if (this.isModernDebugPanelMounted()) {
             return;
         }
         if (variables.local) {
-            this.renderVariables('local-variables', variables.local, 'local');
+            this.renderVariables('local-variables', variables.local as Record<string, unknown>, 'local');
         }
         
         if (variables.global) {
-            this.renderVariables('global-variables', variables.global, 'global');
+            this.renderVariables('global-variables', variables.global as Record<string, unknown>, 'global');
         }
         
         if (variables.watches) {
-            this.renderVariables('watch-variables', variables.watches, 'watch');
+            this.renderVariables('watch-variables', variables.watches as Record<string, unknown>, 'watch');
         }
     }
 
-    renderVariables(containerId, variables, scope) {
+    renderVariables(containerId: string, variables: Record<string, unknown>, scope: string) {
         if (this.isModernDebugPanelMounted()) {
             return;
         }
@@ -3239,16 +3374,16 @@ ${data.message || '程序已加载，等待开始执行'}
         }
 
         Object.entries(variables).forEach(([name, data]) => {
-            const variableElement = this.createVariableElement(name, data, scope);
+            const variableElement = this.createVariableElement(name, data as Record<string, unknown>, scope);
             container.appendChild(variableElement);
         });
     }
 
-    createVariableElement(name, data, scope) {
+    createVariableElement(name: string, data: Record<string, unknown>, scope: string) {
         const element = document.createElement('div');
         element.className = 'variable-item';
         
-        const hasChildren = data.children && data.children.length > 0;
+        const hasChildren = data.children && (data.children as unknown[]).length > 0;
         
         element.innerHTML = `
             <div class="variable-header">
@@ -3262,10 +3397,10 @@ ${data.message || '程序已加载，等待开始执行'}
         return element;
     }
 
-    formatVariableValue(data) {
+    formatVariableValue(data: Record<string, unknown>) {
         if (!data.value) return '';
         
-        let displayValue = data.value.toString();
+        let displayValue = (data.value as { toString(): string }).toString();
         
         if (data.isContainer || data.isArray) {
             const count = data.elementCount !== null ? data.elementCount : '?';
@@ -3280,21 +3415,21 @@ ${data.message || '程序已加载，等待开始执行'}
         return displayValue;
     }
 
-    updateCallStackDisplay(callStack) {
+    updateCallStackDisplay(callStack: unknown) {
         if (this.isModernDebugPanelMounted()) {
             return;
         }
         const container = document.getElementById('call-stack');
         if (!container) return;
 
-        if (!callStack || callStack.length === 0) {
+        if (!callStack || (callStack as unknown[]).length === 0) {
             container.innerHTML = '<div class="no-debug-message">没有调用堆栈信息</div>';
             return;
         }
 
         container.innerHTML = '';
         
-        callStack.forEach((frame, index) => {
+        (callStack as Array<{ function?: unknown; file?: unknown; line?: unknown }>).forEach((frame, index: number) => {
             const frameElement = document.createElement('div');
             frameElement.className = 'callstack-item';
 
@@ -3305,7 +3440,7 @@ ${data.message || '程序已加载，等待开始执行'}
             idx.textContent = `#${index}`;
             const fn = document.createElement('span');
             fn.className = 'frame-function';
-            fn.textContent = frame.function || '未知函数';
+            fn.textContent = frame.function as string || '未知函数';
             info.appendChild(idx);
             info.appendChild(document.createTextNode(' '));
             info.appendChild(fn);
@@ -3314,7 +3449,7 @@ ${data.message || '程序已加载，等待开始执行'}
             loc.className = 'frame-location';
             const fileEl = document.createElement('span');
             fileEl.className = 'frame-file';
-            fileEl.textContent = frame.file || '未知文件';
+            fileEl.textContent = frame.file as string || '未知文件';
             loc.appendChild(fileEl);
             if (frame.line) {
                 const lineEl = document.createElement('span');
@@ -3329,7 +3464,7 @@ ${data.message || '程序已加载，等待开始执行'}
         });
     }
 
-    showDebugError(message) {
+    showDebugError(message: unknown) {
         const container = document.getElementById('debug-variables');
         if (container) {
             container.innerHTML = `
@@ -3344,22 +3479,23 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    stringifyError(err) {
+    stringifyError(err: unknown): string {
         try {
             if (!err) return '未知错误';
             if (typeof err === 'string') return err;
             if (err instanceof Error) return err.message || err.toString();
-            if (err.detail) return this.stringifyError(err.detail);
-            if (err.result) {
-                const r = err.result;
-                if (Array.isArray(r.errors) && r.errors.length) return r.errors.join('\n');
+            if ((err as { detail?: unknown }).detail) return this.stringifyError((err as { detail?: unknown }).detail);
+            if ((err as { result?: unknown }).result) {
+                const r = (err as { result: Record<string, unknown> }).result;
+                if (Array.isArray(r.errors) && r.errors.length) return (r.errors as string[]).join('\n');
                 if (typeof r.stderr === 'string' && r.stderr.trim()) return r.stderr;
                 if (typeof r.stdout === 'string' && r.stdout.trim()) return r.stdout;
                 if (typeof r.message === 'string') return r.message;
             }
-            if (typeof err.error === 'string') return err.error;
-            if (err.error) return this.stringifyError(err.error);
-            if (typeof err.message === 'string') return err.message;
+            if (typeof (err as { error?: unknown }).error === 'string') return (err as { error: string }).error;
+            if ((err as { error?: unknown }).error) return this.stringifyError((err as { error?: unknown }).error);
+            const errMsg = (err as { message?: string })?.message;
+            if (typeof errMsg === 'string') return errMsg;
             return JSON.stringify(err);
         } catch (_) {
             try { return String(err); } catch { return '未知错误'; }
@@ -3421,16 +3557,16 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    toggleCategory(header) {
+    toggleCategory(header: HTMLElement) {
         const arrow = header.querySelector('.expand-arrow');
         const content = header.nextElementSibling;
         
         if (content && arrow) {
-            if (content.style.display === 'none') {
-                content.style.display = 'block';
+            if ((content as HTMLElement).style.display === 'none') {
+                (content as HTMLElement).style.display = 'block';
                 arrow.textContent = '▼';
             } else {
-                content.style.display = 'none';
+                (content as HTMLElement).style.display = 'none';
                 arrow.textContent = '▶';
             }
         }
@@ -3513,30 +3649,30 @@ ${data.message || '程序已加载，等待开始执行'}
             this.showUploadLogPickerDialog(logs);
         } catch (error) {
             logError('上传日志失败:', error);
-            this.showMessage(this.t('feedback.logUploadFailed', { error: error?.message || error }, `Log upload failed: ${error?.message || error}`), 'error');
+            this.showMessage(this.t('feedback.logUploadFailed', { error: formatErrorForLog(error) }, `Log upload failed: ${formatErrorForLog(error)}`), 'error');
         }
     }
 
-    showUploadLogPickerDialog(logs) {
+    showUploadLogPickerDialog(logs: Array<{ name?: string; size?: number; date?: string; path?: string; mtimeMs?: number }>) {
         const t = this.t.bind(this);
         const dialog = document.createElement('div');
         dialog.className = 'about-dialog-overlay';
 
-        const formatBytes = (value) => {
+        const formatBytes = (value: unknown): string => {
             const n = Number(value) || 0;
             if (n < 1024) return `${n} B`;
             if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
             return `${(n / (1024 * 1024)).toFixed(2)} MB`;
         };
 
-        const formatTime = (ms) => {
+        const formatTime = (ms: unknown): string => {
             const date = new Date(Number(ms) || 0);
             if (Number.isNaN(date.getTime())) return t('feedback.unknownTime', null, 'Unknown time');
-            const pad = (v) => String(v).padStart(2, '0');
+            const pad = (v: unknown) => String(v).padStart(2, '0');
             return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
         };
 
-        const escapeHtml = (value) => String(value || '')
+        const escapeHtml = (value: unknown) => String(value || '')
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
@@ -3580,7 +3716,7 @@ ${data.message || '程序已加载，等待开始执行'}
         document.body.appendChild(dialog);
 
         const closeDialog = () => dialog.remove();
-        const closeBtn = dialog.querySelector('#pick-log-close-btn');
+        const closeBtn = (dialog as DomLike).querySelector('#pick-log-close-btn');
         if (closeBtn) {
             closeBtn.addEventListener('click', closeDialog);
         }
@@ -3611,13 +3747,13 @@ ${data.message || '程序已加载，等待开始执行'}
                     this.showTraceCodeDialog(result.traceCode || '', result.uploadedAt || '');
                 } catch (error) {
                     logError('上传日志失败:', error);
-                    this.showMessage(t('feedback.logUploadFailed', { error: error?.message || error }, `Log upload failed: ${error?.message || error}`), 'error');
+                    this.showMessage(t('feedback.logUploadFailed', { error: formatErrorForLog(error) }, `Log upload failed: ${formatErrorForLog(error)}`), 'error');
                 }
             });
         });
     }
 
-    showTraceCodeDialog(traceCode, uploadedAt) {
+    showTraceCodeDialog(traceCode: unknown, uploadedAt: unknown) {
         const t = this.t.bind(this);
         const dialog = document.createElement('div');
         dialog.className = 'about-dialog-overlay';
@@ -3651,13 +3787,13 @@ ${data.message || '程序已加载，等待开始执行'}
 
         document.body.appendChild(dialog);
 
-        const traceNode = dialog.querySelector('#trace-code-value');
+        const traceNode = (dialog as DomLike).querySelector('#trace-code-value');
         if (traceNode) {
             traceNode.textContent = safeTraceCode;
         }
 
         const closeDialog = () => dialog.remove();
-        const closeBtn = dialog.querySelector('#trace-close-btn');
+        const closeBtn = (dialog as DomLike).querySelector('#trace-close-btn');
         if (closeBtn) {
             closeBtn.addEventListener('click', closeDialog);
         }
@@ -3668,7 +3804,7 @@ ${data.message || '程序已加载，等待开始执行'}
             }
         });
 
-        const copyBtn = dialog.querySelector('#copy-trace-code-btn');
+        const copyBtn = (dialog as DomLike).querySelector('#copy-trace-code-btn');
         if (copyBtn) {
             copyBtn.addEventListener('click', async () => {
                 try {
@@ -3685,7 +3821,7 @@ ${data.message || '程序已加载，等待开始执行'}
             });
         }
 
-        const openIssueBtn = dialog.querySelector('#open-issue-from-trace-btn');
+        const openIssueBtn = (dialog as DomLike).querySelector('#open-issue-from-trace-btn');
         if (openIssueBtn) {
             openIssueBtn.addEventListener('click', async () => {
                 const url = 'https://github.com/mywwzh/oicpp/issues';
@@ -3706,7 +3842,7 @@ ${data.message || '程序已加载，等待开始执行'}
         try {
             if (window.electronAPI && window.electronAPI.getUserIconPath) {
                 const iconPath = await window.electronAPI.getUserIconPath();
-                const iconElement = document.querySelector('#feedback-dialog-icon');
+                const iconElement = domQuery('#feedback-dialog-icon') as HTMLImageElement | null;
                 if (iconElement && iconPath) {
                     iconElement.src = iconPath;
                 }
@@ -3716,21 +3852,21 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    setupFeedbackDialogListeners(dialog) {
+    setupFeedbackDialogListeners(dialog: HTMLElement) {
         const t = this.t.bind(this);
-        const closeBtn = dialog.querySelector('#feedback-close-btn');
-        closeBtn.addEventListener('click', () => {
+        const closeBtn = (dialog as DomLike).querySelector('#feedback-close-btn');
+        closeBtn?.addEventListener('click', () => {
             dialog.remove();
         });
 
-        dialog.addEventListener('click', (e) => {
+        dialog.addEventListener('click', (e: MouseEvent) => {
             if (e.target === dialog) {
                 dialog.remove();
             }
         });
 
-        const openGithubBtn = dialog.querySelector('#open-github-btn');
-        openGithubBtn.addEventListener('click', async () => {
+        const openGithubBtn = (dialog as DomLike).querySelector('#open-github-btn');
+        openGithubBtn?.addEventListener('click', async () => {
             const url = 'https://github.com/mywwzh/oicpp/issues';
             try {
                 logInfo('[主进程] 检查 window.electron:', typeof window.electron);
@@ -3758,7 +3894,7 @@ ${data.message || '程序已加载，等待开始执行'}
 
     async showAbout() {
         const fallbackBuildInfo = { version: '1.6.2 (v54)', buildTime: '未知', author: 'mywwzh' };
-        let buildInfo = { ...fallbackBuildInfo };
+        let buildInfo: Record<string, unknown> = { ...fallbackBuildInfo };
         try {
             const buildInfoData = window.electronAPI ? await window.electronAPI.getBuildInfo() : null;
             if (buildInfoData) {
@@ -3889,7 +4025,7 @@ ${data.message || '程序已加载，等待开始执行'}
         `;
         document.body.appendChild(dialog);
 
-        const closeBtn = dialog.querySelector('#oss-close-btn');
+        const closeBtn = (dialog as DomLike).querySelector('#oss-close-btn');
         if (closeBtn) {
             closeBtn.addEventListener('click', () => {
                 dialog.remove();
@@ -3902,7 +4038,7 @@ ${data.message || '程序已加载，等待开始执行'}
             }
         });
 
-        const escHandler = (e) => {
+        const escHandler = (e: KeyboardEvent) => {
             if (e.key === 'Escape') {
                 dialog.remove();
                 document.removeEventListener('keydown', escHandler);
@@ -3935,15 +4071,15 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    setupAboutDialogListeners(dialog) {
-        const closeBtn = dialog.querySelector('#about-close-btn');
+    setupAboutDialogListeners(dialog: HTMLElement) {
+        const closeBtn = (dialog as DomLike).querySelector('#about-close-btn');
         if (closeBtn) {
             closeBtn.addEventListener('click', () => {
                 dialog.remove();
             });
         }
 
-        dialog.addEventListener('click', (e) => {
+        dialog.addEventListener('click', (e: MouseEvent) => {
             if (e.target === dialog) {
                 dialog.remove();
             }
@@ -4008,10 +4144,10 @@ ${data.message || '程序已加载，等待开始执行'}
         }, 3000);
     }
 
-    showMessage(message, type = 'info', durationMs = 3000) {
+    showMessage(message: unknown, type = 'info', durationMs = 3000) {
         const messageDiv = document.createElement('div');
         messageDiv.className = `message-toast ${type}`;
-        messageDiv.textContent = message;
+        messageDiv.textContent = message as string;
         messageDiv.setAttribute('role', 'alert');
         messageDiv.style.cssText = `
             position: fixed;
@@ -4054,7 +4190,7 @@ ${data.message || '程序已加载，等待开始执行'}
     }
 
     updateStatusBar() {
-        const statusBar = document.querySelector('.status-bar');
+        const statusBar = domQuery('.status-bar');
         if (statusBar) {
             const cursor = statusBar.querySelector('.cursor-position');
             const encoding = statusBar.querySelector('.encoding');
@@ -4062,7 +4198,7 @@ ${data.message || '程序已加载，等待开始执行'}
             
             if (this.editorManager && this.editorManager.currentEditor) {
                 const editor = this.editorManager.currentEditor;
-                const pos = editor.cursorPosition || { line: 1, column: 1 };
+                const pos = (editor.cursorPosition as { line: number; column: number }) || { line: 1, column: 1 };
                 
                 if (cursor) cursor.textContent = `行 ${pos.line}, 列 ${pos.column}`;
                 if (encoding) encoding.textContent = 'UTF-8';
@@ -4078,12 +4214,12 @@ ${data.message || '程序已加载，等待开始执行'}
     }
 
     updateLspStatusBar() {
-        const lspItem = document.getElementById('lsp-status-item');
+        const lspItem = document.getElementById('lsp-status-item') as DomLike | null;
         if (!lspItem) return;
 
-        const icon = lspItem.querySelector('.lsp-status-icon');
+        const icon = lspItem.querySelector('.lsp-status-icon') as DomLike | null;
         if (!icon) return;
-        const label = lspItem.querySelector('.lsp-status-label');
+        const label = lspItem.querySelector('.lsp-status-label') as DomLike | null;
 
         try {
             const guardedInfo = this.editorManager?.getCurrentLspGuardInfo?.();
@@ -4093,7 +4229,7 @@ ${data.message || '程序已加载，等待开始执行'}
                 icon.style.color = '#111';
                 if (label) label.textContent = this.t('lsp.disabledLabel', null, 'LSP 已禁用');
                 lspItem.classList.add('warning');
-                lspItem.title = guardedInfo.message || this.t('lsp.largeArrayDisabled', null, '当前文件包含潜在超大静态数组，已禁用 clangd LSP。');
+                lspItem.title = (guardedInfo as { message?: string }).message || this.t('lsp.largeArrayDisabled', null, '当前文件包含潜在超大静态数组，已禁用 clangd LSP。');
                 return;
             }
 
@@ -4165,7 +4301,7 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    onFileSaved(filePath) {
+    onFileSaved(filePath: unknown) {
         logInfo('文件已保存:', filePath);
         if (this.editorManager) {
             this.editorManager.markFileSaved(filePath);
@@ -4173,7 +4309,7 @@ ${data.message || '程序已加载，等待开始执行'}
         
         if (window.tabManager) {
             if (window.tabManager.markTabAsSavedByUniqueKey) {
-                window.tabManager.markTabAsSavedByUniqueKey(filePath);
+                window.tabManager.markTabAsSavedByUniqueKey(filePath as string);
             } else {
                 const fileName = typeof filePath === 'string' ? filePath.split(/[\\/]/).pop() : '';
                 if (fileName) window.tabManager.markTabAsSaved(fileName);
@@ -4198,7 +4334,7 @@ ${data.message || '程序已加载，等待开始执行'}
                 setTimeout(() => this.updateLspStatusBar(), 8000);
             }
         } catch (err) {
-            logWarn('[LSP] startLspIfNeeded 出错:', err?.message || err);
+            logWarn('[LSP] startLspIfNeeded 出错:', formatErrorForLog(err));
         }
     }
 
@@ -4225,11 +4361,11 @@ ${data.message || '程序已加载，等待开始执行'}
                 }
             }, 3000);
         } catch (err) {
-            logWarn('设置标记变化监听失败:', err?.message || err);
+            logWarn('设置标记变化监听失败:', formatErrorForLog(err));
         }
     }
 
-    onFolderOpened(folderPath) {
+    onFolderOpened(folderPath: unknown) {
         logInfo('文件夹已打开:', folderPath);
         
         // 关闭欢迎页：它同时负责恢复编辑器区域与侧边栏的显示，
@@ -4241,9 +4377,9 @@ ${data.message || '程序已加载，等待开始执行'}
         }
         
         if (window.sidebarManager) {
-            const fileExplorer = window.sidebarManager.getPanelManager('files');
-            if (fileExplorer) {
-                fileExplorer.setWorkspace(folderPath);
+            const fileExplorer = window.sidebarManager.getPanelManager('files') as { setWorkspace?: (path: string) => void } | null;
+            if (fileExplorer?.setWorkspace) {
+                fileExplorer.setWorkspace(folderPath as string);
             }
             
             window.sidebarManager.showPanel('files');
@@ -4283,7 +4419,7 @@ ${data.message || '程序已加载，等待开始执行'}
 
     showFindReplace() {
         if (this.editorManager && this.editorManager.currentEditor) {
-            this.editorManager.currentEditor.trigger('keyboard', 'actions.find');
+            (this.editorManager.currentEditor.trigger as (src: string, kind: unknown) => void)('keyboard', 'actions.find');
         }
     }
 
@@ -4301,8 +4437,8 @@ ${data.message || '程序已加载，等待开始执行'}
         if (window.sidebarManager) {
             window.sidebarManager.showPanel('samples');
         }
-        if (window.sampleTester && typeof window.sampleTester.runAllSamples === 'function') {
-            window.sampleTester.runAllSamples();
+        if ((window.sampleTester as { runAllSamples?: () => void } | undefined)?.runAllSamples) {
+            (window.sampleTester as { runAllSamples: () => void }).runAllSamples();
         }
     }
 
@@ -4340,9 +4476,9 @@ ${data.message || '程序已加载，等待开始执行'}
                 await originalOpenFile(fileName, content, isNew, filePath);
 
                 // 记录文件历史
-                let actualPath = null;
+                let actualPath: string | null = null;
                 if (filePath && typeof filePath === 'object' && !Array.isArray(filePath)) {
-                    actualPath = filePath.filePath || null;
+                    actualPath = (filePath as { filePath?: string | null }).filePath || null;
                 } else if (typeof filePath === 'string') {
                     actualPath = filePath;
                 }
@@ -4356,9 +4492,9 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    debounce(fn, delay) {
-        let timer = null;
-        const debounced = function (...args) {
+    debounce(fn: (...args: unknown[]) => void, delay: number) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const debounced = function (...args: unknown[]) {
             if (timer) clearTimeout(timer);
             timer = setTimeout(() => {
                 fn(...args);
@@ -4395,7 +4531,7 @@ ${data.message || '程序已加载，等待开始执行'}
         }
     }
 
-    showFileHistoryDialog(history) {
+    showFileHistoryDialog(history: Array<{ path?: unknown; name?: unknown; lastOpened?: unknown }>) {
         // 移除已存在的对话框
         const existing = document.getElementById('file-history-overlay');
         if (existing) existing.remove();
@@ -4441,7 +4577,7 @@ ${data.message || '程序已加载，等待开始执行'}
             for (const item of history) {
                 const row = document.createElement('div');
                 row.className = 'file-history-item';
-                row.setAttribute('data-path', item.path);
+                row.setAttribute('data-path', item.path as string);
 
                 const icon = document.createElement('span');
                 icon.className = 'file-history-icon';
@@ -4452,12 +4588,12 @@ ${data.message || '程序已加载，等待开始执行'}
 
                 const name = document.createElement('div');
                 name.className = 'file-history-name';
-                name.title = item.name || '';
+                name.title = item.name as string || '';
 
                 const pathEl = document.createElement('div');
                 pathEl.className = 'file-history-path';
-                pathEl.textContent = item.path || '';
-                pathEl.title = item.path || '';
+                pathEl.textContent = item.path as string || '';
+                pathEl.title = item.path as string || '';
 
                 info.appendChild(name);
                 info.appendChild(pathEl);
@@ -4471,7 +4607,7 @@ ${data.message || '程序已加载，等待开始执行'}
 
                 row.addEventListener('click', async () => {
                     overlay.remove();
-                    await window.electronAPI.openFileFromHistory(item.path);
+                    await window.electronAPI.openFileFromHistory(item.path as string);
                 });
 
                 listContainer.appendChild(row);
@@ -4527,8 +4663,8 @@ ${data.message || '程序已加载，等待开始执行'}
         });
     }
 
-    applyFileHistoryDialogTexts(root, history) {
-        const setText = (selector, text) => {
+    applyFileHistoryDialogTexts(root: HTMLElement, history: Array<{ path?: unknown; name?: unknown; lastOpened?: unknown }>) {
+        const setText = (selector: string, text: string) => {
             const el = root.querySelector(selector);
             if (el) el.textContent = text;
         };
@@ -4554,13 +4690,13 @@ ${data.message || '程序已加载，等待开始执行'}
 
             const nameEl = row.querySelector('.file-history-name');
             if (nameEl) {
-                nameEl.textContent = item.name || this.t('fileHistory.unknownFile', null, 'Unknown file');
+                nameEl.textContent = item.name as string || this.t('fileHistory.unknownFile', null, 'Unknown file');
             }
 
             const timeEl = row.querySelector('.file-history-time');
             if (timeEl) {
                 try {
-                    timeEl.textContent = this.formatHistoryTime(new Date(item.lastOpened));
+                    timeEl.textContent = this.formatHistoryTime(new Date(item.lastOpened as string));
                 } catch (_) {
                     timeEl.textContent = '';
                 }
@@ -4568,10 +4704,10 @@ ${data.message || '程序已加载，等待开始执行'}
         });
     }
 
-    formatHistoryTime(date) {
+    formatHistoryTime(date: Date) {
         try {
             const now = new Date();
-            const diffMs = now - date;
+            const diffMs = now.getTime() - date.getTime();
             const diffMin = Math.floor(diffMs / 60000);
             const diffHour = Math.floor(diffMs / 3600000);
             const diffDay = Math.floor(diffMs / 86400000);
@@ -4602,7 +4738,7 @@ ${data.message || '程序已加载，等待开始执行'}
         if (!window.electronAPI || typeof window.electronAPI.saveLastOpenTabs !== 'function') return;
         try {
             if (!window.tabManager) return;
-            const tabs = [];
+            const tabs = [] as unknown[];
             for (const [key, tabData] of window.tabManager.tabs) {
                 if (!tabData || tabData.isWelcome || tabData.isTempFile) continue;
                 const filePath = typeof tabData.filePath === 'string' ? tabData.filePath : '';
