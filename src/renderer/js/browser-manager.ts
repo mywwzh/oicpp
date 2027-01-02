@@ -35,7 +35,32 @@ p{font-size:13px;color:${muted};margin-bottom:24px;text-align:center;line-height
 </body></html>`)}`;
 })();
 
+interface BrowserTabState {
+    webview: Electron.WebviewTag;
+    iframe: Electron.WebviewTag;
+    frameWrapper: HTMLDivElement;
+    container: HTMLDivElement;
+    navBar: HTMLDivElement;
+    urlInput: HTMLInputElement;
+    title: string;
+    canGoBack: boolean;
+    canGoForward: boolean;
+    isLoading: boolean;
+    zoomFactor: number;
+    currentUrl: string;
+    history: unknown[];
+    _hasBeenShown: boolean;
+    syncWebviewSize: (() => void) | undefined;
+    resizeObserver: ResizeObserver | null;
+    _needsContentRestore: boolean;
+}
+
 class BrowserManager {
+    browserTabs: Map<string, BrowserTabState>;
+    _currentFocusKey: string | null;
+    _pendingNav: Map<string, string>;
+    _newTabPage: string;
+    _removeOpenNewTabListener: (() => void) | null = null;
     constructor() {
         this.browserTabs = new Map(); // uniqueKey -> { webview, container, navBar, urlInput, title }
         this._currentFocusKey = null;
@@ -44,7 +69,7 @@ class BrowserManager {
 
         if (window.electronAPI?.onBrowserOpenNewTab) {
             this._removeOpenNewTabListener = window.electronAPI.onBrowserOpenNewTab((request) => {
-                this._handleOpenNewTabRequest(request);
+                this._handleOpenNewTabRequest(request as { url?: unknown; [key: string]: unknown });
             });
         }
     }
@@ -57,9 +82,9 @@ class BrowserManager {
      * @param {string} options.url - 初始 URL
      * @returns {HTMLElement} browserContainer
      */
-    createBrowserContainer({ groupId, uniqueKey, url }) {
+    createBrowserContainer({ groupId, uniqueKey, url }: { groupId: string; uniqueKey: string; url: string }) {
         // 只接受 http(s)/about: 作为初始地址，防止被篡改的 lastOpenTabs 注入 file:/javascript:。
-        const normalizeInitialUrl = (raw) => {
+        const normalizeInitialUrl = (raw: unknown) => {
             const fallback = this._newTabPage;
             const candidate = (raw && String(raw).trim()) ? String(raw).trim() : fallback;
             try {
@@ -73,13 +98,16 @@ class BrowserManager {
         // 主容器
         const container = document.createElement('div');
         container.className = 'browser-container';
-        container.dataset.groupId = groupId || '';
-        container.dataset.uniqueKey = uniqueKey || '';
+        const containerDs = container.dataset;
+        if (containerDs) {
+            containerDs.groupId = groupId || '';
+            containerDs.uniqueKey = uniqueKey || '';
+        }
         container.style.display = 'none';
 
         // 导航栏
         const navBar = this._createNavBar(uniqueKey, initialUrl);
-        container.appendChild(navBar);
+        container.appendChild(navBar as Node);
 
         // iframe 容器
         const frameWrapper = document.createElement('div');
@@ -95,8 +123,11 @@ class BrowserManager {
         // guest surface 即使外层之后变高，仍只渲染顶部 150px。
         const shadowFrame = webview.shadowRoot?.querySelector('iframe');
         if (shadowFrame) {
-            shadowFrame.style.width = '100%';
-            shadowFrame.style.height = '100%';
+            const s = shadowFrame.style;
+            if (s) {
+                s.width = '100%';
+                s.height = '100%';
+            }
         }
         webview.setAttribute('partition', 'persist:oicpp-browser');
         const browserUserAgent = navigator.userAgent
@@ -112,23 +143,23 @@ class BrowserManager {
         webview.style.height = '100%';
         webview.style.border = 'none';
 
-        frameWrapper.appendChild(webview);
-        container.appendChild(frameWrapper);
+        frameWrapper.appendChild(webview as Node);
+        container.appendChild(frameWrapper as Node);
 
         // Electron 37 的 webview 内部 iframe 在初始 tab 中（容器为 display:none）
         // 时不会自动获得高度样式，会保留 HTML iframe 默认的 150px 高度。
         // 必须在首次导航前修正，否则 guest surface 即使外层之后变高，
         // 仍只渲染顶部 150px，导致页面显示不全、点击错位、链接无法跳转。
         // 注意：webview 挂载到 DOM 后 shadowRoot 才会存在，因此在此处才可获取。
-        const fixInternalFrame = (el) => {
+        const fixInternalFrame = (el: HTMLElement | null | undefined) => {
             const internalFrame = el?.shadowRoot?.querySelector('iframe');
             if (internalFrame) {
-                internalFrame.style.width = '100%';
-                internalFrame.style.height = '100%';
+                (internalFrame.style as CSSStyleDeclaration).width = '100%';
+                (internalFrame.style as CSSStyleDeclaration).height = '100%';
             }
         };
         fixInternalFrame(webview);
-        webview.addEventListener('did-attach', () => fixInternalFrame(webview), { once: true });
+        (webview as HTMLElement).addEventListener('did-attach', () => fixInternalFrame(webview), { once: true });
 
         // 保存引用
         const state = {
@@ -137,7 +168,7 @@ class BrowserManager {
             frameWrapper,
             container,
             navBar,
-            urlInput: navBar.querySelector('.browser-url-input'),
+            urlInput: navBar.querySelector('.browser-url-input') as HTMLInputElement,
             title: '',
             canGoBack: false,
             canGoForward: false,
@@ -146,7 +177,10 @@ class BrowserManager {
             currentUrl: initialUrl,
             history: [],
             // 标记是否已显示过；首次显示时强制重载，确保 guest 以正确视口重新布局
-            _hasBeenShown: false
+            _hasBeenShown: false,
+            syncWebviewSize: undefined as (() => void) | undefined,
+            resizeObserver: null as ResizeObserver | null,
+            _needsContentRestore: false
         };
         this.browserTabs.set(uniqueKey, state);
 
@@ -161,14 +195,14 @@ class BrowserManager {
             webview.style.transform = factor === 1 ? 'none' : `scale(${factor})`;
             const internalFrame = webview.shadowRoot?.querySelector('iframe');
             if (internalFrame) {
-                internalFrame.style.width = '100%';
-                internalFrame.style.height = '100%';
+                (internalFrame.style as CSSStyleDeclaration).width = '100%';
+                (internalFrame.style as CSSStyleDeclaration).height = '100%';
             }
         };
         state.syncWebviewSize = syncWebviewSize;
         if (typeof ResizeObserver === 'function') {
             state.resizeObserver = new ResizeObserver(syncWebviewSize);
-            state.resizeObserver.observe(frameWrapper);
+            state.resizeObserver.observe(frameWrapper as Element);
         }
 
         this._bindWebviewEvents(uniqueKey, state);
@@ -179,7 +213,7 @@ class BrowserManager {
     /**
      * 创建导航栏
      */
-    _createNavBar(uniqueKey, initialUrl) {
+    _createNavBar(uniqueKey: string, initialUrl: string) {
         const navBar = document.createElement('div');
         navBar.className = 'browser-nav-bar';
 
@@ -193,7 +227,7 @@ class BrowserManager {
             '<path d="M10 3L5 8l5 5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
             '</svg>'
         ].join(''), '后退');
-        navButtons.appendChild(backBtn);
+        navButtons.appendChild(backBtn as Node);
 
         // 前进
         const forwardBtn = this._createNavButton('browser-nav-forward', [
@@ -201,7 +235,7 @@ class BrowserManager {
             '<path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
             '</svg>'
         ].join(''), '前进');
-        navButtons.appendChild(forwardBtn);
+        navButtons.appendChild(forwardBtn as Node);
 
         // 刷新/停止
         const refreshBtn = this._createNavButton('browser-nav-reload', [
@@ -210,10 +244,11 @@ class BrowserManager {
             '<path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
             '</svg>'
         ].join(''), '刷新');
-        refreshBtn.dataset.action = 'reload';
-        navButtons.appendChild(refreshBtn);
+        const refreshDs = refreshBtn.dataset;
+        if (refreshDs) refreshDs.action = 'reload';
+        navButtons.appendChild(refreshBtn as Node);
 
-        navBar.appendChild(navButtons);
+        navBar.appendChild(navButtons as Node);
 
         // URL 输入框
         const urlInput = document.createElement('input');
@@ -223,7 +258,7 @@ class BrowserManager {
         urlInput.value = initialUrl?.startsWith('data:text/html') ? '' : (initialUrl || '');
         urlInput.setAttribute('spellcheck', 'false');
         urlInput.setAttribute('autocomplete', 'off');
-        navBar.appendChild(urlInput);
+        navBar.appendChild(urlInput as Node);
 
         const zoomSelect = document.createElement('select');
         zoomSelect.className = 'browser-zoom-select';
@@ -234,7 +269,7 @@ class BrowserManager {
             const option = document.createElement('option');
             option.value = String(percent);
             option.textContent = `${percent}%`;
-            zoomSelect.appendChild(option);
+            zoomSelect.appendChild(option as Node);
         }
         zoomSelect.value = '100';
         zoomSelect.addEventListener('change', () => {
@@ -243,7 +278,7 @@ class BrowserManager {
             state.zoomFactor = Number(zoomSelect.value) / 100;
             state.syncWebviewSize?.();
         });
-        navBar.appendChild(zoomSelect);
+        navBar.appendChild(zoomSelect as Node);
 
         // 在新标签页中打开的按钮
         const openNewTabBtn = document.createElement('button');
@@ -255,7 +290,7 @@ class BrowserManager {
             '</svg>'
         ].join('');
         openNewTabBtn.title = window.i18n ? window.i18n.t('browser.openInNewTab') : '新建浏览器标签页';
-        navBar.appendChild(openNewTabBtn);
+        navBar.appendChild(openNewTabBtn as Node);
 
         // 导航按钮事件
         backBtn.addEventListener('click', () => this.goBack(uniqueKey));
@@ -291,7 +326,7 @@ class BrowserManager {
     /**
      * 创建导航按钮
      */
-    _createNavButton(className, innerHtml, title) {
+    _createNavButton(className: string, innerHtml: string, title: string): HTMLElement {
         const btn = document.createElement('button');
         btn.className = 'browser-nav-btn ' + className;
         btn.innerHTML = innerHtml;
@@ -303,9 +338,9 @@ class BrowserManager {
     /**
      * 绑定 webview 事件
      */
-    _bindWebviewEvents(uniqueKey, state) {
+    _bindWebviewEvents(uniqueKey: string, state: BrowserTabState) {
         const { webview, navBar, urlInput } = state;
-        const updateLocation = (url) => {
+        const updateLocation = (url: string) => {
             if (!url || url === 'about:blank' || url.startsWith('data:text/html')) return;
             state.currentUrl = url;
             urlInput.value = url;
@@ -323,8 +358,8 @@ class BrowserManager {
             navBar.classList.remove('loading');
             try { updateLocation(webview.getURL()); } catch (_) {}
         });
-        webview.addEventListener('did-navigate', (event) => updateLocation(event.url));
-        webview.addEventListener('did-navigate-in-page', (event) => updateLocation(event.url));
+        webview.addEventListener('did-navigate', (event) => updateLocation(event.url as string));
+        webview.addEventListener('did-navigate-in-page', (event) => updateLocation(event.url as string));
         webview.addEventListener('page-title-updated', (event) => {
             const title = typeof event.title === 'string' ? event.title.trim() : '';
             if (!title) return;
@@ -344,7 +379,7 @@ class BrowserManager {
     /**
      * 在新标签页中打开 URL
      */
-    _openInNewTab(url, groupId) {
+    _openInNewTab(url: string, groupId?: string) {
         if (!url || !window.tabManager) return;
         const resolvedUrl = url;
         // 使用 tabManager 打开新的浏览器标签
@@ -358,7 +393,7 @@ class BrowserManager {
      * 处理网页中的 target="_blank"、window.open 和中键点击。
      * 主进程会拦截原生弹窗，并把目标地址送回这里创建 IDE 浏览器标签。
      */
-    _handleOpenNewTabRequest(request) {
+    _handleOpenNewTabRequest(request: { url?: unknown; [key: string]: unknown }) {
         const url = typeof request?.url === 'string' ? request.url : '';
         if (!url || !/^https?:\/\//i.test(url)) return;
 
@@ -381,7 +416,7 @@ class BrowserManager {
     /**
      * 导航到指定 URL
      */
-    async navigateTo(uniqueKey, rawUrl) {
+    async navigateTo(uniqueKey: string, rawUrl: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state) return;
         let url = rawUrl ? rawUrl.trim() : '';
@@ -389,7 +424,7 @@ class BrowserManager {
         // 通过主进程解析 URL
         try {
             if (window.electronAPI && typeof window.electronAPI.browserResolveUrl === 'function') {
-                url = await window.electronAPI.browserResolveUrl(url);
+                url = await window.electronAPI.browserResolveUrl(url) as string;
             }
         } catch (_) {}
         if (!url) return;
@@ -411,7 +446,7 @@ class BrowserManager {
     /**
      * 后退
      */
-    goBack(uniqueKey) {
+    goBack(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state?.webview) return;
         try {
@@ -423,7 +458,7 @@ class BrowserManager {
     /**
      * 前进
      */
-    goForward(uniqueKey) {
+    goForward(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state?.webview) return;
         try {
@@ -435,7 +470,7 @@ class BrowserManager {
     /**
      * 刷新
      */
-    reload(uniqueKey) {
+    reload(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (state?.webview) {
             try { state.webview.reload(); } catch (_) {}
@@ -445,7 +480,7 @@ class BrowserManager {
     /**
      * 停止加载
      */
-    stopLoading(uniqueKey) {
+    stopLoading(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (state?.webview) {
             try { state.webview.stop(); } catch (_) {}
@@ -455,7 +490,7 @@ class BrowserManager {
     /**
      * 更新导航按钮状态
      */
-    _updateNavButtons(uniqueKey) {
+    _updateNavButtons(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state) return;
         const backBtn = state.navBar.querySelector('.browser-nav-back');
@@ -473,7 +508,7 @@ class BrowserManager {
     /**
      * 更新刷新/停止按钮
      */
-    _updateReloadButton(uniqueKey, isLoading) {
+    _updateReloadButton(uniqueKey: string, isLoading: boolean) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state) return;
         const reloadBtn = state.navBar.querySelector('.browser-nav-reload');
@@ -485,7 +520,8 @@ class BrowserManager {
                 '</svg>'
             ].join('');
             reloadBtn.title = window.i18n ? window.i18n.t('browser.stop') : '停止';
-            reloadBtn.dataset.action = 'stop';
+            const stopDs = reloadBtn.dataset;
+            if (stopDs) stopDs.action = 'stop';
         } else {
             reloadBtn.innerHTML = [
                 '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">',
@@ -494,24 +530,25 @@ class BrowserManager {
                 '</svg>'
             ].join('');
             reloadBtn.title = window.i18n ? window.i18n.t('browser.reload') : '刷新';
-            reloadBtn.dataset.action = 'reload';
+            const reloadDs = reloadBtn.dataset;
+            if (reloadDs) reloadDs.action = 'reload';
         }
     }
 
     /**
      * 更新标签标题
      */
-    _updateTabTitle(uniqueKey, title) {
+    _updateTabTitle(uniqueKey: string, title: string) {
         if (!title || !window.tabManager) return;
-        const tabData = window.tabManager.tabs.get(uniqueKey);
+        const tabData = window.tabManager.tabs.get(uniqueKey) as { fileName?: string; element?: HTMLElement } | undefined;
         if (!tabData) return;
-        const displayTitle = title || tabData.fileName;
+        const displayTitle = (title || tabData.fileName) as string;
         tabData.fileName = displayTitle;
         if (tabData.element) {
-            const label = tabData.element.querySelector('.tab-label');
+            const label = tabData.element.querySelector('.tab-label') as HTMLElement;
             if (label) {
-                label.textContent = displayTitle;
-                label.title = displayTitle;
+                label.textContent = displayTitle as string;
+                label.title = displayTitle as string;
             }
         }
     }
@@ -519,20 +556,20 @@ class BrowserManager {
     /**
      * 获取浏览器标签页的状态
      */
-    getBrowserState(uniqueKey) {
+    getBrowserState(uniqueKey: string) {
         return this.browserTabs.get(uniqueKey) || null;
     }
 
     /**
      * 销毁浏览器标签页
      */
-    destroyBrowserTab(uniqueKey) {
+    destroyBrowserTab(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state) return;
         try {
             if (state.webview && state.webview.parentNode) {
                 try { state.webview.stop(); } catch (_) {}
-                state.webview.parentNode.removeChild(state.webview);
+                state.webview.parentNode.removeChild(state.webview as Node);
             }
             if (state.resizeObserver) {
                 try { state.resizeObserver.disconnect(); } catch (_) {}
@@ -540,11 +577,11 @@ class BrowserManager {
             }
             // 清理导航栏
             if (state.navBar && state.navBar.parentNode) {
-                state.navBar.parentNode.removeChild(state.navBar);
+                state.navBar.parentNode.removeChild(state.navBar as Node);
             }
             // 清理容器
             if (state.container && state.container.parentNode) {
-                state.container.parentNode.removeChild(state.container);
+                state.container.parentNode.removeChild(state.container as Node);
             }
         } catch (_) {}
         this.browserTabs.delete(uniqueKey);
@@ -556,7 +593,7 @@ class BrowserManager {
     /**
      * 聚焦浏览器标签页
      */
-    focusBrowserTab(uniqueKey) {
+    focusBrowserTab(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state) return;
         this._currentFocusKey = uniqueKey;
@@ -568,12 +605,13 @@ class BrowserManager {
     /**
      * 获取或创建浏览器容器（供 TabManager 调用）
      */
-    getOrCreateContainer({ groupId, uniqueKey, url }) {
+    getOrCreateContainer({ groupId, uniqueKey, url }: { groupId: string; uniqueKey: string; url: string }) {
         const existing = this.browserTabs.get(uniqueKey);
         if (existing && existing.container) {
             // 如果 groupId 变化，需要移动容器
-            if (existing.container.dataset.groupId !== groupId) {
-                existing.container.dataset.groupId = groupId;
+            const existingDs = existing.container.dataset;
+            if (existingDs && existingDs.groupId !== groupId) {
+                existingDs.groupId = groupId;
             }
             return existing.container;
         }
@@ -583,7 +621,7 @@ class BrowserManager {
     /**
      * 显示浏览器容器（隐藏其他视图）
      */
-    showBrowserContainer(uniqueKey) {
+    showBrowserContainer(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state || !state.container) return;
         state.container.classList.add('active');
@@ -636,7 +674,7 @@ class BrowserManager {
     /**
      * 隐藏浏览器容器
      */
-    hideBrowserContainer(uniqueKey) {
+    hideBrowserContainer(uniqueKey: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state || !state.container) return;
         state.container.classList.remove('active');
@@ -646,9 +684,9 @@ class BrowserManager {
     /**
      * 隐藏分组内所有浏览器容器
      */
-    hideGroupBrowserContainers(groupId) {
+    hideGroupBrowserContainers(groupId: string) {
         for (const [key, state] of this.browserTabs.entries()) {
-            if (state.container && state.container.dataset.groupId === groupId) {
+            if (state.container && state.container.dataset?.groupId === groupId) {
                 state.container.classList.remove('active');
                 state.container.style.display = 'none';
             }
@@ -658,12 +696,13 @@ class BrowserManager {
     /**
      * 移动浏览器容器到新分组（直接搬移 DOM，不重建 webview）
      */
-    moveContainerToGroup(uniqueKey, newGroupId) {
+    moveContainerToGroup(uniqueKey: string, newGroupId: string) {
         const state = this.browserTabs.get(uniqueKey);
         if (!state || !state.container) return null;
 
         // 只更新分组 ID，DOM 节点由调用方通过 appendChild 搬移
-        state.container.dataset.groupId = newGroupId;
+        const containerDs = state.container.dataset;
+        if (containerDs) containerDs.groupId = newGroupId;
 
         // appendChild 会自动从旧父节点移除，标记需要恢复以兼容 webview 重挂载
         state._needsContentRestore = true;
