@@ -1,4 +1,46 @@
+export {};
+
+interface CloudFileItem {
+    name: string;
+    type: string;
+    path: string;
+    size: number;
+    updatedAt: string | null;
+}
+
+interface CloudFileItemRaw {
+    name: string;
+    type: string;
+    path?: string;
+    size?: number;
+    updatedAt?: string | null;
+    updated_at?: string | null;
+}
+
+const errorMessage = (error: unknown): string | undefined => {
+    return (error as { message?: string })?.message;
+};
+
 class CloudSyncPanel {
+    declare treeEl: HTMLElement | null;
+    declare summaryEl: HTMLElement | null;
+    declare remainingEl: HTMLElement | null;
+    declare quotaHelpBtn: HTMLElement | null;
+    declare uploadProgressEl: HTMLElement | null;
+    declare uploadProgressTextEl: HTMLElement | null;
+    declare uploadProgressFillEl: HTMLElement | null;
+    declare _dismissContextMenu: () => void;
+    rootPath: string;
+    currentPath: string;
+    itemsCache: Map<string, CloudFileItem[]>;
+    expandedFolders: Set<string>;
+    selectedItems: Map<string, CloudFileItem>;
+    remainingFiles: number | null;
+    allowedExtensions: Set<string>;
+    maxFileSize: number;
+    isLoading: boolean;
+    _lastLoggedIn: boolean;
+    _contextMenu: HTMLElement | null;
     constructor() {
         this.rootPath = '/';
         this.currentPath = '/';
@@ -15,13 +57,13 @@ class CloudSyncPanel {
     }
 
     init() {
-        this.treeEl = document.getElementById('cloud-tree');
-        this.summaryEl = document.getElementById('cloud-summary');
-        this.remainingEl = document.getElementById('cloud-remaining');
-        this.quotaHelpBtn = document.getElementById('cloud-quota-help-btn');
-        this.uploadProgressEl = document.getElementById('cloud-upload-progress');
-        this.uploadProgressTextEl = document.getElementById('cloud-upload-progress-text');
-        this.uploadProgressFillEl = document.getElementById('cloud-upload-progress-fill');
+        this.treeEl = document.getElementById('cloud-tree') as HTMLElement | null;
+        this.summaryEl = document.getElementById('cloud-summary') as HTMLElement | null;
+        this.remainingEl = document.getElementById('cloud-remaining') as HTMLElement | null;
+        this.quotaHelpBtn = document.getElementById('cloud-quota-help-btn') as HTMLElement | null;
+        this.uploadProgressEl = document.getElementById('cloud-upload-progress') as HTMLElement | null;
+        this.uploadProgressTextEl = document.getElementById('cloud-upload-progress-text') as HTMLElement | null;
+        this.uploadProgressFillEl = document.getElementById('cloud-upload-progress-fill') as HTMLElement | null;
         this.bindQuotaHelpAction();
         this.bindHeaderActions();
         this.setupTreeEvents();
@@ -49,7 +91,7 @@ class CloudSyncPanel {
         panel.querySelectorAll('.icon-btn').forEach(btn => {
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                const action = btn.dataset.action;
+                const action = btn.getAttribute('data-action');
                 switch (action) {
                     case 'cloud-new-file':
                         this.createNewFile();
@@ -74,12 +116,12 @@ class CloudSyncPanel {
     setupTreeEvents() {
         if (!this.treeEl) return;
         this.treeEl.addEventListener('click', (e) => {
-            const item = e.target.closest('.tree-item');
+            const item = (e.target as HTMLElement).closest('.tree-item') as HTMLElement | null;
             if (!item) return;
             const path = item.dataset.path;
             const type = item.dataset.kind;
             const name = item.dataset.name;
-            const file = { path, type, name, extension: this.getExtension(name) };
+            const file = { path, type, name, extension: this.getExtension(name) } as unknown as CloudFileItem;
             this.selectItem(file, { toggle: e.ctrlKey || e.metaKey });
             if (type === 'folder') {
                 this.toggleFolder(item, file);
@@ -89,12 +131,12 @@ class CloudSyncPanel {
         });
 
         this.treeEl.addEventListener('dblclick', (e) => {
-            const item = e.target.closest('.tree-item');
+            const item = (e.target as HTMLElement).closest('.tree-item') as HTMLElement | null;
             if (!item) return;
             const path = item.dataset.path;
             const type = item.dataset.kind;
             const name = item.dataset.name;
-            const file = { path, type, name, extension: this.getExtension(name) };
+            const file = { path, type, name, extension: this.getExtension(name) } as unknown as CloudFileItem;
             this.selectItem(file);
             if (type === 'folder') {
                 this.toggleFolder(item, file);
@@ -106,7 +148,7 @@ class CloudSyncPanel {
         this.treeEl.addEventListener('contextmenu', (e) => {
             e.preventDefault();
             e.stopPropagation();
-            const item = e.target.closest('.tree-item');
+            const item = (e.target as HTMLElement).closest('.tree-item') as HTMLElement | null;
             if (!item) {
                 this.clearSelection();
                 this.showEmptyAreaContextMenu(e);
@@ -115,7 +157,7 @@ class CloudSyncPanel {
             const path = item.dataset.path;
             const type = item.dataset.kind;
             const name = item.dataset.name;
-            const file = { path, type, name, extension: this.getExtension(name) };
+            const file = { path, type, name, extension: this.getExtension(name) } as unknown as CloudFileItem;
             if (!this.selectedItems.has(path)) {
                 this.selectItem(file);
             }
@@ -132,15 +174,15 @@ class CloudSyncPanel {
     }
 
     setupDragAndDrop() {
+        const treeEl = this.treeEl;
+        if (!treeEl) return;
         const clearDragState = () => {
             document.querySelectorAll('.tree-item.drag-over').forEach(node => node.classList.remove('drag-over'));
-            if (this.treeEl) {
-                this.treeEl.classList.remove('drag-over-root');
-            }
+            treeEl.classList.remove('drag-over-root');
         };
 
-        this.treeEl.addEventListener('dragstart', (e) => {
-            const item = e.target.closest('.tree-item');
+        treeEl.addEventListener('dragstart', (e) => {
+            const item = (e.target as HTMLElement).closest('.tree-item') as HTMLElement | null;
             if (!item) return;
             const path = item.dataset.path;
             const type = item.dataset.kind;
@@ -152,18 +194,18 @@ class CloudSyncPanel {
             item.classList.add('dragging');
         });
 
-        this.treeEl.addEventListener('dragend', (e) => {
-            const item = e.target.closest('.tree-item');
+        treeEl.addEventListener('dragend', (e) => {
+            const item = (e.target as HTMLElement).closest('.tree-item') as HTMLElement | null;
             if (item) item.classList.remove('dragging');
             clearDragState();
         });
 
-        this.treeEl.addEventListener('dragover', (e) => {
+        treeEl.addEventListener('dragover', (e) => {
             e.preventDefault();
             clearDragState();
-            const item = e.target.closest('.tree-item');
+            const item = (e.target as HTMLElement).closest('.tree-item') as HTMLElement | null;
             if (!item) {
-                this.treeEl.classList.add('drag-over-root');
+                treeEl.classList.add('drag-over-root');
                 return;
             }
             const type = item.dataset.kind;
@@ -172,7 +214,7 @@ class CloudSyncPanel {
             }
         });
 
-        this.treeEl.addEventListener('drop', async (e) => {
+        treeEl.addEventListener('drop', async (e) => {
             e.preventDefault();
             clearDragState();
             const data = e.dataTransfer?.getData('text/plain');
@@ -181,7 +223,7 @@ class CloudSyncPanel {
             try { payload = JSON.parse(data); } catch (_) { return; }
             if (!payload?.path || !payload?.type) return;
 
-            const item = e.target.closest('.tree-item');
+            const item = (e.target as HTMLElement).closest('.tree-item') as HTMLElement | null;
             let targetFolder = '/';
             if (item && item.dataset.kind === 'folder') {
                 targetFolder = item.dataset.path;
@@ -214,13 +256,13 @@ class CloudSyncPanel {
         }, true);
     }
 
-    setLoggedInState(loggedIn) {
+    setLoggedInState(loggedIn: unknown) {
         this._lastLoggedIn = !!loggedIn;
         if (!loggedIn) {
             this.itemsCache.clear();
             this.expandedFolders = new Set(['/']);
             this.selectedItems.clear();
-            this.updateRemaining(null);
+            this.updateRemaining(null as unknown as number);
             this.renderEmptyState(window.i18n ? window.i18n.t('cloud.loginRequired') : '请先登录账户');
             return;
         }
@@ -242,7 +284,7 @@ class CloudSyncPanel {
         this.refresh();
     }
 
-    async refresh(options = {}) {
+    async refresh(options = {} as { silent?: boolean }) {
         const silent = options && options.silent === true;
         if (this.isLoading) return;
         if (!this._lastLoggedIn) {
@@ -254,7 +296,7 @@ class CloudSyncPanel {
             await this.loadDirectory('/');
             this.renderTree();
         } catch (error) {
-            const message = error?.message || (window.i18n ? window.i18n.t('cloud.refreshFail') : '刷新失败');
+            const message = errorMessage(error) || (window.i18n ? window.i18n.t('cloud.refreshFail') : '刷新失败');
             // 自动刷新（启动/登录状态变更）失败时只记日志，避免弹出无意义的错误提示
             if (silent) {
                 try { logWarn('[云空间] 自动刷新失败:', message); } catch (_) { }
@@ -266,8 +308,8 @@ class CloudSyncPanel {
         }
     }
 
-    async loadDirectory(dirPath) {
-        const data = await this.request('GET', '/cloudSync/list', { path: dirPath });
+    async loadDirectory(dirPath: string) {
+        const data = await this.request<{ items: CloudFileItemRaw[]; remainingFiles?: number }>('GET', '/cloudSync/list', { path: dirPath });
         if (!data) return;
         const items = Array.isArray(data.items) ? data.items : [];
         const normalized = items.map(item => ({
@@ -297,7 +339,7 @@ class CloudSyncPanel {
         this.treeEl.appendChild(fragment);
     }
 
-    renderItemsRecursive(dirPath, level, container) {
+    renderItemsRecursive(dirPath: string, level: number, container: HTMLElement | DocumentFragment) {
         const items = this.itemsCache.get(this.normalizePath(dirPath)) || [];
         const sorted = [...items].sort((a, b) => {
             if (a.type !== b.type) return a.type === 'folder' ? -1 : 1;
@@ -313,18 +355,19 @@ class CloudSyncPanel {
         }
     }
 
-    createTreeItem(item, level) {
+    createTreeItem(item: CloudFileItem, level: number): HTMLElement {
         const node = document.createElement('div');
         node.className = 'tree-item';
-        node.dataset.path = item.path;
-        node.dataset.kind = item.type;
+        const nodeDataset = node.dataset;
+        nodeDataset.path = item.path;
+        nodeDataset.kind = item.type;
         if (item.type === 'folder') {
-            node.dataset.type = 'folder';
+            nodeDataset.type = 'folder';
         } else {
             const ext = this.getExtension(item.name);
-            node.dataset.type = ext ? ext.replace(/^\./, '') : 'file';
+            nodeDataset.type = ext ? ext.replace(/^\./, '') : 'file';
         }
-        node.dataset.name = item.name;
+        nodeDataset.name = item.name;
         node.style.paddingLeft = `${level * 16 + 8}px`;
         node.setAttribute('draggable', 'true');
 
@@ -359,7 +402,7 @@ class CloudSyncPanel {
         return node;
     }
 
-    async moveItem(payload, targetFolder) {
+    async moveItem(payload: CloudFileItem, targetFolder: string) {
         const sourcePath = this.normalizePath(payload.path);
         const sourceType = payload.type;
         const name = payload.name || this.getBaseName(sourcePath);
@@ -376,7 +419,7 @@ class CloudSyncPanel {
 
         try {
             if (sourceType === 'file') {
-                const fileData = await this.request('GET', '/cloudSync/download', { path: sourcePath });
+                const fileData = await this.request<{ content: string }>('GET', '/cloudSync/download', { path: sourcePath });
                 const content = typeof fileData?.content === 'string' ? fileData.content : '';
                 await this.request('POST', '/cloudSync/upload', { path: targetPath, content });
                 await this.request('POST', '/cloudSync/delete', { path: sourcePath });
@@ -393,8 +436,10 @@ class CloudSyncPanel {
             if (sourceType === 'folder') {
                 if (this.itemsCache.has(sourcePath)) {
                     const cached = this.itemsCache.get(sourcePath);
-                    this.itemsCache.delete(sourcePath);
-                    this.itemsCache.set(targetPath, cached);
+                    if (cached) {
+                        this.itemsCache.delete(sourcePath);
+                        this.itemsCache.set(targetPath, cached);
+                    }
                 }
                 if (this.expandedFolders.has(sourcePath)) {
                     this.expandedFolders.delete(sourcePath);
@@ -404,13 +449,13 @@ class CloudSyncPanel {
             this.renderTree();
             this.showMessage(window.i18n ? window.i18n.t('cloud.moveSuccess') : '移动完成', 'success');
         } catch (error) {
-            this.showMessage(error?.message || (window.i18n ? window.i18n.t('cloud.moveFail') : '移动失败'), 'error');
+            this.showMessage(errorMessage(error) || (window.i18n ? window.i18n.t('cloud.moveFail') : '移动失败'), 'error');
         }
     }
 
-    async copyFolderRecursive(sourcePath, targetPath) {
+    async copyFolderRecursive(sourcePath: string, targetPath: string) {
         await this.request('POST', '/cloudSync/createFolder', { path: targetPath });
-        const data = await this.request('GET', '/cloudSync/list', { path: sourcePath });
+        const data = await this.request<{ items: CloudFileItem[] }>('GET', '/cloudSync/list', { path: sourcePath });
         const items = Array.isArray(data?.items) ? data.items : [];
         for (const item of items) {
             const itemPath = this.normalizePath(item.path || this.joinPath(sourcePath, item.name));
@@ -419,7 +464,7 @@ class CloudSyncPanel {
                 await this.copyFolderRecursive(itemPath, destPath);
                 await this.request('POST', '/cloudSync/delete', { path: itemPath });
             } else {
-                const fileData = await this.request('GET', '/cloudSync/download', { path: itemPath });
+                const fileData = await this.request<{ content: string }>('GET', '/cloudSync/download', { path: itemPath });
                 const content = typeof fileData?.content === 'string' ? fileData.content : '';
                 await this.request('POST', '/cloudSync/upload', { path: destPath, content });
                 await this.request('POST', '/cloudSync/delete', { path: itemPath });
@@ -427,19 +472,19 @@ class CloudSyncPanel {
         }
     }
 
-    isDescendantPath(target, source) {
+    isDescendantPath(target: string, source: string): boolean {
         const src = this.normalizePath(source);
         const tgt = this.normalizePath(target);
         return tgt.startsWith(src + '/');
     }
 
-    getBaseName(p) {
+    getBaseName(p: string): string {
         const norm = this.normalizePath(p);
         const parts = norm.split('/').filter(Boolean);
         return parts.length ? parts[parts.length - 1] : '';
     }
 
-    getFileIcon(item) {
+    getFileIcon(item: CloudFileItem) {
         if (item.type === 'folder') return 'folder';
         const ext = this.getExtension(item.name);
         switch (ext) {
@@ -460,13 +505,13 @@ class CloudSyncPanel {
         }
     }
 
-    isHiddenSettingsBackupName(name) {
+    isHiddenSettingsBackupName(name: unknown): boolean {
         const raw = String(name || '').trim();
         const base = raw.split('/').filter(Boolean).pop() || raw;
         return /^OICPP_user_\d{8}_\d{6}_.+_settings\.cpp$/i.test(base);
     }
 
-    toggleFolder(node, folder) {
+    toggleFolder(node: HTMLElement, folder: CloudFileItem) {
         if (folder.type !== 'folder') return;
         const path = folder.path;
         if (this.expandedFolders.has(path)) {
@@ -485,7 +530,7 @@ class CloudSyncPanel {
         }
     }
 
-    selectItem(item, options = {}) {
+    selectItem(item: CloudFileItem, options = {} as { toggle?: boolean }) {
         const toggle = !!options.toggle;
         if (!toggle) {
             this.selectedItems.clear();
@@ -511,23 +556,23 @@ class CloudSyncPanel {
         return null;
     }
 
-    async openCloudFile(file) {
+    async openCloudFile(file: CloudFileItem) {
         try {
-            const data = await this.request('GET', '/cloudSync/download', { path: file.path });
+            const data = await this.request<{ content: string }>('GET', '/cloudSync/download', { path: file.path });
             const content = typeof data?.content === 'string' ? data.content : '';
             const fileName = file.name;
             if (window.tabManager && typeof window.tabManager.openFile === 'function') {
-                await window.tabManager.openFile(fileName, content, false, `cloud://${file.path}`);
+                await window.tabManager.openFile(fileName, content, false, { filePath: `cloud://${file.path}` });
                 if (window.tabManager.markTabAsSavedByUniqueKey) {
                     window.tabManager.markTabAsSavedByUniqueKey(`cloud://${file.path}`);
                 }
             }
         } catch (error) {
-            this.showMessage(error?.message || (window.i18n ? window.i18n.t('cloud.openFileFail') : '打开文件失败'), 'error');
+            this.showMessage(errorMessage(error) || (window.i18n ? window.i18n.t('cloud.openFileFail') : '打开文件失败'), 'error');
         }
     }
 
-    async saveCloudFile(cloudPath, content) {
+    async saveCloudFile(cloudPath: string, content: string) {
         if (!this._lastLoggedIn) {
             this.showMessage(window.i18n ? window.i18n.t('cloud.loginRequired') : '请先登录账户', 'warning');
             return false;
@@ -551,7 +596,7 @@ class CloudSyncPanel {
             this.renderTree();
             return true;
         } catch (error) {
-            this.showMessage(error?.message || (window.i18n ? window.i18n.t('cloud.saveFail') : '保存失败'), 'error');
+            this.showMessage(errorMessage(error) || (window.i18n ? window.i18n.t('cloud.saveFail') : '保存失败'), 'error');
             return false;
         }
     }
@@ -565,10 +610,10 @@ class CloudSyncPanel {
         if (!name) return;
         const check = this.validateFileName(name);
         if (!check.valid) {
-            this.showMessage(check.error, 'error');
+            this.showMessage(check.error as string, 'error');
             return;
         }
-        const ext = this.getExtension(name);
+        const ext = this.getExtension(name as string);
         if (!this.allowedExtensions.has(ext)) {
             this.showMessage(window.i18n ? window.i18n.t('cloud.fileTypeNotSupported') : '仅支持 .ans .in .out .cpp .py .txt .md .h .hpp', 'error');
             return;
@@ -576,18 +621,18 @@ class CloudSyncPanel {
         if (!this.checkRemainingCapacity()) return;
         const targetDir = this.getActionTargetFolder();
         await this.ensureDirectoryLoaded(targetDir);
-        if (this.hasNameInDirectory(targetDir, name)) {
+        if (this.hasNameInDirectory(targetDir, name as string)) {
             this.showMessage(window.i18n ? window.i18n.t('cloud.fileExists') : '已存在同名文件或文件夹，请更换名称', 'warning');
             return;
         }
-        const fullPath = this.joinPath(targetDir, name);
+        const fullPath = this.joinPath(targetDir, name as string);
         try {
             await this.request('POST', '/cloudSync/upload', { path: fullPath, content: '' });
             await this.loadDirectory(targetDir);
             this.renderTree();
-            this.openCloudFile({ path: fullPath, name, type: 'file' });
+            this.openCloudFile({ path: fullPath, name, type: 'file' } as CloudFileItem);
         } catch (error) {
-            this.showMessage(error?.message || (window.i18n ? window.i18n.t('cloud.newFileFail') : '新建文件失败'), 'error');
+            this.showMessage(errorMessage(error) || (window.i18n ? window.i18n.t('cloud.newFileFail') : '新建文件失败'), 'error');
         }
     }
 
@@ -600,23 +645,23 @@ class CloudSyncPanel {
         if (!name) return;
         const check = this.validateFileName(name);
         if (!check.valid) {
-            this.showMessage(check.error, 'error');
+            this.showMessage(check.error as string, 'error');
             return;
         }
         if (!this.checkRemainingCapacity()) return;
         const targetDir = this.getActionTargetFolder();
         await this.ensureDirectoryLoaded(targetDir);
-        if (this.hasNameInDirectory(targetDir, name)) {
+        if (this.hasNameInDirectory(targetDir, name as string)) {
             this.showMessage(window.i18n ? window.i18n.t('cloud.fileExists') : '已存在同名文件或文件夹，请更换名称', 'warning');
             return;
         }
-        const fullPath = this.joinPath(targetDir, name);
+        const fullPath = this.joinPath(targetDir, name as string);
         try {
             await this.request('POST', '/cloudSync/createFolder', { path: fullPath });
             await this.loadDirectory(targetDir);
             this.renderTree();
         } catch (error) {
-            this.showMessage(error?.message || (window.i18n ? window.i18n.t('cloud.newFolderFail') : '新建文件夹失败'), 'error');
+            this.showMessage(errorMessage(error) || (window.i18n ? window.i18n.t('cloud.newFolderFail') : '新建文件夹失败'), 'error');
         }
     }
 
@@ -643,13 +688,13 @@ class CloudSyncPanel {
             const filePath = result?.filePaths?.[0];
             if (!filePath) return;
             const info = await window.electronAPI.getPathInfo(filePath);
-            const ext = (info?.extname || '').toLowerCase();
+            const ext = ((info?.extname as string) || '').toLowerCase();
             if (!this.allowedExtensions.has(ext)) {
                 this.showMessage('仅支持 .ans .in .out .cpp .py .txt .md .h .hpp', 'error');
                 return;
             }
             const buffer = await window.electronAPI.readFileBuffer(filePath);
-            const byteLength = buffer?.byteLength ?? buffer?.length ?? 0;
+            const byteLength = (buffer as { byteLength?: number; length?: number } | null | undefined)?.byteLength ?? (buffer as { byteLength?: number; length?: number } | null | undefined)?.length ?? 0;
             if (byteLength > this.maxFileSize) {
                 this.showMessage(window.i18n ? window.i18n.t('cloud.fileSizeExceeded') : '文件大小超过 50KB，无法上传', 'error');
                 return;
@@ -657,7 +702,7 @@ class CloudSyncPanel {
             const content = await window.electronAPI.readFileContent(filePath);
             if (!this.checkRemainingCapacity()) return;
             const targetDir = this.getActionTargetFolder();
-            const fileName = info?.basename || filePath.split(/[\\/]/).pop();
+            const fileName = info?.basename || (filePath as string).split(/[\\/]/).pop() as string;
             const conflictAction = await this.resolveUploadConflict(targetDir, fileName, 'file');
             if (conflictAction === 'cancel' || conflictAction === 'skip') {
                 return;
@@ -668,7 +713,7 @@ class CloudSyncPanel {
             this.renderTree();
             this.showMessage((window.i18n ? window.i18n.t('cloud.uploadSuccessSimple') : '上传成功'), 'success');
         } catch (error) {
-            this.showMessage(error?.message || (window.i18n ? window.i18n.t('cloud.uploadFailSimple') : '上传失败'), 'error');
+            this.showMessage(errorMessage(error) || (window.i18n ? window.i18n.t('cloud.uploadFailSimple') : '上传失败'), 'error');
         }
     }
 
@@ -711,7 +756,7 @@ class CloudSyncPanel {
             }
 
             const rootNorm = this.normalizeLocalPath(folderPath);
-            const entries = [];
+            const entries: { path: string; rel: string }[] = [];
             for (const file of rawFiles) {
                 const ext = (file.ext || this.getExtension(file.name)).toLowerCase();
                 if (!this.allowedExtensions.has(ext)) {
@@ -733,7 +778,7 @@ class CloudSyncPanel {
             }
 
             await this.tryCreateCloudFolder(cloudRoot);
-            const folders = new Set();
+            const folders = new Set<string>();
             for (const entry of entries) {
                 const relDir = this.getRelativeDir(entry.rel);
                 if (!relDir) continue;
@@ -796,17 +841,17 @@ class CloudSyncPanel {
             this.showMessage(message, uploaded > 0 ? 'success' : 'warning');
         } catch (error) {
             this.hideUploadProgress();
-            this.showMessage(error?.message || (window.i18n ? window.i18n.t('cloud.uploadFailSimple') : '上传失败'), 'error');
+            this.showMessage(errorMessage(error) || (window.i18n ? window.i18n.t('cloud.uploadFailSimple') : '上传失败'), 'error');
         }
     }
 
-    async downloadFile(file) {
+    async downloadFile(file: CloudFileItem) {
         if (!window.electronAPI?.showSaveDialog) {
             this.showMessage('下载功能不可用', 'error');
             return;
         }
         try {
-            const data = await this.request('GET', '/cloudSync/download', { path: file.path });
+            const data = await this.request<{ content: string }>('GET', '/cloudSync/download', { path: file.path });
             if (typeof data?.content !== 'string') {
                 throw new Error('云端返回数据格式异常');
             }
@@ -823,11 +868,11 @@ class CloudSyncPanel {
             }
             this.showMessage('保存成功', 'success');
         } catch (error) {
-            this.showMessage(error?.message || '下载失败', 'error');
+            this.showMessage(errorMessage(error) || '下载失败', 'error');
         }
     }
 
-    async renameItem(file) {
+    async renameItem(file: CloudFileItem) {
         if (!this._lastLoggedIn) {
             this.showMessage('请先登录账户', 'warning');
             return;
@@ -836,11 +881,11 @@ class CloudSyncPanel {
         if (!newName || newName === file.name) return;
         const check = this.validateFileName(newName);
         if (!check.valid) {
-            this.showMessage(check.error, 'error');
+            this.showMessage(check.error as string, 'error');
             return;
         }
         if (file.type === 'file') {
-            const ext = this.getExtension(newName);
+            const ext = this.getExtension(newName as string);
             if (!this.allowedExtensions.has(ext)) {
                 this.showMessage('仅支持 .ans .in .out .cpp .py .txt', 'error');
                 return;
@@ -849,14 +894,14 @@ class CloudSyncPanel {
         try {
             await this.request('POST', '/cloudSync/rename', {
                 path: file.path,
-                new_name: newName
+                new_name: newName as string
             });
             const parent = this.getParentPath(file.path);
-            const newPath = this.joinPath(parent, newName);
+            const newPath = this.joinPath(parent, newName as string);
 
             if (window.tabManager) {
                 if (file.type === 'file') {
-                    window.tabManager.updateTabPathBySource?.(`cloud://${file.path}`, `cloud://${newPath}`, newName);
+                    window.tabManager.updateTabPathBySource?.(`cloud://${file.path}`, `cloud://${newPath}`, newName as string);
                 } else if (file.type === 'folder') {
                     this.updateOpenedCloudTabsForFolderRename(file.path, newPath);
                 }
@@ -869,11 +914,11 @@ class CloudSyncPanel {
             }
             this.renderTree();
         } catch (error) {
-            this.showMessage(error?.message || '重命名失败', 'error');
+            this.showMessage(errorMessage(error) || '重命名失败', 'error');
         }
     }
 
-    updateOpenedCloudTabsForFolderRename(oldFolderPath, newFolderPath) {
+    updateOpenedCloudTabsForFolderRename(oldFolderPath: string, newFolderPath: string) {
         const tabManager = window.tabManager;
         if (!tabManager || !tabManager.tabs || typeof tabManager.tabs.entries !== 'function') {
             return;
@@ -881,7 +926,7 @@ class CloudSyncPanel {
 
         const oldPrefix = `cloud://${this.normalizePath(oldFolderPath)}`;
         const newPrefix = `cloud://${this.normalizePath(newFolderPath)}`;
-        const updates = [];
+        const updates: { oldKey: string; newKey: string; newName: string }[] = [];
 
         for (const [uniqueKey, tabData] of tabManager.tabs.entries()) {
             const key = typeof uniqueKey === 'string' ? uniqueKey : '';
@@ -897,7 +942,7 @@ class CloudSyncPanel {
         });
     }
 
-    async deleteItem(file) {
+    async deleteItem(file: CloudFileItem) {
         if (!this._lastLoggedIn) {
             this.showMessage('请先登录账户', 'warning');
             return;
@@ -910,12 +955,12 @@ class CloudSyncPanel {
             await this.loadDirectory(parent);
             this.renderTree();
         } catch (error) {
-            this.showMessage(error?.message || '删除失败', 'error');
+            this.showMessage(errorMessage(error) || '删除失败', 'error');
         }
     }
 
-    showItemContextMenu(e, file) {
-        const items = [];
+    showItemContextMenu(e: MouseEvent, file: CloudFileItem) {
+        const items = [] as unknown[];
         if (file.type === 'file') {
             items.push({ label: '打开', action: () => this.openCloudFile(file) });
             items.push({ label: '下载到本地', action: () => this.downloadFile(file) });
@@ -928,10 +973,10 @@ class CloudSyncPanel {
         items.push({ label: '上传文件', action: () => this.uploadLocalFile() });
         items.push({ label: '上传文件夹', action: () => this.uploadLocalFolder() });
         items.push({ label: '刷新', action: () => this.refresh() });
-        this.showContextMenu(items, e.clientX, e.clientY);
+        this.showContextMenu(items as Array<CloudFileItem | { label: string; action: () => void; separator?: boolean }>, e.clientX, e.clientY);
     }
 
-    showEmptyAreaContextMenu(e) {
+    showEmptyAreaContextMenu(e: MouseEvent) {
         const items = [
             { label: '新建文件', action: () => this.createNewFile() },
             { label: '新建文件夹', action: () => this.createNewFolder() },
@@ -940,17 +985,17 @@ class CloudSyncPanel {
             { separator: true },
             { label: '刷新', action: () => this.refresh() }
         ];
-        this.showContextMenu(items, e.clientX, e.clientY);
+        this.showContextMenu(items as Array<CloudFileItem | { label: string; action: () => void; separator?: boolean }>, e.clientX, e.clientY);
     }
 
-    showContextMenu(items, x, y) {
+    showContextMenu(items: Array<CloudFileItem | { label: string; action: () => void; separator?: boolean }>, x: number, y: number) {
         this.clearContextMenu();
         const menu = document.createElement('div');
         menu.className = 'context-menu';
         menu.style.position = 'fixed';
         menu.style.zIndex = '10000';
         items.forEach(item => {
-            if (item.separator) {
+            if ((item as { separator?: boolean }).separator) {
                 const sep = document.createElement('div');
                 sep.className = 'context-menu-item';
                 sep.dataset.separator = 'true';
@@ -959,10 +1004,10 @@ class CloudSyncPanel {
             }
             const entry = document.createElement('div');
             entry.className = 'context-menu-item';
-            entry.textContent = item.label;
+            entry.textContent = (item as { label: string }).label;
             entry.addEventListener('click', () => {
                 this.clearContextMenu();
-                item.action?.();
+                (item as { action?: () => void }).action?.();
             });
             menu.appendChild(entry);
         });
@@ -993,10 +1038,6 @@ class CloudSyncPanel {
         }, 0);
     }
 
-    _dismissContextMenu = () => {
-        this.clearContextMenu();
-    };
-
     clearContextMenu() {
         if (this._contextMenu) {
             this._contextMenu.remove();
@@ -1004,7 +1045,7 @@ class CloudSyncPanel {
         }
     }
 
-    renderEmptyState(message) {
+    renderEmptyState(message: string) {
         if (!this.treeEl) return;
         this.treeEl.innerHTML = `
             <div class="empty-state">
@@ -1018,7 +1059,7 @@ class CloudSyncPanel {
         }
     }
 
-    updateRemaining(value) {
+    updateRemaining(value: number) {
         this.remainingFiles = typeof value === 'number' ? value : null;
         if (this.remainingEl) {
             this.remainingEl.textContent = typeof value === 'number'
@@ -1027,13 +1068,13 @@ class CloudSyncPanel {
         }
     }
 
-    showUploadProgress(current, total, text) {
+    showUploadProgress(current: number, total: number, text: string) {
         if (!this.uploadProgressEl) return;
         this.uploadProgressEl.style.display = 'block';
         this.updateUploadProgress(current, total, true, text);
     }
 
-    updateUploadProgress(current, total, force = false, text) {
+    updateUploadProgress(current: number, total: number, force = false, text?: string) {
         if (!this.uploadProgressEl || !this.uploadProgressFillEl) return;
         if (!force && current > 0 && current < total && current % 3 !== 0) return;
         const safeTotal = total > 0 ? total : 1;
@@ -1067,14 +1108,14 @@ class CloudSyncPanel {
         return true;
     }
 
-    getActionTargetFolder() {
+    getActionTargetFolder(): string {
         const primary = this.getPrimarySelection();
         if (!primary) return '/';
         if (primary.type === 'folder') return primary.path;
         return this.getParentPath(primary.path);
     }
 
-    async ensureDirectoryLoaded(dirPath) {
+    async ensureDirectoryLoaded(dirPath: string) {
         const norm = this.normalizePath(dirPath);
         if (this.itemsCache.has(norm)) return;
         try {
@@ -1083,19 +1124,19 @@ class CloudSyncPanel {
         }
     }
 
-    hasNameInDirectory(dirPath, name) {
+    hasNameInDirectory(dirPath: string, name: string): boolean {
         const norm = this.normalizePath(dirPath);
         const items = this.itemsCache.get(norm) || [];
         return items.some(item => item.name === name);
     }
 
-    getItemInDirectory(dirPath, name) {
+    getItemInDirectory(dirPath: string, name: string) {
         const norm = this.normalizePath(dirPath);
         const items = this.itemsCache.get(norm) || [];
         return items.find(item => item.name === name) || null;
     }
 
-    async resolveUploadConflict(dirPath, name, targetKind) {
+    async resolveUploadConflict(dirPath: string, name: string, targetKind: string) {
         await this.ensureDirectoryLoaded(dirPath);
         const existing = this.getItemInDirectory(dirPath, name);
         if (!existing) return 'none';
@@ -1137,7 +1178,7 @@ class CloudSyncPanel {
         return action || 'cancel';
     }
 
-    validateFileName(name) {
+    validateFileName(name: unknown): { valid: boolean; error: string | null } {
         if (!name || typeof name !== 'string') {
             return { valid: false, error: '名称不能为空' };
         }
@@ -1152,13 +1193,13 @@ class CloudSyncPanel {
         return { valid: true, error: null };
     }
 
-    getExtension(name) {
+    getExtension(name: string): string {
         if (!name) return '';
         const idx = name.lastIndexOf('.');
         return idx >= 0 ? name.slice(idx).toLowerCase() : '';
     }
 
-    normalizePath(p) {
+    normalizePath(p: string): string {
         if (!p) return '/';
         let out = String(p).replace(/\\/g, '/');
         if (!out.startsWith('/')) out = '/' + out;
@@ -1166,12 +1207,12 @@ class CloudSyncPanel {
         return out;
     }
 
-    normalizeLocalPath(p) {
+    normalizeLocalPath(p: string): string {
         if (!p) return '';
         return String(p).replace(/\\/g, '/').replace(/\/+$/g, '');
     }
 
-    getRelativeLocalPath(filePath, rootPath) {
+    getRelativeLocalPath(filePath: string, rootPath: string): string {
         const fileNorm = this.normalizeLocalPath(filePath);
         const rootNorm = this.normalizeLocalPath(rootPath);
         // 必须带路径分隔符比较，否则 proj-evil 会被当成 proj 的子目录。
@@ -1182,7 +1223,7 @@ class CloudSyncPanel {
         return rel;
     }
 
-    getRelativeDir(relPath) {
+    getRelativeDir(relPath: string): string {
         if (!relPath) return '';
         const parts = relPath.split('/').filter(Boolean);
         if (parts.length <= 1) return '';
@@ -1190,13 +1231,13 @@ class CloudSyncPanel {
         return parts.join('/');
     }
 
-    joinPath(parent, name) {
+    joinPath(parent: string, name: string): string {
         const base = this.normalizePath(parent);
         if (base === '/') return `/${name}`;
         return `${base}/${name}`;
     }
 
-    getParentPath(p) {
+    getParentPath(p: string): string {
         const norm = this.normalizePath(p);
         if (norm === '/') return '/';
         const parts = norm.split('/').filter(Boolean);
@@ -1204,17 +1245,17 @@ class CloudSyncPanel {
         return '/' + parts.join('/');
     }
 
-    async tryCreateCloudFolder(path) {
+    async tryCreateCloudFolder(path: string) {
         try {
             await this.request('POST', '/cloudSync/createFolder', { path });
         } catch (error) {
-            const msg = error?.message || '';
+            const msg = errorMessage(error) || '';
             if (/已存在|exists/i.test(msg)) return;
             throw error;
         }
     }
 
-    showMessage(message, type = 'info') {
+    showMessage(message: string, type = 'info') {
         if (window.oicppApp?.showMessage) {
             window.oicppApp.showMessage(message, type);
         } else {
@@ -1224,7 +1265,7 @@ class CloudSyncPanel {
         }
     }
 
-    async request(method, path, params) {
+    async request<T = unknown>(method: string, path: string, params?: unknown): Promise<T> {
         if (!window.electronAPI?.cloudSyncRequest) {
             throw new Error('云同步接口不可用');
         }
@@ -1248,11 +1289,11 @@ class CloudSyncPanel {
                 : msg;
             throw new Error(friendly);
         }
-        const data = response?.data;
+        const data = (response as { data?: { msg?: string; code?: number; } })?.data;
         if (data && data.code && data.code !== 200) {
             throw new Error(data.msg || '服务器返回错误');
         }
-        return data?.data ?? data;
+        return ((data as { data?: unknown } | null | undefined)?.data ?? data) as T;
     }
 }
 

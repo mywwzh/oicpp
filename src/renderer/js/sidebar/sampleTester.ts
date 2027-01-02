@@ -1,4 +1,71 @@
+interface SampleResult {
+    status?: string | undefined;
+    output?: string | undefined;
+    rawOutput?: string | undefined;
+    expectedOutput?: string | undefined;
+    stderr?: string | undefined;
+    spjOutput?: string | undefined;
+    time?: number | undefined;
+    memoryBytes?: number | undefined;
+    outputSizeBytes?: number | undefined;
+    outputExpanded?: boolean | undefined;
+    outputTruncated?: boolean | undefined;
+    usedSpj?: boolean | undefined;
+    interactive?: boolean | undefined;
+    contestantExitCode?: number | null | undefined;
+    graderExitCode?: number | null | undefined;
+    [key: string]: unknown;
+}
+
+interface Sample {
+    id: number;
+    title?: string;
+    input?: string;
+    output?: string;
+    timeLimit?: number;
+    memoryLimit?: number;
+    showInput?: boolean;
+    showOutput?: boolean;
+    inputType?: 'userinput' | 'file';
+    outputType?: 'userinput' | 'file';
+    freopenInputFile?: string;
+    freopenOutputFile?: string;
+    useTestlib?: boolean;
+    spjPath?: string;
+    type?: string;
+    result?: SampleResult | null;
+    [key: string]: unknown;
+}
+
 class SampleTester {
+    samples: Sample[];
+    currentFile: string | null;
+    samplesFilePath: string | null;
+    nextId: number;
+    mainCompileCache: { key: string | null; executablePath: string | null };
+    spjCompileCache: { key: string | null; executablePath: string | null };
+    graderCompileCache: { key: string | null; executablePath: string | null };
+    spjTempFiles: Set<string>;
+    spjTempSequence: number;
+    interactiveTempSequence: number;
+    deferSpjTempCleanup: boolean;
+    isRunningAll: boolean;
+    isOperating: boolean;
+    editorChangeInterval: ReturnType<typeof setInterval> | null;
+    statusFilter: string | null;
+    globalSettings: {
+        useTestlib: boolean;
+        useInteractive: boolean;
+        spjPath: string;
+        graderPath: string;
+        freopenInputFile: string;
+        freopenOutputFile: string;
+        defaultTimeLimit: number;
+        defaultMemoryLimit: number;
+        [key: string]: unknown;
+    };
+    globalSettingsPanelHeight: number | null;
+    globalSettingsCollapsed: boolean;
     constructor() {
         this.samples = [];
         this.currentFile = null;
@@ -48,14 +115,15 @@ class SampleTester {
                     try {
                         logInfo('[样例测试器] 收到外部 createNewProblem:', data?.problemName);
                         if (!data || !Array.isArray(data.samples) || data.samples.length === 0) return;
-                        const workspacePath = window.sidebarManager?.panels?.files?.workspacePath;
+                        const workspacePathRaw = (window.sidebarManager?.panels?.files as { workspacePath?: string } | undefined)?.workspacePath;
+                        const workspacePath = typeof workspacePathRaw === 'string' ? workspacePathRaw : null;
                         if (!workspacePath) {
                             logWarn('[样例测试器] 未打开工作区，无法创建题目文件');
                             try { window.sidebarManager?.showPanel?.('files'); } catch (_) { }
                             window.alert?.(window.i18n ? window.i18n.t('tester.openWorkspaceFirst') : '请先打开工作区，然后重新发送题目。');
                             return;
                         }
-                        const nameRaw = (data.problemName || '').trim();
+                        const nameRaw = ((data as { problemName?: string }).problemName || '').trim();
                         const fileName = this.buildProblemFileName(nameRaw, data.OJ);
                         this.isOperating = true;
                         (async () => {
@@ -85,13 +153,13 @@ class SampleTester {
                                 await waitEditor();
                                 this.currentFile = targetPath;
                                 await this.updateSamplesFilePath();
-                                let existing = [];
+                                let existing: Sample[] = [];
                                 try {
-                                    const oldData = await this.readSamplesData(this.samplesFilePath, targetPath);
+                                    const oldData = await this.readSamplesData(this.samplesFilePath, targetPath) as { samples?: unknown } | null;
                                     existing = Array.isArray(oldData?.samples) ? oldData.samples : [];
                                 } catch (_) { }
                                 const baseId = existing.length;
-                                const newSamples = data.samples.map((s, idx) => ({
+                                const newSamples: Sample[] = (data as { samples: Array<{ input?: string; output?: string; timeLimit?: number }> }).samples.map((s, idx) => ({
                                     id: baseId + idx + 1,
                                     title: `样例 ${baseId + idx + 1}`,
                                     input: s.input || '',
@@ -123,17 +191,17 @@ class SampleTester {
         } catch (e) { logWarn('[样例测试器] 注册外部 API 监听失败', e); }
     }
 
-    buildProblemFileName(nameRaw, ojRaw) {
+    buildProblemFileName(nameRaw: unknown, ojRaw: unknown): string {
         const normalizedName = this.normalizeProblemFileName(nameRaw);
         if (normalizedName) {
             return normalizedName;
         }
-        const ojPart = (ojRaw || 'OJ').replace(/[^A-Za-z0-9]/g, '') || 'OJ';
+        const ojPart = (ojRaw as string || 'OJ').replace(/[^A-Za-z0-9]/g, '') || 'OJ';
         const idPart = this.extractProblemIdToken(nameRaw);
         return `${ojPart}_${idPart}.cpp`;
     }
 
-    normalizeProblemFileName(nameRaw) {
+    normalizeProblemFileName(nameRaw: unknown): string {
         if (!nameRaw || typeof nameRaw !== 'string') {
             return '';
         }
@@ -164,7 +232,7 @@ class SampleTester {
         return cleaned;
     }
 
-    extractProblemIdToken(nameRaw) {
+    extractProblemIdToken(nameRaw: unknown): string {
         const raw = typeof nameRaw === 'string' ? nameRaw.trim() : '';
         let firstTokenMatch = raw.match(/[A-Za-z0-9_\-]+/);
         let idPart = firstTokenMatch ? firstTokenMatch[0] : raw.replace(/[^A-Za-z0-9_\-]/g, '_');
@@ -196,8 +264,8 @@ class SampleTester {
             logInfo('[样例测试器] 清理旧的编辑器变化监听定时器');
         }
 
-        let lastFilePath = null;
-        let lastEditor = null;
+        let lastFilePath: string | null = null;
+        let lastEditor: typeof window.editorManager.currentEditor = null;
 
         const checkEditorChange = async () => {
             if (this.isOperating) {
@@ -212,7 +280,7 @@ class SampleTester {
             }
 
             lastEditor = currentEditor;
-            const currentFilePath = currentEditor?.getFilePath ? currentEditor.getFilePath() : currentEditor?.filePath;
+            const currentFilePath = (currentEditor?.getFilePath ? currentEditor.getFilePath() : currentEditor?.filePath) || null;
 
             if (currentFilePath === lastFilePath) {
                 return;
@@ -256,7 +324,7 @@ class SampleTester {
         const addBtn = document.getElementById('add-sample-btn');
         if (addBtn) {
             const newAddBtn = addBtn.cloneNode(true);
-            addBtn.parentNode.replaceChild(newAddBtn, addBtn);
+            (addBtn.parentNode as Node).replaceChild(newAddBtn, addBtn);
 
             newAddBtn.addEventListener('click', () => {
                 logInfo('[样例测试器] 添加按钮被点击');
@@ -267,7 +335,7 @@ class SampleTester {
         const importZipBtn = document.getElementById('import-samples-zip-btn');
         if (importZipBtn) {
             const newImportZipBtn = importZipBtn.cloneNode(true);
-            importZipBtn.parentNode.replaceChild(newImportZipBtn, importZipBtn);
+            (importZipBtn.parentNode as Node).replaceChild(newImportZipBtn, importZipBtn);
 
             newImportZipBtn.addEventListener('click', () => {
                 logInfo('[样例测试器] 压缩包导入按钮被点击');
@@ -278,7 +346,7 @@ class SampleTester {
         const runAllBtn = document.getElementById('run-all-samples-btn');
         if (runAllBtn) {
             const newRunAllBtn = runAllBtn.cloneNode(true);
-            runAllBtn.parentNode.replaceChild(newRunAllBtn, runAllBtn);
+            (runAllBtn.parentNode as Node).replaceChild(newRunAllBtn, runAllBtn);
 
             newRunAllBtn.addEventListener('click', () => {
                 logInfo('[样例测试器] 运行所有样例按钮被点击');
@@ -293,14 +361,14 @@ class SampleTester {
         const globalUseTestlib = document.getElementById('global-use-testlib');
         if (globalUseTestlib) {
             globalUseTestlib.addEventListener('change', (e) => {
-                this.updateGlobalSetting('useTestlib', e.target.checked);
+                this.updateGlobalSetting('useTestlib', (e.target as HTMLInputElement).checked);
             });
         }
 
         const globalUseInteractive = document.getElementById('global-use-interactive');
         if (globalUseInteractive) {
             globalUseInteractive.addEventListener('change', (e) => {
-                this.updateGlobalSetting('useInteractive', e.target.checked);
+                this.updateGlobalSetting('useInteractive', (e.target as HTMLInputElement).checked);
                 this.updateGlobalSettingsUI();
             });
         }
@@ -322,15 +390,15 @@ class SampleTester {
         const globalSpjPath = document.getElementById('global-spj-path');
         if (globalSpjPath) {
             globalSpjPath.addEventListener('change', (e) => {
-                this.updateGlobalSetting('spjPath', e.target.value);
+                this.updateGlobalSetting('spjPath', (e.target as HTMLInputElement).value);
             });
         }
 
         const globalFreopenInputFile = document.getElementById('global-freopen-input-file');
         if (globalFreopenInputFile) {
             globalFreopenInputFile.addEventListener('change', (e) => {
-                const normalized = this.normalizeFreopenFileName(e.target.value);
-                e.target.value = normalized;
+                const normalized = this.normalizeFreopenFileName((e.target as HTMLInputElement).value);
+                (e.target as HTMLInputElement).value = normalized;
                 this.updateGlobalSetting('freopenInputFile', normalized);
             });
         }
@@ -338,8 +406,8 @@ class SampleTester {
         const globalFreopenOutputFile = document.getElementById('global-freopen-output-file');
         if (globalFreopenOutputFile) {
             globalFreopenOutputFile.addEventListener('change', (e) => {
-                const normalized = this.normalizeFreopenFileName(e.target.value);
-                e.target.value = normalized;
+                const normalized = this.normalizeFreopenFileName((e.target as HTMLInputElement).value);
+                (e.target as HTMLInputElement).value = normalized;
                 this.updateGlobalSetting('freopenOutputFile', normalized);
             });
         }
@@ -347,8 +415,8 @@ class SampleTester {
         const globalTimeLimit = document.getElementById('global-time-limit');
         if (globalTimeLimit) {
             globalTimeLimit.addEventListener('change', (e) => {
-                const parsed = this.sanitizeTimeLimit(e.target.value, this.globalSettings.defaultTimeLimit);
-                e.target.value = parsed;
+                const parsed = this.sanitizeTimeLimit((e.target as HTMLInputElement).value, this.globalSettings.defaultTimeLimit);
+                (e.target as HTMLInputElement).value = parsed as unknown as string;
                 this.updateGlobalSetting('defaultTimeLimit', parsed);
             });
         }
@@ -356,8 +424,8 @@ class SampleTester {
         const globalMemoryLimit = document.getElementById('global-memory-limit');
         if (globalMemoryLimit) {
             globalMemoryLimit.addEventListener('change', (e) => {
-                const parsed = this.sanitizeMemoryLimit(e.target.value, this.globalSettings.defaultMemoryLimit);
-                e.target.value = parsed;
+                const parsed = this.sanitizeMemoryLimit((e.target as HTMLInputElement).value, this.globalSettings.defaultMemoryLimit);
+                (e.target as HTMLInputElement).value = parsed as unknown as string;
                 this.updateGlobalSetting('defaultMemoryLimit', parsed);
             });
         }
@@ -386,7 +454,7 @@ class SampleTester {
         const summaryEl = document.getElementById('samples-summary');
         if (summaryEl) {
             summaryEl.addEventListener('click', (event) => {
-                const pill = event.target.closest('.summary-pill[data-status]');
+                const pill = (event.target as HTMLElement).closest('.summary-pill[data-status]');
                 if (!pill) return;
                 const status = pill.getAttribute('data-status');
                 this.toggleStatusFilter(status);
@@ -428,9 +496,9 @@ class SampleTester {
         }
     }
 
-    saveGlobalSettingsPanelHeight(height) {
+    saveGlobalSettingsPanelHeight(height: unknown) {
         try {
-            window.localStorage?.setItem('oicpp.sampleTester.globalSettingsHeight', String(Math.round(height)));
+            window.localStorage?.setItem('oicpp.sampleTester.globalSettingsHeight', String(Math.round(height as number)));
         } catch (_) {}
     }
 
@@ -447,7 +515,7 @@ class SampleTester {
         return { minHeight, maxHeight };
     }
 
-    applyGlobalSettingsPanelHeight(height) {
+    applyGlobalSettingsPanelHeight(height: number) {
         const settings = document.getElementById('global-settings');
         const bounds = this.getGlobalSettingsHeightBounds();
         if (!settings || !bounds || !Number.isFinite(height)) return;
@@ -462,7 +530,7 @@ class SampleTester {
         if (!resizer || !settings || resizer.__oicppResizeBound) return;
         resizer.__oicppResizeBound = true;
 
-        let dragState = null;
+        let dragState: { startY: number; startHeight: number } | null = null;
         const finishDrag = () => {
             if (!dragState) return;
             this.saveGlobalSettingsPanelHeight(this.globalSettingsPanelHeight);
@@ -504,7 +572,7 @@ class SampleTester {
         if (window.editorManager && window.editorManager.currentEditor) {
             const currentEditor = window.editorManager.currentEditor;
 
-            let filePath = null;
+            let filePath: string | null = null;
             if (currentEditor.getFilePath) {
                 filePath = currentEditor.getFilePath();
             } else if (currentEditor.filePath) {
@@ -553,16 +621,16 @@ class SampleTester {
         }
     }
 
-    async computeSamplesFilePathForFile(filePath, { legacy = false } = {}) {
+    async computeSamplesFilePathForFile(filePath: string, { legacy = false }: { legacy?: boolean } = {}) {
         if (!filePath) return null;
-        const fileExplorer = window.sidebarManager?.panels?.files;
-        if (!fileExplorer || !fileExplorer.workspacePath) {
+        const fileExplorer = window.sidebarManager?.panels?.files as { workspacePath?: string } | undefined;
+        const workspaceRoot = fileExplorer?.workspacePath;
+        if (!fileExplorer || !workspaceRoot) {
             return null;
         }
 
-        const workspaceRoot = fileExplorer.workspacePath;
         if (!legacy) {
-            const normalize = value => {
+            const normalize = (value: string) => {
                 const pathname = window.process?.platform === 'win32' ? value.replace(/\\/g, '/').toLowerCase() : value;
                 return pathname.replace(/\/$/, '');
             };
@@ -577,7 +645,7 @@ class SampleTester {
             return window.electronAPI.pathJoin(directory, key + '.json');
         }
 
-        let relativePath;
+        let relativePath: string;
         if (filePath.startsWith(workspaceRoot)) {
             relativePath = filePath.substring(workspaceRoot.length);
             if (relativePath.startsWith('\\') || relativePath.startsWith('/')) {
@@ -593,11 +661,11 @@ class SampleTester {
         await window.electronAPI.ensureDirectory(oicppDir);
         await window.electronAPI.ensureDirectory(sampleTesterDir);
 
-        const safeRelativePath = relativePath.replace(/[\\\/]/g, '_').replace(/[<>:"|?*]/g, '_');
+        const safeRelativePath = relativePath.replace(/[\\/]/g, '_').replace(/[<>:"|?*]/g, '_');
         return await window.electronAPI.pathJoin(sampleTesterDir, `${safeRelativePath}.json`);
     }
 
-    async handleFileRenamed(oldPath, newPath) {
+    async handleFileRenamed(oldPath: string | null, newPath: string | null) {
         try {
             if (!oldPath || !newPath) return;
             const oldSamplesPath = await this.computeSamplesFilePathForFile(oldPath);
@@ -607,11 +675,11 @@ class SampleTester {
             if (oldSamplesPath !== newSamplesPath && !await window.electronAPI.checkFileExists(newSamplesPath)) {
                 if (await window.electronAPI.checkFileExists(oldSamplesPath)) {
                     const newFileName = newSamplesPath.split(/[\\/]/).pop();
-                    await new Promise((resolve, reject) => {
-                        const handleRenameResult = (_event, renamedOldPath, _renamedNewPath, error) => {
+                    await new Promise<void>((resolve, reject) => {
+                        const handleRenameResult = (_event: unknown, renamedOldPath: unknown, _renamedNewPath: unknown, error: unknown) => {
                             if (renamedOldPath !== oldSamplesPath) return;
                             window.electronIPC.ipcRenderer.removeListener('file-renamed', handleRenameResult);
-                            if (error) reject(new Error(error));
+                            if (error) reject(new Error(error as string));
                             else resolve();
                         };
                         window.electronIPC.on('file-renamed', handleRenameResult);
@@ -635,7 +703,7 @@ class SampleTester {
         }
     }
 
-    async handleFileDeleted(filePath) {
+    async handleFileDeleted(filePath: string | null) {
         try {
             if (!filePath) return;
             const samplesPath = await this.computeSamplesFilePathForFile(filePath);
@@ -645,7 +713,7 @@ class SampleTester {
             if (legacyPath && legacyPath !== samplesPath && await window.electronAPI.checkFileExists(legacyPath)) {
                 await window.electronAPI.saveFile(samplesPath, JSON.stringify({ samples: [] }));
             } else if (await window.electronAPI.checkFileExists(samplesPath)) {
-                const result = await window.electronAPI.deleteFile(samplesPath);
+                const result = await window.electronAPI.deleteFile(samplesPath) as { success?: boolean; error?: string } | undefined;
                 if (!result?.success) throw new Error(result?.error || '删除样例配置失败');
             }
 
@@ -664,11 +732,11 @@ class SampleTester {
         }
     }
 
-    async readSamplesData(samplesPath, filePath) {
+    async readSamplesData(samplesPath: string | null, filePath: string) {
         if (!samplesPath) return null;
         let source = samplesPath;
         if (!await window.electronAPI.checkFileExists(source)) {
-            source = await this.computeSamplesFilePathForFile(filePath, { legacy: true });
+            source = await this.computeSamplesFilePathForFile(filePath, { legacy: true }) as string;
             if (!source || !await window.electronAPI.checkFileExists(source)) return null;
         }
         return JSON.parse(await window.electronAPI.readFileContent(source));
@@ -682,9 +750,9 @@ class SampleTester {
         }
 
         const samplesPath = this.samplesFilePath;
-        const filePath = this.currentFile;
+        const filePath = this.currentFile as string;
         try {
-            const parsed = await this.readSamplesData(samplesPath, filePath);
+            const parsed = await this.readSamplesData(samplesPath, filePath) as { samples?: Sample[]; globalSettings?: Record<string, unknown> } | null;
             if (!this.isCurrentSamplesContext(samplesPath, filePath)) return;
             if (parsed) {
                 logInfo('[样例测试器] 加载样例:', samplesPath);
@@ -699,10 +767,10 @@ class SampleTester {
 
                     if (sample.type) {
                         if (!sample.inputType) {
-                            sample.inputType = sample.type;
+                            sample.inputType = sample.type as 'file' | 'userinput';
                         }
                         if (!sample.outputType) {
-                            sample.outputType = sample.type;
+                            sample.outputType = sample.type as 'file' | 'userinput';
                         }
                         delete sample.type;
                     }
@@ -731,7 +799,8 @@ class SampleTester {
                         if (typeof sample.result.outputExpanded !== 'boolean') {
                             sample.result.outputExpanded = false;
                         }
-                        if (!Number.isFinite(sample.result.outputSizeBytes) || sample.result.outputSizeBytes <= 0) {
+                        const existingSize = sample.result.outputSizeBytes;
+                        if (!Number.isFinite(existingSize || 0) || (existingSize || 0) <= 0) {
                             sample.result.outputSizeBytes = this.getOutputSizeBytes(sample.result.rawOutput ?? sample.result.output ?? '');
                         }
                     }
@@ -748,7 +817,7 @@ class SampleTester {
         }
     }
 
-    serializeSamplesForSave(samples) {
+    serializeSamplesForSave(samples: unknown): unknown[] {
         const MAX_PERSIST_CHARS = 64 * 1024;
         return (Array.isArray(samples) ? samples : []).map(sample => {
             const s = { ...sample };
@@ -773,11 +842,11 @@ class SampleTester {
         });
     }
 
-    isCurrentSamplesContext(samplesFilePath, currentFile) {
+    isCurrentSamplesContext(samplesFilePath: unknown, currentFile: unknown): boolean {
         return this.samplesFilePath === samplesFilePath && this.currentFile === currentFile;
     }
 
-    async saveSamplesToPath(samplesFilePath, samples = this.samples, globalSettings = this.globalSettings) {
+    async saveSamplesToPath(samplesFilePath: string | null, samples = this.samples, globalSettings = this.globalSettings) {
         if (!samplesFilePath) return;
 
         try {
@@ -796,12 +865,12 @@ class SampleTester {
     }
 
     updateUI() {
-        const noFileMessage = document.getElementById('no-file-message');
-        const noSamplesMessage = document.getElementById('no-samples-message');
-        const samplesList = document.getElementById('samples-list');
-        const addBtn = document.getElementById('add-sample-btn');
-        const runAllBtn = document.getElementById('run-all-samples-btn');
-        const globalSettings = document.getElementById('global-settings');
+        const noFileMessage = document.getElementById('no-file-message') as HTMLElement;
+        const noSamplesMessage = document.getElementById('no-samples-message') as HTMLElement;
+        const samplesList = document.getElementById('samples-list') as HTMLElement;
+        const addBtn = document.getElementById('add-sample-btn') as HTMLElement;
+        const runAllBtn = document.getElementById('run-all-samples-btn') as HTMLElement;
+        const globalSettings = document.getElementById('global-settings') as HTMLElement;
         const globalSettingsResizer = document.getElementById('global-settings-resizer');
 
         if (!this.currentFile) {
@@ -846,7 +915,7 @@ class SampleTester {
         }
 
         const total = this.samples.length;
-        const counts = {
+        const counts: Record<string, number> = {
             AC: 0,
             WA: 0,
             TLE: 0,
@@ -915,7 +984,7 @@ class SampleTester {
     }
 
     renderSamples() {
-        const samplesList = document.getElementById('samples-list');
+        const samplesList = document.getElementById('samples-list') as HTMLElement;
         samplesList.innerHTML = '';
 
         const filteredSamples = this.getFilteredSamples();
@@ -934,21 +1003,21 @@ class SampleTester {
         setTimeout(() => {
             const textareas = samplesList.querySelectorAll('.sample-textarea');
             textareas.forEach(textarea => {
-                this.autoResizeTextarea(textarea);
+                this.autoResizeTextarea(textarea as HTMLTextAreaElement);
             });
 
             const programOutputs = samplesList.querySelectorAll('.program-output');
             programOutputs.forEach(textarea => {
-                this.autoResizeProgramOutput(textarea);
+                this.autoResizeProgramOutput(textarea as HTMLTextAreaElement);
             });
         }, 0);
         this.applyDynamicTranslations();
     }
 
     applyDynamicTranslations() {
-        const t = (key, params, fallback) => window.i18n?.t?.(key, params) || fallback || key;
+        const t = (key: string, params?: Record<string, unknown> | null, fallback?: string) => window.i18n?.t?.(key, params as Record<string, unknown> | undefined) || fallback || key;
         document.querySelectorAll('.sample-title').forEach((el) => {
-            const id = el.closest('.sample-group')?.dataset.sampleId || '';
+            const id = (el.closest('.sample-group') as HTMLElement | null)?.dataset.sampleId || '';
             el.textContent = t('tester.testGroup', { i: id }, `Test ${id}`);
         });
         document.querySelectorAll('.sample-run-btn').forEach((el) => {
@@ -956,11 +1025,11 @@ class SampleTester {
             el.title = t('tester.runSample', null, 'Run Sample');
         });
         document.querySelectorAll('.sample-delete-btn').forEach((el) => el.title = t('tester.deleteSample', null, 'Delete Sample'));
-        document.querySelectorAll('.sample-io-label [data-i18n]').forEach((el) => el.textContent = t(el.dataset.i18n, null, el.textContent));
-        document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => el.placeholder = t(el.dataset.i18nPlaceholder, null, el.placeholder));
+        document.querySelectorAll('.sample-io-label [data-i18n]').forEach((el) => el.textContent = t(el.getAttribute('data-i18n') || '', null, el.textContent || ''));
+        document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => el.placeholder = t(el.getAttribute('data-i18n-placeholder') || '', null, el.placeholder as string));
         document.querySelectorAll('.sample-io-group .file-btn').forEach((el) => {
             const key = el.classList.contains('switch-btn') ? 'tester.manualInput' : 'tester.readFromFile';
-            el.textContent = t(key, null, el.textContent.trim());
+            el.textContent = t(key, null, (el.textContent as string).trim());
             el.title = t(key, null, el.title);
         });
         document.querySelectorAll('.export-output-btn').forEach((el) => {
@@ -972,14 +1041,14 @@ class SampleTester {
         });
     }
 
-    createSampleElement(sample) {
+    createSampleElement(sample: Sample) {
         const div = document.createElement('div');
         div.className = 'sample-group';
-        div.dataset.sampleId = sample.id;
+        div.setAttribute('data-sample-id', String(sample.id));
 
         let statusBadge = '';
         if (sample.result) {
-            const safeStatus = this.escapeHtml(String(sample.result.status ?? ''));
+            const safeStatus = this.escapeHtml(String((sample.result.status as string | null | undefined) ?? ''));
             statusBadge = `<span class="status-badge status-${safeStatus.toLowerCase()}">${safeStatus}</span>`;
             if (sample.result.time) {
                 statusBadge += `<span style="color: #858585; font-size: 11px;">${Number(sample.result.time) || 0}ms</span>`;
@@ -1100,7 +1169,7 @@ class SampleTester {
         return div;
     }
 
-    getSampleStatusKey(sample) {
+    getSampleStatusKey(sample: Sample | null | undefined): string {
         const status = sample?.result?.status;
         const knownStatuses = ['AC', 'WA', 'MLE', 'TLE', 'RE', 'CE', 'OLE'];
         if (status && knownStatuses.includes(status)) {
@@ -1116,14 +1185,14 @@ class SampleTester {
         return this.samples.filter(sample => this.getSampleStatusKey(sample) === this.statusFilter);
     }
 
-    toggleStatusFilter(status) {
+    toggleStatusFilter(status: string | null) {
         if (!status) return;
         this.statusFilter = this.statusFilter === status ? null : status;
         this.renderSamples();
         this.updateSummary();
     }
 
-    getDisplayContent(sample, type) {
+    getDisplayContent(sample: Sample, type: string) {
         const typeField = type === 'input' ? 'inputType' : 'outputType';
         const isFromFile = sample[typeField] === 'file';
 
@@ -1148,12 +1217,12 @@ class SampleTester {
         }
     }
 
-    abbreviateFilePath(filePath, maxLength = 10) {
+    abbreviateFilePath(filePath: string | null | undefined, maxLength = 10): string | null | undefined {
         if (!filePath || filePath.length <= maxLength) {
             return filePath;
         }
 
-        const fileName = filePath.split(/[\\/]/).pop();
+        const fileName = (filePath.split(/[\\/]/).pop() as string);
 
         if (fileName.length > maxLength - 3) {
             return '...' + fileName.slice(-(maxLength - 3));
@@ -1175,7 +1244,7 @@ class SampleTester {
         return truncatedPath + '...' + fileName;
     }
 
-    detectSampleFileRole(filePath) {
+    detectSampleFileRole(filePath: unknown): string | null {
         const normalizedPath = String(filePath || '').replace(/\\/g, '/');
         const fileName = normalizedPath.split('/').pop() || '';
         const dot = fileName.lastIndexOf('.');
@@ -1201,7 +1270,7 @@ class SampleTester {
         return null;
     }
 
-    buildSamplePairKey(filePath, role) {
+    buildSamplePairKey(filePath: unknown, role: unknown): string {
         const normalizedPath = String(filePath || '').replace(/\\/g, '/');
         const lastSlash = normalizedPath.lastIndexOf('/');
         const dirPart = lastSlash >= 0 ? normalizedPath.substring(0, lastSlash).toLowerCase() : '';
@@ -1226,7 +1295,7 @@ class SampleTester {
         return `${dirPart}::${stem}`;
     }
 
-    pairSamplesFromZipFiles(files) {
+    pairSamplesFromZipFiles(files: Array<{ path?: string; name?: string }>) {
         const grouped = new Map();
         let recognizedCount = 0;
 
@@ -1248,11 +1317,11 @@ class SampleTester {
             }
         }
 
-        const pairs = [];
+        const pairs: Array<{ input: { path: string; content?: string }; output: { path: string; content?: string } }> = [];
         for (const group of grouped.values()) {
             if (!group.inputs.length || !group.outputs.length) continue;
-            group.inputs.sort((a, b) => String(a.path).localeCompare(String(b.path)));
-            group.outputs.sort((a, b) => String(a.path).localeCompare(String(b.path)));
+            group.inputs.sort((a: { path?: string }, b: { path?: string }) => String(a.path).localeCompare(String(b.path)));
+            group.outputs.sort((a: { path?: string }, b: { path?: string }) => String(a.path).localeCompare(String(b.path)));
             const pairCount = Math.min(group.inputs.length, group.outputs.length);
             for (let i = 0; i < pairCount; i++) {
                 pairs.push({ input: group.inputs[i], output: group.outputs[i] });
@@ -1281,7 +1350,7 @@ class SampleTester {
                 );
                 enableFreopen = action === 'enable';
             } else if (window.dialogManager?.showConfirmDialog) {
-                enableFreopen = await window.dialogManager.showConfirmDialog('导入设置', '是否为本次导入样例启用文件读写（freopen）？');
+                enableFreopen = (await window.dialogManager.showConfirmDialog('导入设置', '是否为本次导入样例启用文件读写（freopen）？')) as boolean;
             } else {
                 enableFreopen = window.confirm('是否为本次导入样例启用文件读写（freopen）？');
             }
@@ -1334,7 +1403,7 @@ class SampleTester {
         return 10 * 1024;
     }
 
-    getZipEntrySizeBytes(entry) {
+    getZipEntrySizeBytes(entry: { sizeBytes?: unknown; content?: unknown } | null | undefined): number {
         const sizeBytes = Number(entry?.sizeBytes);
         if (Number.isFinite(sizeBytes) && sizeBytes >= 0) {
             return Math.floor(sizeBytes);
@@ -1342,7 +1411,7 @@ class SampleTester {
         return String(entry?.content || '').length;
     }
 
-    sanitizeZipImportFileName(fileName, fallback = 'sample.txt') {
+    sanitizeZipImportFileName(fileName: unknown, fallback = 'sample.txt'): string {
         const raw = String(fileName || '').trim();
         let safe = raw
             .replace(/[\x00-\x1F]/g, '')
@@ -1370,8 +1439,9 @@ class SampleTester {
         return safe;
     }
 
-    async prepareZipLargeSampleImportDir(zipPath) {
-        const workspacePath = window.sidebarManager?.panels?.files?.workspacePath;
+    async prepareZipLargeSampleImportDir(zipPath: string) {
+        const workspacePathRaw = (window.sidebarManager?.panels?.files as { workspacePath?: string } | undefined)?.workspacePath;
+        const workspacePath = typeof workspacePathRaw === 'string' ? workspacePathRaw : null;
         if (!workspacePath) {
             throw new Error((window.i18n ? window.i18n.t('tester.noWorkspaceForSample') : '未打开工作区，无法写入大样例文件'));
         }
@@ -1393,7 +1463,7 @@ class SampleTester {
         return targetDir;
     }
 
-    async writeZipEntryToWorkspace(entry, targetDir, fallbackName, zipPath = '') {
+    async writeZipEntryToWorkspace(entry: { path?: unknown; content?: unknown; isLargeEntry?: boolean; entryName?: unknown } | null | undefined, targetDir: string, fallbackName: string, zipPath = '') {
         const entryPath = String(entry?.path || '');
         const rawName = entryPath.split(/[\\/]/).pop() || fallbackName;
         const fileName = this.sanitizeZipImportFileName(rawName, fallbackName);
@@ -1405,10 +1475,11 @@ class SampleTester {
         const needsExtract = entry?.isLargeEntry === true
             || (!entry?.content && entrySize > this.getZipLargeSampleThresholdBytes() && !!zipPath);
         if (needsExtract) {
-            if (typeof window.electronAPI.extractZipEntry !== 'function') {
+            const extractZipEntry = (window.electronAPI as { extractZipEntry?: (zipPath: string, entryName: string, targetPath: string) => Promise<{ success?: boolean; error?: string; filePath?: string } | null> }).extractZipEntry;
+            if (typeof extractZipEntry !== 'function') {
                 throw new Error(window.i18n ? window.i18n.t('tester.writeSampleFail', {name: fileName}) : `写入样例文件失败: ${fileName}`);
             }
-            const extracted = await window.electronAPI.extractZipEntry(
+            const extracted = await extractZipEntry(
                 zipPath,
                 String(entry?.entryName || entryPath),
                 targetPath
@@ -1443,17 +1514,17 @@ class SampleTester {
                 properties: ['openFile']
             });
 
-            if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+            if ((result as { canceled?: boolean; filePaths?: string[] }).canceled || !(result as { filePaths?: string[] }).filePaths || (result as { filePaths: string[] }).filePaths.length === 0) {
                 return;
             }
 
-            const zipPath = result.filePaths[0];
+            const zipPath = (result as { filePaths: string[] }).filePaths[0];
             const zipReadResult = await window.electronAPI.readZipTextFiles(zipPath);
             if (!zipReadResult || !zipReadResult.success) {
                 throw new Error(zipReadResult?.error || (window.i18n ? window.i18n.t('tester.readZipFail') : '读取压缩包失败'));
             }
 
-            const importPlan = this.pairSamplesFromZipFiles(zipReadResult.files || []);
+            const importPlan = this.pairSamplesFromZipFiles(zipReadResult.files as Array<{ path?: string; name?: string }> || []);
             const pairs = importPlan.pairs || [];
             if (pairs.length === 0) {
                 logWarn('[样例测试器] 压缩包中未识别到可配对的样例输入输出文件');
@@ -1475,7 +1546,7 @@ class SampleTester {
                 ]);
                 shouldImport = action === 'import';
             } else if (window.dialogManager?.showConfirmDialog) {
-                shouldImport = await window.dialogManager.showConfirmDialog('导入样例预览', `识别到 ${pairs.length} 组可导入样例。识别文件数：${importPlan.recognizedCount}，未配对文件：${importPlan.unmatchedCount}。是否继续导入？`);
+                shouldImport = (await window.dialogManager.showConfirmDialog('导入样例预览', `识别到 ${pairs.length} 组可导入样例。识别文件数：${importPlan.recognizedCount}，未配对文件：${importPlan.unmatchedCount}。是否继续导入？`)) as boolean;
             }
             if (!shouldImport) {
                 return;
@@ -1486,7 +1557,7 @@ class SampleTester {
                 return;
             }
 
-            let largeSamplesDir = null;
+            let largeSamplesDir: string | null = null;
             let maxId = this.samples.length > 0 ? Math.max(...this.samples.map(s => s.id)) : 0;
             for (const pair of pairs) {
                 maxId += 1;
@@ -1554,7 +1625,7 @@ class SampleTester {
             const maxId = this.samples.length > 0 ? Math.max(...this.samples.map(s => s.id)) : 0;
             const newId = maxId + 1;
 
-            const newSample = {
+            const newSample: Sample = {
                 id: newId,
                 inputType: 'userinput',
                 outputType: 'userinput',
@@ -1586,7 +1657,7 @@ class SampleTester {
         }
     }
 
-    async deleteSample(id) {
+    async deleteSample(id: number) {
         this.isOperating = true;
 
         try {
@@ -1613,7 +1684,7 @@ class SampleTester {
         }
     }
 
-    toggleSample(id) {
+    toggleSample(id: number) {
         const element = document.querySelector(`[data-sample-id="${id}"]`);
         if (element) {
             element.classList.toggle('expanded');
@@ -1627,7 +1698,7 @@ class SampleTester {
         });
     }
 
-    updateSampleContent(id, type, value) {
+    updateSampleContent(id: number, type: string, value: unknown) {
         const sample = this.samples.find(s => s.id === id);
         if (sample) {
             sample[type] = value;
@@ -1635,7 +1706,7 @@ class SampleTester {
         }
     }
 
-    updateSampleSetting(id, setting, value) {
+    updateSampleSetting(id: number, setting: string, value: unknown) {
         const sample = this.samples.find(s => s.id === id);
         if (sample) {
             if (setting === 'timeLimit') {
@@ -1645,7 +1716,7 @@ class SampleTester {
             } else if (setting === 'freopenInputFile' || setting === 'freopenOutputFile') {
                 sample[setting] = this.normalizeFreopenFileName(value);
             } else if (setting === 'useTestlib') {
-                sample[setting] = value;
+                sample[setting] = value as boolean;
             } else {
                 sample[setting] = value;
             }
@@ -1653,8 +1724,8 @@ class SampleTester {
         }
     }
 
-    sanitizeTimeLimit(value, fallback = 1000) {
-        const parsed = parseInt(value, 10);
+    sanitizeTimeLimit(value: unknown, fallback = 1000): number {
+        const parsed = parseInt(value as string, 10);
         const safeFallback = Number.isFinite(fallback) && fallback > 0 ? Math.floor(fallback) : 1000;
         if (!Number.isFinite(parsed) || parsed <= 0) {
             return safeFallback;
@@ -1662,7 +1733,7 @@ class SampleTester {
         return Math.floor(parsed);
     }
 
-    sanitizeMemoryLimit(value, fallback = 0) {
+    sanitizeMemoryLimit(value: unknown, fallback = 0): number {
         const parsed = Number(value);
         const safeFallback = Number.isFinite(Number(fallback)) && Number(fallback) >= 0
             ? Math.round(Number(fallback) * 100) / 100
@@ -1730,7 +1801,7 @@ class SampleTester {
 
     getExpandedSampleIds() {
         const expandedElements = document.querySelectorAll('.sample-group.expanded');
-        const ids = [];
+        const ids: number[] = [];
         expandedElements.forEach(element => {
             const sampleId = parseInt(element.dataset.sampleId, 10);
             if (Number.isFinite(sampleId)) {
@@ -1740,7 +1811,7 @@ class SampleTester {
         return ids;
     }
 
-    restoreExpandedSampleIds(ids) {
+    restoreExpandedSampleIds(ids: unknown) {
         if (!Array.isArray(ids) || ids.length === 0) {
             return;
         }
@@ -1755,14 +1826,194 @@ class SampleTester {
         }, 0);
     }
 
-    normalizeFreopenFileName(value) {
+    normalizeFreopenFileName(value: unknown): string {
         const raw = String(value || '').trim();
         if (!raw) return '';
         const normalized = raw.replace(/[\\/]/g, '').replace(/[<>:"|?*]/g, '').trim();
         return normalized;
     }
 
-    async prepareFreopenContext(sample, inputData) {
+    async resolveProgramOutput(runResult: { output?: string; stdout?: string }, freopenContext: { outputFilePath?: string | null } | null | undefined): Promise<string> {
+        if (!freopenContext?.outputFilePath) {
+            return runResult.output || '';
+        }
+
+        try {
+            const exists = await window.electronAPI.checkFileExists(freopenContext.outputFilePath);
+            if (!exists) {
+                return runResult.output || '';
+            }
+            return await window.electronAPI.readFileContent(freopenContext.outputFilePath);
+        } catch (error) {
+            try { logWarn('[样例测试器] 读取freopen输出文件失败:', error); } catch (_) { }
+            return runResult.output || '';
+        }
+    }
+
+    updateSampleDisplay(id: number) {
+        const sample = this.samples.find(s => s.id === id);
+        if (!sample) return;
+
+        const element = document.querySelector(`[data-sample-id="${id}"]`);
+        if (!element) return;
+
+        const isExpanded = element.classList.contains('expanded');
+
+        const newElement = this.createSampleElement(sample);
+
+        if (isExpanded) {
+            newElement.classList.add('expanded');
+        }
+
+        (element.parentNode as Node).replaceChild(newElement, element);
+
+        setTimeout(() => {
+            const textareas = newElement.querySelectorAll('.sample-textarea');
+            textareas.forEach(textarea => {
+                this.autoResizeTextarea(textarea as HTMLTextAreaElement);
+            });
+
+            const programOutput = newElement.querySelector('.program-output');
+            if (programOutput) {
+                this.autoResizeProgramOutput(programOutput as HTMLTextAreaElement);
+            }
+        }, 0);
+    }
+
+    expandTextarea(textarea: HTMLTextAreaElement) {
+        textarea.classList.add('expanded');
+        textarea.classList.remove('auto-height');
+    }
+
+    collapseTextarea(textarea: HTMLTextAreaElement) {
+        textarea.classList.remove('expanded');
+        this.autoResizeTextarea(textarea);
+    }
+
+    autoResizeTextarea(textarea: HTMLTextAreaElement) {
+        if (textarea.classList.contains('expanded')) return;
+
+        const content = textarea.value;
+        const lines = content.split('\n').length;
+        const isEmpty = !content.trim();
+
+        if (isEmpty || lines === 1) {
+            textarea.classList.add('auto-height');
+            textarea.style.height = 'auto';
+        } else {
+            textarea.classList.remove('auto-height');
+            const lineHeight = 16.8;
+            const padding = 16;
+            const minHeight = Math.min(lines * lineHeight + padding, 200);
+            textarea.style.height = `${minHeight}px`;
+        }
+    }
+
+    autoResizeProgramOutput(textarea: HTMLTextAreaElement) {
+        const content = textarea.value;
+        const lines = content.split('\n').length;
+        const isEmpty = !content.trim();
+
+        if (isEmpty) {
+            textarea.style.height = '60px';
+        } else {
+            const lineHeight = 16.8;
+            const padding = 16;
+            const calculatedHeight = lines * lineHeight + padding;
+            const minHeight = Math.max(60, Math.min(calculatedHeight, 200));
+            textarea.style.height = `${minHeight}px`;
+        }
+    }
+
+    switchToManualInput(id: number) {
+        const sample = this.samples.find(s => s.id === id);
+        if (sample) {
+            sample.inputType = 'userinput';
+            sample.input = '';
+            this.saveSamples();
+            this.updateSampleDisplay(id);
+        }
+    }
+
+    switchToManualOutput(id: number) {
+        const sample = this.samples.find(s => s.id === id);
+        if (sample) {
+            sample.outputType = 'userinput';
+            sample.output = '';
+            this.saveSamples();
+            this.updateSampleDisplay(id);
+        }
+    }
+
+    async selectInputFile(id: number) {
+        const result = await window.electronAPI.showOpenDialog({
+            title: window.i18n ? window.i18n.t('tester.selectInputFile') : '选择输入文件',
+            filters: [
+                { name: window.i18n ? window.i18n.t('tester.textFileFilter') : '文本文件', extensions: ['txt', 'in'] },
+                { name: '所有文件', extensions: ['*'] }
+            ],
+            properties: ['openFile']
+        });
+
+        if (result && !result.canceled && result.filePaths && result.filePaths.length > 0) {
+            const sample = this.samples.find(s => s.id === id);
+            if (sample) {
+                sample.inputType = 'file';
+                sample.input = result.filePaths[0];
+                await this.tryAutoMatchOutputFile(sample);
+                this.saveSamples();
+                this.updateSampleDisplay(id);
+            }
+        }
+    }
+
+    async selectOutputFile(id: number) {
+        const result = await window.electronAPI.showOpenDialog({
+            title: window.i18n ? window.i18n.t('tester.selectOutputFile') : '选择输出文件',
+            filters: [
+                { name: window.i18n ? window.i18n.t('tester.textFileFilter') : '文本文件', extensions: ['txt', 'out', 'ans'] },
+                { name: '所有文件', extensions: ['*'] }
+            ],
+            properties: ['openFile']
+        });
+
+        if (result && !result.canceled && result.filePaths && result.filePaths.length > 0) {
+            const sample = this.samples.find(s => s.id === id);
+            if (sample) {
+                sample.outputType = 'file';
+                sample.output = result.filePaths[0];
+                this.saveSamples();
+                this.updateSampleDisplay(id);
+            }
+        }
+    }
+
+    async tryAutoMatchOutputFile(sample: Sample) {
+        if (!sample || !sample.input) return false;
+
+        try {
+            const pathInfo = await window.electronAPI.getPathInfo(sample.input);
+            if (!pathInfo || !pathInfo.dirname || !pathInfo.basenameWithoutExt) return false;
+
+            const candidates = [`${pathInfo.basenameWithoutExt}.ans`, `${pathInfo.basenameWithoutExt}.out`];
+            for (const name of candidates) {
+                const candidatePath = await window.electronAPI.pathJoin(pathInfo.dirname, name);
+                if (await window.electronAPI.checkFileExists(candidatePath)) {
+                    sample.outputType = 'file';
+                    sample.output = candidatePath;
+                    try { logInfo('[样例测试器] 自动匹配输出文件:', candidatePath); } catch (_) { }
+                    return true;
+                }
+            }
+        } catch (error) {
+            try { logWarn('[样例测试器] 自动匹配输出文件失败', error); } catch (_) { }
+        }
+        return false;
+    }
+
+
+
+    async prepareFreopenContext(sample: Sample | null | undefined, inputData: string | null) {
         const inputFileName = this.normalizeFreopenFileName(sample?.freopenInputFile);
         const outputFileName = this.normalizeFreopenFileName(sample?.freopenOutputFile);
 
@@ -1788,193 +2039,14 @@ class SampleTester {
         }
     }
 
-    async cleanupFreopenContext(context) {
+    async cleanupFreopenContext(context: { workingDirectory?: string | null; cleanupFiles?: Array<string | null | undefined>; outputFilePath?: string | null } | null | undefined) {
         if (context?.workingDirectory) {
-            await window.electronAPI.removeSampleRunDirectory(context.workingDirectory).catch(logWarn);
+            await (window.electronAPI.removeSampleRunDirectory as (dir: string) => Promise<void>)(context.workingDirectory).catch(logWarn);
         }
     }
 
-    async resolveProgramOutput(runResult, freopenContext) {
-        if (!freopenContext?.outputFilePath) {
-            return runResult.output || '';
-        }
 
-        try {
-            const exists = await window.electronAPI.checkFileExists(freopenContext.outputFilePath);
-            if (!exists) {
-                return runResult.output || '';
-            }
-            return await window.electronAPI.readFileContent(freopenContext.outputFilePath);
-        } catch (error) {
-            try { logWarn('[样例测试器] 读取freopen输出文件失败:', error); } catch (_) { }
-            return runResult.output || '';
-        }
-    }
-
-    updateSampleDisplay(id) {
-        const sample = this.samples.find(s => s.id === id);
-        if (!sample) return;
-
-        const element = document.querySelector(`[data-sample-id="${id}"]`);
-        if (!element) return;
-
-        const isExpanded = element.classList.contains('expanded');
-
-        const newElement = this.createSampleElement(sample);
-
-        if (isExpanded) {
-            newElement.classList.add('expanded');
-        }
-
-        element.parentNode.replaceChild(newElement, element);
-
-        setTimeout(() => {
-            const textareas = newElement.querySelectorAll('.sample-textarea');
-            textareas.forEach(textarea => {
-                this.autoResizeTextarea(textarea);
-            });
-
-            const programOutput = newElement.querySelector('.program-output');
-            if (programOutput) {
-                this.autoResizeProgramOutput(programOutput);
-            }
-        }, 0);
-    }
-
-    expandTextarea(textarea) {
-        textarea.classList.add('expanded');
-        textarea.classList.remove('auto-height');
-    }
-
-    collapseTextarea(textarea) {
-        textarea.classList.remove('expanded');
-        this.autoResizeTextarea(textarea);
-    }
-
-    autoResizeTextarea(textarea) {
-        if (textarea.classList.contains('expanded')) return;
-
-        const content = textarea.value;
-        const lines = content.split('\n').length;
-        const isEmpty = !content.trim();
-
-        if (isEmpty || lines === 1) {
-            textarea.classList.add('auto-height');
-            textarea.style.height = 'auto';
-        } else {
-            textarea.classList.remove('auto-height');
-            const lineHeight = 16.8;
-            const padding = 16;
-            const minHeight = Math.min(lines * lineHeight + padding, 200);
-            textarea.style.height = `${minHeight}px`;
-        }
-    }
-
-    autoResizeProgramOutput(textarea) {
-        const content = textarea.value;
-        const lines = content.split('\n').length;
-        const isEmpty = !content.trim();
-
-        if (isEmpty) {
-            textarea.style.height = '60px';
-        } else {
-            const lineHeight = 16.8;
-            const padding = 16;
-            const calculatedHeight = lines * lineHeight + padding;
-            const minHeight = Math.max(60, Math.min(calculatedHeight, 200));
-            textarea.style.height = `${minHeight}px`;
-        }
-    }
-
-    switchToManualInput(id) {
-        const sample = this.samples.find(s => s.id === id);
-        if (sample) {
-            sample.inputType = 'userinput';
-            sample.input = '';
-            this.saveSamples();
-            this.updateSampleDisplay(id);
-        }
-    }
-
-    switchToManualOutput(id) {
-        const sample = this.samples.find(s => s.id === id);
-        if (sample) {
-            sample.outputType = 'userinput';
-            sample.output = '';
-            this.saveSamples();
-            this.updateSampleDisplay(id);
-        }
-    }
-
-    async selectInputFile(id) {
-        const result = await window.electronAPI.showOpenDialog({
-            title: window.i18n ? window.i18n.t('tester.selectInputFile') : '选择输入文件',
-            filters: [
-                { name: window.i18n ? window.i18n.t('tester.textFileFilter') : '文本文件', extensions: ['txt', 'in'] },
-                { name: '所有文件', extensions: ['*'] }
-            ],
-            properties: ['openFile']
-        });
-
-        if (!result.canceled && result.filePaths.length > 0) {
-            const sample = this.samples.find(s => s.id === id);
-            if (sample) {
-                sample.inputType = 'file';
-                sample.input = result.filePaths[0];
-                await this.tryAutoMatchOutputFile(sample);
-                this.saveSamples();
-                this.updateSampleDisplay(id);
-            }
-        }
-    }
-
-    async selectOutputFile(id) {
-        const result = await window.electronAPI.showOpenDialog({
-            title: window.i18n ? window.i18n.t('tester.selectOutputFile') : '选择输出文件',
-            filters: [
-                { name: window.i18n ? window.i18n.t('tester.textFileFilter') : '文本文件', extensions: ['txt', 'out', 'ans'] },
-                { name: '所有文件', extensions: ['*'] }
-            ],
-            properties: ['openFile']
-        });
-
-        if (!result.canceled && result.filePaths.length > 0) {
-            const sample = this.samples.find(s => s.id === id);
-            if (sample) {
-                sample.outputType = 'file';
-                sample.output = result.filePaths[0];
-                this.saveSamples();
-                this.updateSampleDisplay(id);
-            }
-        }
-    }
-
-    async tryAutoMatchOutputFile(sample) {
-        if (!sample || !sample.input) return false;
-
-        try {
-            const pathInfo = await window.electronAPI.getPathInfo(sample.input);
-            if (!pathInfo || !pathInfo.dirname || !pathInfo.basenameWithoutExt) return false;
-
-            const candidates = [`${pathInfo.basenameWithoutExt}.ans`, `${pathInfo.basenameWithoutExt}.out`];
-            for (const name of candidates) {
-                const candidatePath = await window.electronAPI.pathJoin(pathInfo.dirname, name);
-                if (await window.electronAPI.checkFileExists(candidatePath)) {
-                    sample.outputType = 'file';
-                    sample.output = candidatePath;
-                    try { logInfo('[样例测试器] 自动匹配输出文件:', candidatePath); } catch (_) { }
-                    return true;
-                }
-            }
-        } catch (error) {
-            try { logWarn('[样例测试器] 自动匹配输出文件失败', error); } catch (_) { }
-        }
-        return false;
-    }
-
-
-
-    async runSample(id) {
+    async runSample(id: number) {
         const runSamples = this.samples;
         const runSamplesFilePath = this.samplesFilePath;
         const runCurrentFile = this.currentFile;
@@ -2015,7 +2087,7 @@ class SampleTester {
             logError('运行样例失败:', error);
             sample.result = {
                 status: 'CE',
-                output: error.message,
+                output: (error as { message: string }).message,
                 time: 0
             };
             const samplesToPersist = this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile) ? this.samples : runSamples;
@@ -2062,9 +2134,9 @@ class SampleTester {
             }
         });
 
-        let executablePath = null;
-        let spjExecutablePath = null;
-        let graderExecutablePath = null;
+        let executablePath: string | null = null;
+        let spjExecutablePath: string | null = null;
+        let graderExecutablePath: string | null = null;
         this.deferSpjTempCleanup = true;
 
         try {
@@ -2081,7 +2153,7 @@ class SampleTester {
                 }
             });
 
-            const compileResult = await this.compileCurrentFile(useTestlib, source);
+            const compileResult = (await this.compileCurrentFile(useTestlib, source)) as { cached?: boolean; executablePath?: string | null; success?: boolean; stderr?: string; stdout?: string; };
             if (!compileResult.success) {
                 for (const sample of runSamples) {
                     sample.result = {
@@ -2108,7 +2180,7 @@ class SampleTester {
                 });
             }
 
-            executablePath = compileResult.executablePath;
+            executablePath = compileResult.executablePath as string | null;
 
             if (useInteractive) {
                 if (!graderPath) {
@@ -2127,7 +2199,7 @@ class SampleTester {
                     return;
                 }
 
-                const graderCompileResult = await this.compileGraderFile(graderPath);
+                const graderCompileResult = (await this.compileGraderFile(graderPath)) as { cached?: boolean; executablePath?: string | null; success?: boolean; stderr?: string; stdout?: string; };
                 if (!graderCompileResult.success) {
                     for (const sample of runSamples) {
                         sample.result = {
@@ -2153,9 +2225,9 @@ class SampleTester {
                         }
                     });
                 }
-                graderExecutablePath = graderCompileResult.executablePath;
+                graderExecutablePath = graderCompileResult.executablePath as string | null;
             } else if (useTestlib && spjPath) {
-                const spjCompileResult = await this.compileSpjFile(spjPath);
+                const spjCompileResult = (await this.compileSpjFile(spjPath)) as { cached?: boolean; executablePath?: string | null; success?: boolean; stderr?: string; stdout?: string; };
                 if (!spjCompileResult.success) {
                     for (const sample of runSamples) {
                         sample.result = {
@@ -2181,7 +2253,7 @@ class SampleTester {
                         }
                     });
                 }
-                spjExecutablePath = spjCompileResult.executablePath;
+                spjExecutablePath = spjCompileResult.executablePath as string | null;
             }
 
             runSamples.forEach(sample => {
@@ -2214,7 +2286,7 @@ class SampleTester {
                         logError(`运行样例 ${sample.id} 失败:`, error);
                         sample.result = {
                             status: 'RE',
-                            output: error.message,
+                            output: (error as { message: string }).message,
                             time: 0
                         };
                         if (this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile)) {
@@ -2232,7 +2304,7 @@ class SampleTester {
 
         } catch (error) {
             logError('[样例测试器] 运行所有样例失败:', error);
-            const message = error?.message || String(error);
+            const message = (error as { message?: string } | null | undefined)?.message || String(error);
             for (const sample of runSamples) {
                 sample.result = { status: 'CE', output: message, time: 0 };
                 if (this.isCurrentSamplesContext(runSamplesFilePath, runCurrentFile)) {
@@ -2267,7 +2339,7 @@ class SampleTester {
         }
     }
 
-    async executeInteractiveSample(sample, executablePath, graderExecutablePath, filePath, graderPath) {
+    async executeInteractiveSample(sample: Sample, executablePath: string, graderExecutablePath: string, filePath: string, graderPath: string) {
         if (!graderExecutablePath) {
             return {
                 status: 'CE',
@@ -2285,9 +2357,9 @@ class SampleTester {
         let inputData = '';
         if (sample.inputType === 'file') {
             try {
-                inputData = await window.electronAPI.readFileContent(sample.input);
+                inputData = await window.electronAPI.readFileContent(sample.input as string);
             } catch (error) {
-                throw new Error((window.i18n ? window.i18n.t('tester.cannotReadInputFile', {msg: error.message}) : '无法读取输入文件: ' + error.message));
+                throw new Error((window.i18n ? window.i18n.t('tester.cannotReadInputFile', {msg: (error as { message: string }).message}) : '无法读取输入文件: ' + (error as { message: string }).message));
             }
         } else {
             inputData = sample.input || '';
@@ -2302,7 +2374,7 @@ class SampleTester {
         try {
             const contestantWorkingDirectory = await window.electronAPI.pathDirname(filePath);
             const graderWorkingDirectory = graderPath ? await window.electronAPI.pathDirname(graderPath) : null;
-            const runResult = await window.electronAPI.runInteractive({
+            const runResult = (await window.electronAPI.runInteractive({
                 contestantExecutablePath: executablePath,
                 graderExecutablePath,
                 inputFilePath,
@@ -2311,7 +2383,7 @@ class SampleTester {
                 timeLimit: sample.timeLimit,
                 memoryLimit: sample.memoryLimit,
                 skipPreKill: true
-            });
+            })) as NonNullable<Awaited<ReturnType<typeof window.electronAPI.runInteractive>>>;
 
             let status;
             if (runResult.outputLimitExceeded) {
@@ -2354,22 +2426,22 @@ class SampleTester {
         }
     }
 
-    async executeSampleWithCompiledProgram(sample, executablePath, spjExecutablePath, graderExecutablePath, source, settings) {
+    async executeSampleWithCompiledProgram(sample: Sample, executablePath: string | null, spjExecutablePath: string | null, graderExecutablePath: string | null, source: { filePath: string }, settings: { useInteractive?: boolean; useTestlib?: boolean; spjPath?: string; graderPath?: string }) {
         const useInteractive = !!settings.useInteractive;
         if (useInteractive) {
-            return await this.executeInteractiveSample(sample, executablePath, graderExecutablePath, source.filePath, settings.graderPath);
+            return await this.executeInteractiveSample(sample, executablePath as string, graderExecutablePath as string, source.filePath, settings.graderPath as string);
         }
 
         const useTestlib = settings.useTestlib;
-        const spjPath = settings.spjPath;
+        const spjPath = settings.spjPath as string;
 
         try {
             let inputData = '';
             if (sample.inputType === 'file') {
                 try {
-                    inputData = await window.electronAPI.readFileContent(sample.input);
+                    inputData = await window.electronAPI.readFileContent(sample.input as string);
                 } catch (error) {
-                    throw new Error((window.i18n ? window.i18n.t('tester.cannotReadInputFile', {msg: error.message}) : `无法读取输入文件: ${error.message}`));
+                    throw new Error((window.i18n ? window.i18n.t('tester.cannotReadInputFile', {msg: (error as { message: string }).message}) : `无法读取输入文件: ${(error as { message: string }).message}`));
                 }
             } else {
                 inputData = sample.input || '';
@@ -2379,9 +2451,9 @@ class SampleTester {
             let expectedOutput = '';
             if (sample.outputType === 'file') {
                 try {
-                    expectedOutput = await window.electronAPI.readFileContent(sample.output);
+                    expectedOutput = await window.electronAPI.readFileContent(sample.output as string);
                 } catch (error) {
-                    throw new Error((window.i18n ? window.i18n.t('tester.cannotReadOutputFile', {msg: error.message}) : `无法读取输出文件: ${error.message}`));
+                    throw new Error((window.i18n ? window.i18n.t('tester.cannotReadOutputFile', {msg: (error as { message: string }).message}) : `无法读取输出文件: ${(error as { message: string }).message}`));
                 }
             } else {
                 expectedOutput = sample.output || '';
@@ -2394,7 +2466,7 @@ class SampleTester {
                 const runOptions = freopenContext.workingDirectory
                     ? { executablePath, workingDirectory: freopenContext.workingDirectory }
                     : executablePath;
-                runResult = await this.runProgram(runOptions, freopenContext.runInput, sample.timeLimit, sample.memoryLimit);
+                runResult = await this.runProgram(runOptions, freopenContext.runInput, sample.timeLimit as number, sample.memoryLimit as number);
                 actualOutput = await this.resolveProgramOutput(runResult, freopenContext);
             } finally {
                 await this.cleanupFreopenContext(freopenContext);
@@ -2439,7 +2511,7 @@ class SampleTester {
                     }
                     spjUsed = true;
                 } else {
-                    status = this.compareOutput(actualOutput, expectedOutput);
+                    status = this.compareOutput(actualOutput, expectedOutput) as string;
                     if (status === 'WA') {
                         const diff = this.getDifferenceInfo((actualOutput || '').trimEnd(), (expectedOutput || '').trimEnd());
                         try {
@@ -2470,7 +2542,7 @@ class SampleTester {
         }
     }
 
-    async executeSample(sample, statusCallback, source, settings) {
+    async executeSample(sample: Sample, statusCallback: ((status: string) => void) | null, source: { filePath: string; editorPath?: unknown; editor: { getFilePath?: () => unknown; filePath?: unknown; getValue: () => string } | null; content: string }, settings: { useInteractive?: boolean; useTestlib?: boolean; spjPath?: string; graderPath?: string }) {
         const useInteractive = !!settings.useInteractive;
         const useTestlib = sample.useTestlib !== undefined ? sample.useTestlib : settings.useTestlib;
 
@@ -2485,7 +2557,7 @@ class SampleTester {
 
         if (statusCallback) statusCallback('compiling');
 
-        const compileResult = await this.compileCurrentFile(useTestlib, source);
+        const compileResult = (await this.compileCurrentFile(useTestlib, source)) as { cached?: boolean; executablePath?: string | null; success?: boolean; stderr?: string; stdout?: string; };
         if (!compileResult.success) {
             return {
                 status: 'CE',
@@ -2499,8 +2571,8 @@ class SampleTester {
         }
 
         let executablePath = compileResult.executablePath;
-        let spjExecutablePath = null;
-        let graderExecutablePath = null;
+        let spjExecutablePath: string | null = null;
+        let graderExecutablePath: string | null = null;
 
         try {
             if (useInteractive) {
@@ -2512,7 +2584,7 @@ class SampleTester {
                     };
                 }
 
-                const graderCompileResult = await this.compileGraderFile(graderPath);
+                const graderCompileResult = (await this.compileGraderFile(graderPath)) as { cached?: boolean; executablePath?: string | null; success?: boolean; stderr?: string; stdout?: string; };
                 if (!graderCompileResult.success) {
                     return {
                         status: 'CE',
@@ -2524,10 +2596,10 @@ class SampleTester {
                     this.notifyCompileCacheHit('grader');
                     if (statusCallback) statusCallback('cached-grader');
                 }
-                graderExecutablePath = graderCompileResult.executablePath;
+                graderExecutablePath = graderCompileResult.executablePath as string | null;
             } else if (useTestlib && spjPath) {
                 logInfo('[样例测试器] 开始编译SPJ程序:', spjPath);
-                const spjCompileResult = await this.compileSpjFile(spjPath);
+                const spjCompileResult = (await this.compileSpjFile(spjPath)) as { cached?: boolean; executablePath?: string | null; success?: boolean; stderr?: string; stdout?: string; };
 
                 if (!spjCompileResult.success) {
                     return {
@@ -2540,7 +2612,7 @@ class SampleTester {
                     this.notifyCompileCacheHit('SPJ程序');
                     if (statusCallback) statusCallback('cached-spj');
                 }
-                spjExecutablePath = spjCompileResult.executablePath;
+                spjExecutablePath = spjCompileResult.executablePath as string | null;
 
             } else {
 
@@ -2549,9 +2621,9 @@ class SampleTester {
             let inputData = '';
             if (sample.inputType === 'file') {
                 try {
-                    inputData = await window.electronAPI.readFileContent(sample.input);
+                    inputData = await window.electronAPI.readFileContent(sample.input as string);
                 } catch (error) {
-                    throw new Error(`无法读取输入文件: ${error.message}`);
+                    throw new Error(`无法读取输入文件: ${(error as { message: string }).message}`);
                 }
             } else {
                 inputData = sample.input || '';
@@ -2559,15 +2631,15 @@ class SampleTester {
 
             if (useInteractive) {
                 if (statusCallback) statusCallback('running');
-                return await this.executeInteractiveSample(sample, executablePath, graderExecutablePath, source.filePath, settings.graderPath);
+                return await this.executeInteractiveSample(sample, executablePath as string, graderExecutablePath as string, source.filePath, settings.graderPath as string);
             }
 
             let expectedOutput = '';
             if (sample.outputType === 'file') {
                 try {
-                    expectedOutput = await window.electronAPI.readFileContent(sample.output);
+                    expectedOutput = await window.electronAPI.readFileContent(sample.output as string);
                 } catch (error) {
-                    throw new Error(`无法读取输出文件: ${error.message}`);
+                    throw new Error(`无法读取输出文件: ${(error as { message: string }).message}`);
                 }
             } else {
                 expectedOutput = sample.output || '';
@@ -2583,7 +2655,7 @@ class SampleTester {
                 const runOptions = freopenContext.workingDirectory
                     ? { executablePath, workingDirectory: freopenContext.workingDirectory }
                     : executablePath;
-                runResult = await this.runProgram(runOptions, freopenContext.runInput, sample.timeLimit, sample.memoryLimit);
+                runResult = await this.runProgram(runOptions, freopenContext.runInput, sample.timeLimit as number, sample.memoryLimit as number);
                 actualOutput = await this.resolveProgramOutput(runResult, freopenContext);
             } finally {
                 await this.cleanupFreopenContext(freopenContext);
@@ -2631,7 +2703,7 @@ class SampleTester {
                         }
                         spjUsed = true;
                     } else {
-                        status = this.compareOutput(actualOutput, expectedOutput);
+                        status = this.compareOutput(actualOutput, expectedOutput) as string;
                         if (status === 'WA') {
                             const diff = this.getDifferenceInfo((actualOutput || '').trimEnd(), (expectedOutput || '').trimEnd());
                             try {
@@ -2664,7 +2736,7 @@ class SampleTester {
         }
     }
 
-    computeStableHash(text) {
+    computeStableHash(text: string): string {
         const str = String(text || '');
         let hash = 2166136261;
         for (let i = 0; i < str.length; i++) {
@@ -2681,7 +2753,7 @@ class SampleTester {
         compilerArgs,
         useTestlib,
         testlibIncludePath
-    }) {
+    }: { content?: string; currentFile?: string; compilerPath?: string; compilerArgs?: string; useTestlib?: boolean; testlibIncludePath?: string }) {
         const payload = [
             currentFile || '',
             compilerPath || '',
@@ -2699,7 +2771,7 @@ class SampleTester {
         compilerPath,
         compilerArgs,
         testlibIncludePath
-    }) {
+    }: { spjPath?: string; spjContent?: string; compilerPath?: string; compilerArgs?: string; testlibIncludePath?: string }) {
         const payload = [
             spjPath || '',
             compilerPath || '',
@@ -2716,7 +2788,7 @@ class SampleTester {
         compilerPath,
         compilerArgs,
         testlibIncludePath
-    }) {
+    }: { graderPath?: string; graderContent?: string; compilerPath?: string; compilerArgs?: string; testlibIncludePath?: string }) {
         const payload = [
             graderPath || '',
             compilerPath || '',
@@ -2727,7 +2799,7 @@ class SampleTester {
         return this.computeStableHash(payload);
     }
 
-    notifyCompileCacheHit(targetName) {
+    notifyCompileCacheHit(targetName: string) {
         const brief = (window.i18n ? window.i18n.t('tester.compileCacheHit', {target: targetName}) : `${targetName}已复用上次的编译结果`);
         const msg = `[样例测试器] ${brief}`;
         try { logInfo(msg); } catch (_) { }
@@ -2744,25 +2816,25 @@ class SampleTester {
         } catch (_) { }
     }
 
-    captureSampleSource(filePath) {
+    captureSampleSource(filePath: string | null) {
         const editor = window.editorManager?.currentEditor;
         const editorPath = editor?.getFilePath?.() || editor?.filePath;
-        const normalize = value => String(value || '').replace(/\\/g, '/');
+        const normalize = (value: unknown) => String(value || '').replace(/\\/g, '/');
         if (!filePath || normalize(editorPath) !== normalize(filePath)) {
             throw new Error('当前编辑器文件已切换，请等待样例面板刷新后重试');
         }
-        const content = editor.getValue();
+        const content = (editor as { getValue: () => string }).getValue();
         if (!content.trim()) {
             throw new Error(window.i18n ? window.i18n.t('tester.fileEmpty') : '文件内容为空');
         }
         return { filePath, editorPath, editor, content };
     }
 
-    async compileCurrentFile(useTestlib = false, source = this.captureSampleSource(this.currentFile)) {
+    async compileCurrentFile(useTestlib = false, source: { filePath: string; editorPath?: unknown; editor: { getFilePath?: () => unknown; filePath?: unknown; getValue: () => string } | null; content: string } = this.captureSampleSource(this.currentFile)) {
         const { filePath, editorPath, editor, content } = source;
         if (!window.electronAPI?.saveFile) throw new Error('保存文件接口不可用');
         await window.electronAPI.saveFile(filePath, content);
-        if ((editor.getFilePath?.() || editor.filePath) === editorPath && editor.getValue() === content) {
+        if ((editor?.getFilePath?.() || editor?.filePath) === editorPath && editor?.getValue() === content) {
             window.tabManager?.markTabAsSavedByUniqueKey?.(filePath.replace(/\\/g, '/'));
         }
 
@@ -2777,10 +2849,10 @@ class SampleTester {
 
         if (useTestlib) {
             if (settings.testlibPath) {
-                const pathInfo = await window.electronAPI.getPathInfo(settings.testlibPath);
+                const pathInfo = await window.electronAPI.getPathInfo(settings.testlibPath as string) as { dirname: string };
                 testlibIncludePath = pathInfo.dirname;
             } else {
-                const pathInfo = await window.electronAPI.getPathInfo(compilerPath);
+                const pathInfo = await window.electronAPI.getPathInfo(compilerPath as string) as { dirname: string };
                 testlibIncludePath = await window.electronAPI.pathJoin(pathInfo.dirname, '..', 'include');
             }
             compilerArgs += ` -I"${testlibIncludePath}"`;
@@ -2827,7 +2899,7 @@ class SampleTester {
             compilerPath: compilerPath,
             compilerArgs,
             workingDirectory: currentFilePathInfo?.dirname || tempDir
-        });
+        }) as { success?: boolean; executablePath?: string | null; diagnostics?: unknown; stderr?: string; output?: string; error?: unknown };
 
             if (result.success) {
                 this.mainCompileCache = {
@@ -2845,7 +2917,7 @@ class SampleTester {
                 };
             }
             if (!result.success && result.diagnostics && window.editorManager && window.editorManager.applyDiagnostics) {
-                window.editorManager.applyDiagnostics(result.diagnostics);
+                window.editorManager.applyDiagnostics(Array.isArray(result.diagnostics) ? result.diagnostics : []);
             }
 
             if (!result.success) {
@@ -2855,18 +2927,18 @@ class SampleTester {
         return result;
     }
 
-    async runProgram(executablePath, input, timeLimit, memoryLimit) {
-        const execOptions = typeof executablePath === 'object'
-            ? { ...executablePath, skipPreKill: true }
+    async runProgram(executablePath: unknown, input: unknown, timeLimit: number, memoryLimit: number): Promise<{ success?: boolean; outputLimitExceeded?: boolean; output?: string; stdout?: string; stderr?: string; expectedOutput?: string; exitCode?: number; graderExitCode?: number; contestantExitCode?: number; time?: number; memoryBytes?: number; outputLimitBytes?: number; capturedOutputBytes?: number; observedOutputBytes?: number; timeout?: boolean; memoryLimitExceeded?: boolean; error?: unknown }> {
+        const execOptions: { skipPreKill: boolean; executablePath?: unknown; memoryLimit?: number; timeLimit?: number } = typeof executablePath === 'object'
+            ? { ...(executablePath as Record<string, unknown>), skipPreKill: true }
             : { executablePath, skipPreKill: true };
         if (memoryLimit !== undefined) {
             execOptions.memoryLimit = memoryLimit;
         }
-        return await window.electronAPI.runProgram(execOptions, input, timeLimit, memoryLimit);
+        return await window.electronAPI.runProgram(execOptions, input, timeLimit, memoryLimit) as { success?: boolean; outputLimitExceeded?: boolean; output?: string; stdout?: string; stderr?: string; expectedOutput?: string; exitCode?: number; graderExitCode?: number; contestantExitCode?: number; time?: number; memoryBytes?: number; outputLimitBytes?: number; capturedOutputBytes?: number; observedOutputBytes?: number; timeout?: boolean; memoryLimitExceeded?: boolean; error?: unknown };
     }
 
-    compareOutput(actual, expected) {
-        const normalize = (str) => {
+    compareOutput(actual: unknown, expected: unknown): string {
+        const normalize = (str: unknown): string => {
             return String(str || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split('\n')
                 .map(line => line.trimEnd())
                 .join('\n')
@@ -2879,15 +2951,15 @@ class SampleTester {
         return normalizedActual === normalizedExpected ? 'AC' : 'WA';
     }
 
-    truncateOutput(output) {
+    truncateOutput(output: unknown): string {
         if (!output) return '';
-        if (output.length > 1000) {
-            return output.substring(0, 1000) + '\n... [输出过长，已截断]';
+        if ((output as string).length > 1000) {
+            return (output as string).substring(0, 1000) + '\n... [输出过长，已截断]';
         }
-        return output;
+        return output as string;
     }
 
-    getOutputSizeBytes(output) {
+    getOutputSizeBytes(output: unknown): number {
         const safeOutput = output == null ? '' : String(output);
         try {
             return new TextEncoder().encode(safeOutput).length;
@@ -2896,15 +2968,15 @@ class SampleTester {
         }
     }
 
-    getOutputSizeMbText(result) {
+    getOutputSizeMbText(result: SampleResult | null | undefined): string {
         const fullOutput = result?.rawOutput ?? result?.output ?? '';
-        const bytes = (result && Number.isFinite(result.outputSizeBytes) && result.outputSizeBytes > 0)
-            ? result.outputSizeBytes
+        const bytes = (result && Number.isFinite(result.outputSizeBytes) && (result.outputSizeBytes as number) > 0)
+            ? (result.outputSizeBytes as number)
             : this.getOutputSizeBytes(fullOutput);
         return (bytes / (1024 * 1024)).toFixed(2);
     }
 
-    isOutputTruncated(result) {
+    isOutputTruncated(result: SampleResult | null | undefined): boolean {
         if (!result) return false;
         const compactOutput = result.output || '';
         const fullOutput = result.rawOutput || compactOutput;
@@ -2917,7 +2989,7 @@ class SampleTester {
         return fullOutput.split('\n').length > 100;
     }
 
-    processOutputForDisplay(output, result, sampleId) {
+    processOutputForDisplay(output: string | null | undefined, result: SampleResult | null | undefined, sampleId: number): string {
         const fullOutput = result?.rawOutput || output || '';
 
         if (result?.outputExpanded) {
@@ -2937,9 +3009,9 @@ class SampleTester {
         return displayBase;
     }
 
-    getDifferenceInfo(actual, expected) {
-        const actualLines = actual.split('\n');
-        const expectedLines = expected.split('\n');
+    getDifferenceInfo(actual: unknown, expected: unknown): { line?: number; char?: number } | null {
+        const actualLines = (actual as string).split('\n');
+        const expectedLines = (expected as string).split('\n');
 
         const maxCompareLines = Math.max(actualLines.length, expectedLines.length);
 
@@ -2962,19 +3034,20 @@ class SampleTester {
         return null;
     }
 
-    escapeHtml(text) {
+
+    escapeHtml(text: unknown): string {
         const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        div.textContent = text as string | null;
+        return div.innerHTML || '';
     }
 
-    escapeAttribute(text) {
+    escapeAttribute(text: unknown): string {
         return this.escapeHtml(String(text ?? ''))
             .replace(/"/g, '&quot;')
             .replace(/'/g, '&#39;');
     }
 
-    createHighlightedOutput(actual, expected) {
+    createHighlightedOutput(actual: unknown, expected: unknown): string {
         const actualLines = String(actual || '').split('\n');
         const expectedLines = String(expected || '').split('\n');
         const maxLines = 100;
@@ -3020,28 +3093,28 @@ class SampleTester {
         return result;
     }
 
-    updateSampleResult(id, result, sample = null) {
+    updateSampleResult(id: number, result: SampleResult, sample: Sample | null = null) {
         const stderrTextarea = document.getElementById(`stderr-${id}`);
         if (stderrTextarea) {
             stderrTextarea.value = result?.stderr || '';
-            stderrTextarea.closest('.stderr-output-group').style.display = result?.stderr ? '' : 'none';
+            (stderrTextarea.closest('.stderr-output-group') as HTMLElement).style.display = result?.stderr ? '' : 'none';
         }
         const spjOutputTextarea = document.getElementById(`spj-output-${id}`);
         if (spjOutputTextarea) {
             spjOutputTextarea.value = result?.spjOutput || '';
-            spjOutputTextarea.closest('.spj-output-group').style.display = result?.spjOutput ? '' : 'none';
+            (spjOutputTextarea.closest('.spj-output-group') as HTMLElement).style.display = result?.spjOutput ? '' : 'none';
         }
         const element = document.querySelector(`[data-sample-id="${id}"]`);
         if (!element) return;
 
-        const statusContainer = element.querySelector('.sample-status');
-        let statusBadge = `<span class="status-badge status-${result.status.toLowerCase()}">${result.status}</span>`;
+        const statusContainer = element.querySelector('.sample-status') as HTMLElement;
+        let statusBadge = `<span class="status-badge status-${(result.status as string).toLowerCase()}">${result.status}</span>`;
 
         if (result.time !== undefined) {
             statusBadge += `<span style="color: #858585; font-size: 11px; margin-left: 8px;">${result.time}ms</span>`;
         }
         if (Number.isFinite(result.memoryBytes)) {
-            statusBadge += `<span style="color: #858585; font-size: 11px; margin-left: 8px;">${(result.memoryBytes / (1024 * 1024)).toFixed(1)}MB</span>`;
+            statusBadge += `<span style="color: #858585; font-size: 11px; margin-left: 8px;">${((result.memoryBytes as number) / (1024 * 1024)).toFixed(1)}MB</span>`;
         }
 
         statusContainer.innerHTML = statusBadge;
@@ -3054,7 +3127,7 @@ class SampleTester {
         const isExpanded = !!result.outputExpanded;
 
         if (expandBtn) {
-            expandBtn.style.display = truncated ? 'inline-flex' : 'none';
+            (expandBtn as HTMLElement).style.display = truncated ? 'inline-flex' : 'none';
             expandBtn.textContent = isExpanded ? (window.i18n ? window.i18n.t('tester.collapse') : '收起') : (window.i18n ? window.i18n.t('tester.expand') : '展开');
             expandBtn.title = isExpanded ? (window.i18n ? window.i18n.t('tester.collapse') + ' ' + window.i18n.t('tester.actualOutput') : '收起输出') : (window.i18n ? window.i18n.t('tester.expand') + ' ' + window.i18n.t('tester.actualOutput') : '展开完整输出');
         }
@@ -3066,7 +3139,7 @@ class SampleTester {
 
             if (result.status === 'WA' && !usedSpj && !isExpanded) {
                 if (!sample) {
-                    sample = this.samples.find(s => s.id === id);
+                    sample = this.samples.find(s => s.id === id) || null;
                 }
                 if (sample) {
                     // For file-backed samples, sample.output is the file path rather
@@ -3081,16 +3154,16 @@ class SampleTester {
                     const diffPosition = this.getDifferenceInfo(actualOutput, expectedOutput);
                     if (diffPosition && diffInfo) {
                         diffInfo.textContent = window.i18n ? window.i18n.t('compare.diffPosition', {line: diffPosition.line, char: diffPosition.char}) : `(第 ${diffPosition.line} 行第 ${diffPosition.char} 字符有差异)`;
-                        diffInfo.style.display = 'inline';
+                        (diffInfo as HTMLElement).style.display = 'inline';
                     }
 
                     // 高亮使用未截断的原始输出（但限制总量防止极端输出卡死界面）。
                     const highlightSource = String(actualOutput || '').slice(0, 20000);
                     const highlightedOutput = this.createHighlightedOutput(highlightSource, expectedOutput);
 
-                    outputTextarea.style.display = 'none';
+                    (outputTextarea as HTMLElement).style.display = 'none';
 
-                    let highlightDiv = outputContainer.querySelector('.highlighted-output');
+                    let highlightDiv = outputContainer.querySelector('.highlighted-output') as HTMLElement | null;
                     if (!highlightDiv) {
                         highlightDiv = document.createElement('div');
                         highlightDiv.className = 'highlighted-output';
@@ -3101,25 +3174,25 @@ class SampleTester {
                 }
             } else {
                 outputTextarea.value = processedOutput;
-                outputTextarea.style.display = 'block';
+                (outputTextarea as HTMLElement).style.display = 'block';
 
                 if (diffInfo) {
-                    diffInfo.style.display = 'none';
+                    (diffInfo as HTMLElement).style.display = 'none';
                 }
 
-                const highlightDiv = outputContainer.querySelector('.highlighted-output');
+                const highlightDiv = outputContainer.querySelector('.highlighted-output') as HTMLElement | null;
                 if (highlightDiv) {
                     highlightDiv.style.display = 'none';
                 }
 
-                this.autoResizeProgramOutput(outputTextarea);
+                this.autoResizeProgramOutput(outputTextarea as HTMLTextAreaElement);
             }
         }
 
         const outputControls = element.querySelector('.output-controls');
         if (outputControls) {
             const hasOutput = !!(result.rawOutput || result.output);
-            outputControls.style.display = hasOutput ? 'flex' : 'none';
+            (outputControls as HTMLElement).style.display = hasOutput ? 'flex' : 'none';
         }
 
         element.classList.remove('success', 'error');
@@ -3133,7 +3206,7 @@ class SampleTester {
         this.updateSummary();
     }
 
-    async exportSampleOutput(sampleId) {
+    async exportSampleOutput(sampleId: number) {
         try {
             const sample = this.samples.find(s => s.id === sampleId);
             if (!sample || !sample.result || !sample.result.output) {
@@ -3150,7 +3223,7 @@ class SampleTester {
                 ]
             });
 
-            if (!result.canceled && result.filePath) {
+            if (result && !result.canceled && result.filePath) {
                 await window.electronAPI.saveFile(result.filePath, sample.result.rawOutput || sample.result.output);
 
                 const statusContainer = document.querySelector(`[data-sample-id="${sampleId}"] .sample-status`);
@@ -3167,7 +3240,7 @@ class SampleTester {
         }
     }
 
-    async toggleExpandOutput(sampleId) {
+    async toggleExpandOutput(sampleId: number) {
         const sample = this.samples.find(s => s.id === sampleId);
         if (!sample || !sample.result) {
             return;
@@ -3197,7 +3270,7 @@ class SampleTester {
                 ]);
                 shouldExpand = action === 'expand';
             } else if (window.dialogManager?.showConfirmDialog) {
-                shouldExpand = await window.dialogManager.showConfirmDialog('展开完整输出确认', `当前输出大小约 ${sizeMbText} MB。\n\n过大的输出可能导致界面或进程无响应，是否仍要展开完整输出？`);
+                shouldExpand = (await window.dialogManager.showConfirmDialog('展开完整输出确认', `当前输出大小约 ${sizeMbText} MB。\n\n过大的输出可能导致界面或进程无响应，是否仍要展开完整输出？`)) as boolean;
             } else {
                 shouldExpand = window.confirm(`当前输出大小约 ${sizeMbText} MB。\n\n过大的输出可能导致界面或进程无响应，是否仍要展开完整输出？`);
             }
@@ -3215,7 +3288,7 @@ class SampleTester {
         this.saveSamples();
     }
 
-    async compileSpjFile(spjPath) {
+    async compileSpjFile(spjPath: string) {
         if (!spjPath) {
             throw new Error(window.i18n ? window.i18n.t('tester.spjPathEmpty') : 'SPJ文件路径为空');
         }
@@ -3224,7 +3297,7 @@ class SampleTester {
         try {
             spjContent = await window.electronAPI.readFileContent(spjPath);
         } catch (error) {
-            throw new Error(`无法读取SPJ文件: ${error.message}`);
+            throw new Error(`无法读取SPJ文件: ${(error as { message: string }).message}`);
         }
 
         if (!spjContent.trim()) {
@@ -3241,11 +3314,11 @@ class SampleTester {
         }
 
         if (settings.testlibPath) {
-            const testlibPathInfo = await window.electronAPI.getPathInfo(settings.testlibPath);
+            const testlibPathInfo = await window.electronAPI.getPathInfo(settings.testlibPath as string) as { dirname: string };
             testlibIncludePath = testlibPathInfo.dirname;
             compilerArgs += ` -I"${testlibIncludePath}"`;
         } else {
-            const pathInfo = await window.electronAPI.getPathInfo(compilerPath);
+            const pathInfo = await window.electronAPI.getPathInfo(compilerPath as string) as { dirname: string };
             testlibIncludePath = await window.electronAPI.pathJoin(pathInfo.dirname, '..', 'include');
             compilerArgs += ` -I"${testlibIncludePath}"`;
         }
@@ -3287,7 +3360,7 @@ class SampleTester {
             compilerPath: compilerPath,
             compilerArgs,
             workingDirectory: spjPathInfo?.dirname || tempDir
-        });
+        }) as { success?: boolean; executablePath?: string | null; diagnostics?: unknown; stderr?: string; output?: string; error?: unknown };
 
             if (result.success) {
                 if (
@@ -3318,7 +3391,7 @@ class SampleTester {
         return result;
     }
 
-    async compileGraderFile(graderPath) {
+    async compileGraderFile(graderPath: string) {
         if (!graderPath) {
             throw new Error(window.i18n ? window.i18n.t('tester.graderPathEmpty') : 'grader.cpp 文件路径为空');
         }
@@ -3327,7 +3400,7 @@ class SampleTester {
         try {
             graderContent = await window.electronAPI.readFileContent(graderPath);
         } catch (error) {
-            throw new Error('无法读取 grader.cpp 文件: ' + error.message);
+            throw new Error('无法读取 grader.cpp 文件: ' + (error as { message: string }).message);
         }
 
         if (!graderContent.trim()) {
@@ -3345,10 +3418,10 @@ class SampleTester {
 
         if (this.globalSettings.useTestlib) {
             if (settings.testlibPath) {
-                const testlibPathInfo = await window.electronAPI.getPathInfo(settings.testlibPath);
+                const testlibPathInfo = await window.electronAPI.getPathInfo(settings.testlibPath as string) as { dirname: string };
                 testlibIncludePath = testlibPathInfo.dirname;
             } else {
-                const pathInfo = await window.electronAPI.getPathInfo(compilerPath);
+                const pathInfo = await window.electronAPI.getPathInfo(compilerPath as string) as { dirname: string };
                 testlibIncludePath = await window.electronAPI.pathJoin(pathInfo.dirname, '..', 'include');
             }
             compilerArgs += ' -I"' + testlibIncludePath + '"';
@@ -3394,7 +3467,7 @@ class SampleTester {
             compilerPath,
             compilerArgs,
             workingDirectory: graderPathInfo?.dirname || tempDir
-        });
+        }) as { success?: boolean; executablePath?: string | null; diagnostics?: unknown; stderr?: string; output?: string; error?: unknown };
 
         if (result.success) {
             if (
@@ -3425,10 +3498,10 @@ class SampleTester {
         return result;
     }
 
-    async judgeWithSpj(spjExecutablePath, inputData, actualOutput, expectedOutput) {
+    async judgeWithSpj(spjExecutablePath: string, inputData: string | null, actualOutput: string, expectedOutput: string): Promise<{ status: string; output: string }> {
         try {
             const suffix = `${Date.now()}_${++this.spjTempSequence}`;
-            const inputFile = await window.electronAPI.saveTempFile(`spj_input_${suffix}.txt`, inputData);
+            const inputFile = await window.electronAPI.saveTempFile(`spj_input_${suffix}.txt`, inputData as string);
             if (inputFile) this.spjTempFiles.add(inputFile);
             const actualFile = await window.electronAPI.saveTempFile(`spj_actual_${suffix}.txt`, actualOutput);
             if (actualFile) this.spjTempFiles.add(actualFile);
@@ -3446,7 +3519,7 @@ class SampleTester {
                     skipPreKill: true
                 };
 
-                const spjResult = await window.electronAPI.runProgram(spjParams);
+                const spjResult = (await window.electronAPI.runProgram(spjParams)) as { stdout?: string; stderr?: string; outputLimitExceeded?: boolean; timeout?: boolean; exitCode?: number };
                 const output = [spjResult.stdout, spjResult.stderr].filter(Boolean).join(spjResult.stdout && spjResult.stderr ? '\n' : '');
 
                 if (spjResult.outputLimitExceeded) {
@@ -3465,11 +3538,11 @@ class SampleTester {
             }
         } catch (error) {
             logError('SPJ判题失败:', error);
-            return { status: 'RE', output: `SPJ判题失败: ${error?.message || String(error)}` };
+            return { status: 'RE', output: `SPJ判题失败: ${(error as { message?: string } | null | undefined)?.message || String(error)}` };
         }
     }
 
-    async cleanupSpjTempFiles(files = null) {
+    async cleanupSpjTempFiles(files: string[] | null = null) {
         const targets = files || Array.from(this.spjTempFiles);
         await Promise.all(targets.map(async (file) => {
             try {
@@ -3479,11 +3552,11 @@ class SampleTester {
         }));
     }
 
-    showCompileOutputForResult(title, result) {
+    showCompileOutputForResult(title: string, result: { success?: boolean; output?: string; error?: unknown; stderr?: string; stdout?: string } | null | undefined) {
         const manager = window.compilerManager;
         if (!manager) return;
         if (typeof manager.showExternalCompileResult === 'function') {
-            manager.showExternalCompileResult(result, { title });
+            manager.showExternalCompileResult(result as { success?: boolean; stdout?: string; stderr?: string; errors?: unknown[]; warnings?: unknown[]; diagnostics?: unknown[] }, { title });
             return;
         }
 
@@ -3501,7 +3574,7 @@ class SampleTester {
             }
             if (result?.stdout) {
                 manager.appendOutput?.('标准输出:\n', 'info');
-                manager.appendOutput?.(`${result.stdout}\n`, 'info');
+                manager.appendOutput?.(`${result.stdout as string}\n`, 'info');
             }
         } catch (error) {
             logWarn('[样例测试器] 推送编译输出失败', error);
@@ -3543,14 +3616,14 @@ class SampleTester {
             globalFreopenOutputFile.value = this.globalSettings.freopenOutputFile || '';
         }
         if (globalTimeLimit) {
-            globalTimeLimit.value = this.sanitizeTimeLimit(this.globalSettings.defaultTimeLimit, 1000);
+            globalTimeLimit.value = String(this.sanitizeTimeLimit(this.globalSettings.defaultTimeLimit, 1000));
         }
         if (globalMemoryLimit) {
-            globalMemoryLimit.value = this.sanitizeMemoryLimit(this.globalSettings.defaultMemoryLimit, 0);
+            globalMemoryLimit.value = String(this.sanitizeMemoryLimit(this.globalSettings.defaultMemoryLimit, 0));
         }
     }
 
-    updateGlobalSetting(setting, value) {
+    updateGlobalSetting(setting: string, value: unknown) {
         logInfo('[样例测试器] 更新全局设置:', setting, '=', value);
         if (setting === 'freopenInputFile' || setting === 'freopenOutputFile') {
             this.globalSettings[setting] = this.normalizeFreopenFileName(value);
@@ -3576,10 +3649,11 @@ class SampleTester {
                 properties: ['openFile']
             });
 
-            if (!result.canceled && result.filePaths.length > 0) {
+            if (result && !result.canceled && result.filePaths && result.filePaths.length > 0) {
                 const spjPath = result.filePaths[0];
                 this.globalSettings.spjPath = spjPath;
-                document.getElementById('global-spj-path').value = spjPath;
+                const spjPathEl = document.getElementById('global-spj-path');
+                if (spjPathEl) spjPathEl.value = spjPath;
                 this.updateSpjFileDisplay(spjPath);
                 this.saveGlobalSettings();
             }
@@ -3590,7 +3664,8 @@ class SampleTester {
 
     clearGlobalSpjFile() {
         this.globalSettings.spjPath = '';
-        document.getElementById('global-spj-path').value = '';
+        const spjPathEl = document.getElementById('global-spj-path');
+        if (spjPathEl) spjPathEl.value = '';
         this.updateSpjFileDisplay('');
         this.saveGlobalSettings();
     }
@@ -3606,10 +3681,11 @@ class SampleTester {
                 properties: ['openFile']
             });
 
-            if (!result.canceled && result.filePaths.length > 0) {
+            if (result && !result.canceled && result.filePaths && result.filePaths.length > 0) {
                 const graderPath = result.filePaths[0];
                 this.globalSettings.graderPath = graderPath;
-                document.getElementById('global-grader-path').value = graderPath;
+                const graderPathEl = document.getElementById('global-grader-path');
+                if (graderPathEl) graderPathEl.value = graderPath;
                 this.updateGraderFileDisplay(graderPath);
                 this.saveGlobalSettings();
             }
@@ -3620,18 +3696,19 @@ class SampleTester {
 
     clearGlobalGraderFile() {
         this.globalSettings.graderPath = '';
-        document.getElementById('global-grader-path').value = '';
+        const graderPathEl = document.getElementById('global-grader-path');
+        if (graderPathEl) graderPathEl.value = '';
         this.updateGraderFileDisplay('');
         this.saveGlobalSettings();
     }
 
-    updateGraderFileDisplay(graderPath) {
+    updateGraderFileDisplay(graderPath: string | null | undefined) {
         const display = document.getElementById('grader-file-display');
         const fileName = document.getElementById('grader-file-name');
 
         if (!display || !fileName) return;
         if (graderPath) {
-            fileName.textContent = graderPath.split(/[\\\\\\/]/).pop();
+            fileName.textContent = graderPath.split(/[\\\\\\/]/).pop() as string;
             fileName.title = graderPath;
             display.style.display = 'flex';
         } else {
@@ -3639,16 +3716,16 @@ class SampleTester {
         }
     }
 
-    updateSpjFileDisplay(spjPath) {
+    updateSpjFileDisplay(spjPath: string | null | undefined) {
         const spjFileDisplay = document.getElementById('spj-file-display');
         const spjFileName = document.getElementById('spj-file-name');
 
-        if (spjPath) {
-            const fileName = spjPath.split(/[\\\/]/).pop();
+        if (spjPath && spjFileName && spjFileDisplay) {
+            const fileName = spjPath.split(/[\\\/]/).pop() || '';
             spjFileName.textContent = fileName;
             spjFileName.title = spjPath;
             spjFileDisplay.style.display = 'flex';
-        } else {
+        } else if (spjFileDisplay) {
             spjFileDisplay.style.display = 'none';
         }
     }
@@ -3659,7 +3736,7 @@ class SampleTester {
         }
     }
 
-    loadGlobalSettings(data) {
+    loadGlobalSettings(data: { globalSettings?: Record<string, unknown> } | null | undefined) {
         if (data && data.globalSettings) {
             this.globalSettings = { ...this.globalSettings, ...data.globalSettings };
         } else {

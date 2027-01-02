@@ -1,6 +1,35 @@
+interface FileItem {
+    path: string;
+    name: string;
+    type: string;
+    extension?: string;
+}
+
+interface ClipboardData {
+    files: FileItem[];
+    operation: 'copy' | 'cut';
+}
+
 class FileExplorer {
+    currentPath: string;
+    workspacePath: string;
+    files: FileItem[];
+    selectedFile: FileItem | null;
+    selectedFiles: Map<string, FileItem>;
+    hasWorkspace: boolean;
+    clipboard: ClipboardData | null;
+    expandedFolders: Set<string>;
+    _directoryReadRequests: Map<string, Promise<FileItem[]>>;
+    _treeItemsByPath: Map<string, HTMLElement>;
+    _draggingItems: Set<HTMLElement>;
+    _dragOverItem: HTMLElement | null;
+    _pendingDragOverTarget: HTMLElement | null;
+    _pendingDragOverRoot: boolean;
+    _dragHoverFrame: number | null;
+    isDragging: boolean;
     constructor() {
         this.currentPath = '';
+        this.workspacePath = '';
         this.files = [];
         this.selectedFile = null;
         this.selectedFiles = new Map();
@@ -24,7 +53,7 @@ class FileExplorer {
      * @param {string} name - The file or folder name to validate
      * @returns {Object} - { valid: boolean, error: string }
      */
-    validateFileName(name) {
+    validateFileName(name: unknown): { valid: boolean; error?: string | null } {
         if (!name || typeof name !== 'string') {
             return { valid: false, error: window.i18n ? window.i18n.t('fileExplorer.nameRequired') : '名称不能为空' };
         }
@@ -68,16 +97,16 @@ class FileExplorer {
             return { valid: false, error: window.i18n ? window.i18n.t('fileExplorer.nameEndDot') : '文件名不能以空格或句点结尾' };
         }
 
-        return { valid: true, error: null };
+        return { valid: true, error: null as string | null };
     }
 
-    hasFileExtension(fileName) {
+    hasFileExtension(fileName: unknown): boolean {
         const baseName = String(fileName || '').replace(/^.*[\\/]/, '');
         const lastDot = baseName.lastIndexOf('.');
         return lastDot > 0 && lastDot < baseName.length - 1;
     }
 
-    async confirmOperation(title, message) {
+    async confirmOperation(title: string, message: string): Promise<boolean> {
         try {
             if (window.dialogManager?.showConfirmDialog) {
                 const result = await window.dialogManager.showConfirmDialog(title, message);
@@ -89,8 +118,8 @@ class FileExplorer {
         return window.confirm?.(message) ?? true;
     }
 
-    showError(message) {
-        const text = typeof message === 'string' ? message : (message?.message ? String(message.message) : String(message));
+    showError(message: unknown) {
+        const text = typeof message === 'string' ? message : ((message as { message?: unknown })?.message ? String((message as { message?: unknown }).message) : String(message));
         try {
             if (window.dialogManager?.showError) {
                 window.dialogManager.showError(text);
@@ -116,7 +145,7 @@ class FileExplorer {
         } catch (error) {
             logWarn('refocusSelectedFile 定位选中项失败', error);
         }
-        const fileTree = document.querySelector('#file-tree');
+        const fileTree = document.querySelector('#file-tree') as HTMLElement | null;
         if (fileTree) {
             fileTree.setAttribute('tabindex', '0');
             fileTree.focus();
@@ -127,7 +156,7 @@ class FileExplorer {
         this.loadFiles();
     }
 
-    applyTheme(theme) {
+    applyTheme(theme: string) {
         logInfo('文件管理器应用主题:', theme);
 
         const fileTree = document.getElementById('file-tree');
@@ -144,7 +173,7 @@ class FileExplorer {
             item.setAttribute('data-theme', theme);
         });
 
-        const emptyState = document.querySelector('.empty-state');
+        const emptyState = document.querySelector('.empty-state') as HTMLElement | null;
         if (emptyState) {
             emptyState.classList.remove('theme-light', 'theme-dark');
             emptyState.classList.add(`theme-${theme}`);
@@ -170,13 +199,13 @@ class FileExplorer {
                 return;
             }
 
-            const isInCompileOutput = (node) => {
+            const isInCompileOutput = (node: unknown) => {
                 if (!node) return false;
-                if (node.closest) {
-                    return !!node.closest('.compile-output-window');
+                if ((node as { closest?: unknown }).closest) {
+                    return !!(node as { closest: (sel: string) => Element | null }).closest('.compile-output-window');
                 }
-                if (node.parentElement && node.parentElement.closest) {
-                    return !!node.parentElement.closest('.compile-output-window');
+                if ((node as { parentElement?: unknown }).parentElement && (node as { parentElement: { closest?: unknown } }).parentElement.closest) {
+                    return !!(node as { parentElement: { closest: (sel: string) => Element | null } }).parentElement.closest('.compile-output-window');
                 }
                 return false;
             };
@@ -189,14 +218,14 @@ class FileExplorer {
             if (selection && selection.toString?.()) {
                 const anchorNode = selection.anchorNode;
                 const focusNode = selection.focusNode;
-                const getElement = (node) => {
+                const getElement = (node: unknown) => {
                     if (!node) return null;
                     try {
-                        if (typeof Node !== 'undefined' && node.nodeType === Node.ELEMENT_NODE) {
+                        if (typeof Node !== 'undefined' && (node as { nodeType?: number }).nodeType === Node.ELEMENT_NODE) {
                             return node;
                         }
                     } catch (_) { }
-                    return node.parentElement || null;
+                    return (node as { parentElement?: unknown }).parentElement || null;
                 };
                 const anchorElement = getElement(anchorNode);
                 const focusElement = getElement(focusNode);
@@ -322,7 +351,7 @@ class FileExplorer {
 
 
 
-    findFileByPath(path) {
+    findFileByPath(path: string) {
         return this.files.find(file => file.path === path);
     }
 
@@ -339,8 +368,8 @@ class FileExplorer {
         const fileTree = document.querySelector('.file-tree');
         if (!fileTree) return;
         this._treeItemsByPath.clear();
-        this._clearDragState(fileTree);
-        this.setupFileTreeEvents(fileTree);
+        this._clearDragState(fileTree as HTMLElement);
+        this.setupFileTreeEvents(fileTree as HTMLElement);
 
         fileTree.innerHTML = `
             <div class="empty-state">
@@ -354,11 +383,11 @@ class FileExplorer {
         `;
 
         if (window.uiIcons && typeof window.uiIcons.hydrate === 'function') {
-            window.uiIcons.hydrate(fileTree);
+            window.uiIcons.hydrate(fileTree as HTMLElement);
         }
     }
 
-    _readDirectory(dirPath) {
+    _readDirectory(dirPath: string): Promise<FileItem[]> {
         if (!dirPath) return Promise.resolve([]);
         const existing = this._directoryReadRequests.get(dirPath);
         if (existing) return existing;
@@ -373,17 +402,17 @@ class FileExplorer {
                     window.electronIPC.ipcRenderer?.removeListener?.('directory-read', onRead);
                     window.electronIPC.ipcRenderer?.removeListener?.('directory-read-error', onError);
                 };
-                const onRead = (_event, returnedPath, files) => {
+                const onRead = (_event: unknown, returnedPath: unknown, files: unknown) => {
                     if (settled || returnedPath !== dirPath) return;
                     settled = true;
                     cleanup();
                     resolve(Array.isArray(files) ? files : []);
                 };
-                const onError = (_event, returnedPath, error) => {
+                const onError = (_event: unknown, returnedPath: unknown, error: unknown) => {
                     if (settled || returnedPath !== dirPath) return;
                     settled = true;
                     cleanup();
-                    reject(new Error(error || '读取目录失败'));
+                    reject(new Error((error as string) || '读取目录失败'));
                 };
                 window.electronIPC.on('directory-read', onRead);
                 window.electronIPC.on('directory-read-error', onError);
@@ -410,17 +439,16 @@ class FileExplorer {
         return tracked;
     }
 
-    loadWorkspaceFiles() {
+    async loadWorkspaceFiles(): Promise<void> {
         logInfo('加载工作区文件:', this.currentPath);
 
         if (!this.currentPath) {
-
             this.showEmptyState();
             return;
         }
 
         const requestedPath = this.currentPath;
-        return this._readDirectory(requestedPath)
+        await this._readDirectory(requestedPath)
             .then(files => {
                 if (!this.hasWorkspace || this.currentPath !== requestedPath) return;
                 this.files = files;
@@ -428,13 +456,13 @@ class FileExplorer {
             })
             .catch(error => {
                 if (this.currentPath === requestedPath) {
-                    logWarn('读取工作区文件失败:', error?.message || error);
+                    logWarn('读取工作区文件失败:', (error as { message?: string })?.message || error);
                 }
             });
     }
-    setWorkspace(path) {
-        this.currentPath = path;
-        this.workspacePath = path;
+    setWorkspace(path: string | null) {
+        this.currentPath = path as string;
+        this.workspacePath = path as string;
         this.hasWorkspace = !!path;
         this.clearSelection();
         logInfo('设置工作区:', path, '状态:', this.hasWorkspace);
@@ -447,7 +475,7 @@ class FileExplorer {
         // Report the workspace to the main process so external file opens don't
         // forcibly switch the workspace when one is already open.
         if (window.electronAPI && typeof window.electronAPI.reportWorkspacePath === 'function') {
-            window.electronAPI.reportWorkspacePath(path);
+            window.electronAPI.reportWorkspacePath(path as string);
         }
     }
 
@@ -480,7 +508,7 @@ class FileExplorer {
             return;
         }
 
-        this._clearDragState(fileTree);
+        this._clearDragState(fileTree as HTMLElement);
         fileTree.innerHTML = '';
         this._treeItemsByPath.clear();
         const fragment = document.createDocumentFragment();
@@ -489,7 +517,7 @@ class FileExplorer {
         });
         fileTree.appendChild(fragment);
 
-        this.setupFileTreeEvents(fileTree);
+        this.setupFileTreeEvents(fileTree as HTMLElement);
 
         this.applySelectionStyles();
 
@@ -501,7 +529,7 @@ class FileExplorer {
         } catch (e) { logWarn('恢复展开状态调度失败', e); }
     }
 
-    async expandFolderSilent(item, folder) {
+    async expandFolderSilent(item: HTMLElement | null, folder: { path?: string; name?: string; type?: string; children?: unknown[] }) {
         if (!item || !folder?.path) return;
         const arrow = item.querySelector('.tree-item-arrow');
         if (arrow) arrow.textContent = '▼';
@@ -517,7 +545,7 @@ class FileExplorer {
             if (!item.isConnected || !this.expandedFolders.has(folder.path)) return;
             this.insertChildItems(item, files, folder.path);
         } catch (error) {
-            logWarn('恢复展开目录失败:', folder.path, error?.message || error);
+            logWarn('恢复展开目录失败:', folder.path, (error as { message?: string })?.message || error);
         }
     }
 
@@ -540,7 +568,7 @@ class FileExplorer {
         }
     }
 
-    _queryItemByPath(path, root) {
+    _queryItemByPath(path: string, root: Element | Document | null) {
         try {
             if (!root || !path) return null;
             const cached = this._treeItemsByPath.get(path);
@@ -550,34 +578,34 @@ class FileExplorer {
                 if (isConnected && isInRoot) return cached;
                 this._treeItemsByPath.delete(path);
             }
-            const esc = (s) => { if (window.CSS?.escape) return CSS.escape(s); return s.replace(/["\\]/g, m => '\\' + m); };
+            const esc = (s: string) => { if (typeof window.CSS?.escape === 'function') return CSS.escape(s); return s.replace(/["\\]/g, m => '\\' + m); };
             const selector = `.tree-item[data-path="${esc(path)}"]`;
             const el = root.querySelector?.(selector);
             if (el) {
-                this._treeItemsByPath.set(path, el);
-                return el;
+                this._treeItemsByPath.set(path, el as HTMLElement);
+                return el as HTMLElement;
             }
-            const fallback = Array.from(root.querySelectorAll('.tree-item')).find(n => n.dataset.path === path) || null;
-            if (fallback) this._treeItemsByPath.set(path, fallback);
-            return fallback;
+            const fallback = Array.from(root.querySelectorAll('.tree-item')).find(n => n.dataset?.path === path) || null;
+            if (fallback) this._treeItemsByPath.set(path, fallback as HTMLElement);
+            return fallback as HTMLElement;
         } catch (_) { return null; }
     }
 
-    getSelectedFilesArray() {
+    getSelectedFilesArray(): FileItem[] {
         return Array.from(this.selectedFiles.values());
     }
 
-    getPrimarySelection() {
+    getPrimarySelection(): FileItem | null {
         const selected = this.getSelectedFilesArray();
         if (selected.length) return selected[selected.length - 1];
         return null;
     }
 
-    isFileSelected(path) {
+    isFileSelected(path: string): boolean {
         return !!(path && this.selectedFiles.has(path));
     }
 
-    getActionSelection(targetFile) {
+    getActionSelection(targetFile: FileItem | null): FileItem[] {
         const selected = this.getSelectedFilesArray();
         if (selected.length > 1 && targetFile && this.isFileSelected(targetFile.path)) {
             return selected;
@@ -600,7 +628,8 @@ class FileExplorer {
             const fileTree = document.querySelector('.file-tree');
             if (!fileTree) return;
             fileTree.querySelectorAll('.tree-item').forEach(item => {
-                const isSelected = selectedPaths.has(item.dataset?.path);
+                const itemPath = item.dataset?.path;
+                const isSelected = itemPath != null && selectedPaths.has(itemPath);
                 item.classList.toggle('selected', isSelected);
             });
         } catch (error) {
@@ -608,7 +637,7 @@ class FileExplorer {
         }
     }
 
-    async refreshFolder(path) {
+    async refreshFolder(path: string) {
         try {
             if (!path || !this.expandedFolders.has(path)) return;
             const fileTree = document.querySelector('.file-tree');
@@ -621,21 +650,21 @@ class FileExplorer {
         } catch (e) { logWarn('refreshFolder 失败', e); }
     }
 
-    setupFileTreeEvents(fileTree) {
+    setupFileTreeEvents(fileTree: HTMLElement) {
         if (!fileTree || fileTree.__oicppFileTreeEventsBound) return;
         fileTree.__oicppFileTreeEventsBound = true;
 
-        const getItem = (event) => {
+        const getItem = (event: MouseEvent) => {
             const item = event.target?.closest?.('.tree-item');
-            return item && fileTree.contains(item) ? item : null;
+            return item && fileTree.contains(item) ? item as HTMLElement : null;
         };
-        const activate = (event, doubleClick = false) => {
+        const activate = (event: MouseEvent, doubleClick = false) => {
             const item = getItem(event);
             if (!item) {
                 if (!doubleClick && event.target === fileTree) this.clearSelection();
                 return;
             }
-            const file = item.__oicppFile;
+            const file = item.__oicppFile as FileItem;
             if (!file) return;
             event.stopPropagation();
             if (doubleClick && (event.ctrlKey || event.metaKey)) return;
@@ -652,9 +681,9 @@ class FileExplorer {
         };
 
         fileTree.addEventListener('click', activate);
-        fileTree.addEventListener('dblclick', (event) => activate(event, true));
+        fileTree.addEventListener('dblclick', (event: MouseEvent) => activate(event, true));
 
-        fileTree.addEventListener('contextmenu', (event) => {
+        fileTree.addEventListener('contextmenu', (event: MouseEvent) => {
             const item = getItem(event);
             if (!item) {
                 if (event.target === fileTree) {
@@ -664,7 +693,7 @@ class FileExplorer {
                 }
                 return;
             }
-            const file = item.__oicppFile;
+            const file = item.__oicppFile as FileItem;
             if (!file) return;
             event.preventDefault();
             event.stopPropagation();
@@ -672,26 +701,26 @@ class FileExplorer {
             this.showContextMenu(event, file);
         });
 
-        fileTree.addEventListener('dragstart', (event) => {
+        fileTree.addEventListener('dragstart', (event: DragEvent) => {
             const item = getItem(event);
-            const file = item?.__oicppFile;
+            const file = item?.__oicppFile as FileItem | undefined;
             if (file) this.handleDragStart(event, file);
         });
 
         this.setupDragAndDrop(fileTree);
     }
 
-    createFileTreeItem(file, level = 0) {
+    createFileTreeItem(file: FileItem, level = 0): HTMLElement {
         const item = document.createElement('div');
         item.className = 'tree-item';
-        item.dataset.path = file.path;
+        Object.assign(item.dataset, { path: file.path });
         item.__oicppFile = file;
         this._treeItemsByPath.set(file.path, item);
         if (file.type === 'folder') {
-            item.dataset.type = 'folder';
+            Object.assign(item.dataset, { type: 'folder' });
         } else {
             const ext = (file.extension || '').toLowerCase();
-            item.dataset.type = ext ? ext.replace(/^\./, '') : 'file';
+            Object.assign(item.dataset, { type: ext ? ext.replace(/^\./, '') : 'file' });
         }
         item.style.paddingLeft = `${level * 16 + 8}px`;
 
@@ -727,7 +756,7 @@ class FileExplorer {
         return item;
     }
 
-    getFileIcon(file) {
+    getFileIcon(file: { type?: string; name?: string; extension?: string }) {
         if (file.type === 'folder') {
             return 'folder';
         }
@@ -762,30 +791,30 @@ class FileExplorer {
     }
 
 
-    async toggleFolder(item, folder) {
+    async toggleFolder(item: HTMLElement, folder: FileItem) {
         const arrow = item.querySelector('.tree-item-arrow');
         const isExpanded = this.expandedFolders.has(folder.path);
 
         if (isExpanded) {
-            arrow.textContent = '▶';
+            (arrow as HTMLElement).textContent = '▶';
             this.expandedFolders.delete(folder.path);
             this.removeChildItems(item, folder.path);
         } else {
-            arrow.textContent = '▼';
+            (arrow as HTMLElement).textContent = '▼';
             this.expandedFolders.add(folder.path);
             try {
                 const files = await this._readDirectory(folder.path);
                 if (!item.isConnected || !this.expandedFolders.has(folder.path)) return;
                 this.insertChildItems(item, files, folder.path);
             } catch (error) {
-                logWarn('展开目录失败:', folder.path, error?.message || error);
+                logWarn('展开目录失败:', folder.path, (error as { message?: string })?.message || error);
             }
         }
 
     }
-    removeChildItems(parentItem, parentPath) {
+    removeChildItems(parentItem: HTMLElement, parentPath: string) {
         let nextSibling = parentItem.nextElementSibling;
-        const toRemove = [];
+        const toRemove: Element[] = [];
 
         while (nextSibling) {
             const itemPath = nextSibling.dataset.path;
@@ -804,10 +833,10 @@ class FileExplorer {
         toRemove.forEach(item => item.remove());
     }
 
-    insertChildItems(parentItem, files, parentPath) {
+    insertChildItems(parentItem: HTMLElement, files: FileItem[], parentPath: string) {
         const currentLevel = this.getItemLevel(parentItem);
 
-        const existingChildren = [];
+        const existingChildren: Element[] = [];
         let nextSibling = parentItem.nextElementSibling;
         while (nextSibling) {
             const itemPath = nextSibling.dataset.path;
@@ -832,12 +861,12 @@ class FileExplorer {
         parentItem.parentNode?.insertBefore(fragment, parentItem.nextElementSibling);
     }
 
-    getItemLevel(item) {
+    getItemLevel(item: HTMLElement): number {
         const paddingLeft = parseInt(item.style.paddingLeft) || 8;
         return Math.floor((paddingLeft - 8) / 16);
     }
 
-    showContextMenu(event, file) {
+    showContextMenu(event: MouseEvent, file: { name?: string; path?: string; type?: string }) {
         this.hideContextMenu();
 
         const menu = document.createElement('div');
@@ -845,7 +874,7 @@ class FileExplorer {
         menu.style.position = 'fixed';
         menu.style.zIndex = '10000';
 
-        const menuItems = this.getContextMenuItems(file);
+        const menuItems = this.getContextMenuItems(file as FileItem);
         menuItems.forEach(menuItem => {
             const item = document.createElement('div');
             item.className = 'context-menu-item';
@@ -880,8 +909,8 @@ class FileExplorer {
         menu.style.left = left + 'px';
         menu.style.top = top + 'px';
 
-        const hideMenu = (e) => {
-            if (!menu.contains(e.target)) {
+        const hideMenu = (e: Event) => {
+            if (!menu.contains(e.target as Node | null)) {
                 this.hideContextMenu();
                 document.removeEventListener('click', hideMenu);
             }
@@ -892,8 +921,8 @@ class FileExplorer {
         }, 0);
     }
 
-    getContextMenuItems(file) {
-        const items = [];
+    getContextMenuItems(file: FileItem) {
+        const items: { label: string; action: () => void }[] = [];
 
         if (file.type === 'file') {
             items.push({ label: '打开', action: () => this.openFile(file) });
@@ -930,7 +959,7 @@ class FileExplorer {
         });
     }
 
-    showEmptyAreaContextMenu(event) {
+    showEmptyAreaContextMenu(event: MouseEvent) {
         if (!this.hasWorkspace) {
             return;
         }
@@ -984,8 +1013,8 @@ class FileExplorer {
         menu.style.left = left + 'px';
         menu.style.top = top + 'px';
 
-        const hideMenu = (e) => {
-            if (!menu.contains(e.target)) {
+        const hideMenu = (e: Event) => {
+            if (!menu.contains(e.target as Node | null)) {
                 this.hideContextMenu();
                 document.removeEventListener('click', hideMenu);
             }
@@ -997,7 +1026,7 @@ class FileExplorer {
     }
 
     getEmptyAreaContextMenuItems() {
-        const items = [];
+        const items: { label: string; action: () => void }[] = [];
 
         items.push({ label: '新建文件', action: () => this.createNewFile() });
 
@@ -1018,7 +1047,7 @@ class FileExplorer {
         return items;
     }
 
-    copyFile(fileOrFiles) {
+    copyFile(fileOrFiles: FileItem | FileItem[]) {
         const files = Array.isArray(fileOrFiles)
             ? fileOrFiles.filter(f => f?.path)
             : (fileOrFiles ? [fileOrFiles] : []);
@@ -1031,14 +1060,14 @@ class FileExplorer {
         logInfo('复制文件:', files.map(f => f.name));
     }
 
-    openInSystemExplorer(target) {
+    openInSystemExplorer(target: FileItem | string) {
         try {
-            if (!target || !target.path) {
+            if (!target || !(target as FileItem).path) {
                 logWarn('openInSystemExplorer: 无有效目标');
                 return;
             }
-            const isFolder = target.type === 'folder';
-            const path = target.path;
+            const isFolder = (target as FileItem).type === 'folder';
+            const path = (target as FileItem).path;
             if (isFolder) {
                 if (window.electronAPI?.openPath) {
                     window.electronAPI.openPath(path);
@@ -1080,7 +1109,7 @@ class FileExplorer {
         }
     }
 
-    cutFile(fileOrFiles) {
+    cutFile(fileOrFiles: FileItem | FileItem[]) {
         const files = Array.isArray(fileOrFiles)
             ? fileOrFiles.filter(f => f?.path)
             : (fileOrFiles ? [fileOrFiles] : []);
@@ -1095,7 +1124,7 @@ class FileExplorer {
 
 
 
-    getPasteTargetFolder() {
+    getPasteTargetFolder(): FileItem | null {
         const selected = this.getSelectedFilesArray();
         for (let i = selected.length - 1; i >= 0; i--) {
             if (selected[i]?.type === 'folder') {
@@ -1103,12 +1132,12 @@ class FileExplorer {
             }
         }
         if (this.currentPath) {
-            return { path: this.currentPath, type: 'folder' };
+            return { path: this.currentPath, name: '', type: 'folder' };
         }
         return null;
     }
 
-    pasteFile(targetFolder) {
+    pasteFile(targetFolder: FileItem | null = null) {
         if (!this.clipboard) {
             logWarn('尝试粘贴但剪贴板为空');
             return;
@@ -1135,8 +1164,8 @@ class FileExplorer {
 
         if (window.electronIPC) {
             this.clipboard.files.forEach(file => {
-                const operation = this.clipboard.operation;
-                const normPath = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
+                const operation = this.clipboard?.operation;
+                const normPath = (p: unknown): string => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
                 const srcNorm = normPath(file.path);
                 const tgtNorm = normPath(targetPath);
                 // 复制/移动到自身或其子目录会无限递归（目录会在遍历时把新建的目标也读进来）。
@@ -1146,7 +1175,7 @@ class FileExplorer {
                 }
                 window.electronIPC.send('paste-file', file.path, targetPath, operation);
 
-                const handleFilePasted = async (event, sourcePath, destPath, operation, error) => {
+                const handleFilePasted = async (event: unknown, sourcePath: unknown, destPath: unknown, operation: unknown, error: unknown) => {
                     if (sourcePath === file.path) {
                         if (error) {
                             logError(`${operation === 'copy' ? '复制' : '移动'}文件失败:`, file.name, error);
@@ -1157,18 +1186,18 @@ class FileExplorer {
                             if (operation === 'cut' && window.tabManager) {
                                 try {
                                     if (file.type === 'folder') {
-                                        window.tabManager.updateTabPathsUnderDirectory?.(sourcePath, destPath);
+                                        window.tabManager.updateTabPathsUnderDirectory?.(sourcePath as string, destPath as string);
                                     } else {
-                                        window.tabManager.updateTabPathBySource(sourcePath, destPath);
+                                        window.tabManager.updateTabPathBySource(sourcePath as string, destPath as string);
                                     }
                                 } catch (e) { logWarn('更新标签页路径失败:', e); }
                             }
 
                             if (operation === 'cut') {
                                 try {
-                                    const samplePanel = window.sidebarManager?.panels?.samples;
+                                    const samplePanel = window.sidebarManager?.panels?.samples as SampleTester | undefined;
                                     if (samplePanel && typeof samplePanel.handleFileRenamed === 'function') {
-                                        await samplePanel.handleFileRenamed(sourcePath, destPath);
+                                        await samplePanel.handleFileRenamed(sourcePath as string, destPath as string);
                                     }
                                 } catch (e) {
                                     logWarn('[文件管理器] 粘贴移动后同步样例配置失败:', e);
@@ -1192,7 +1221,7 @@ class FileExplorer {
         }
     }
 
-    async renameFile(file) {
+    async renameFile(file: FileItem) {
         try {
             const name = file?.name || '';
             let selectStart = 0;
@@ -1203,7 +1232,7 @@ class FileExplorer {
                     selectEnd = lastDot;
                 }
             }
-            const dm = window.dialogManager || (typeof dialogManager !== 'undefined' ? dialogManager : null);
+            const dm = window.dialogManager || (typeof dialogManager !== 'undefined' ? (dialogManager as NonNullable<typeof window.dialogManager>) : null);
             if (!dm || typeof dm.showInputDialog !== 'function') {
                 this.showError('对话框不可用，无法重命名');
                 return;
@@ -1227,7 +1256,7 @@ class FileExplorer {
                 if (window.electronIPC) {
                     window.electronIPC.send('rename-file', file.path, trimmedName);
 
-                    const handleRenameResult = (event, oldPath, newPath, error) => {
+                    const handleRenameResult = (event: unknown, oldPath: unknown, newPath: unknown, error: unknown) => {
                         if (oldPath === file.path) {
                             if (error) {
                                 logError('重命名文件失败:', error);
@@ -1238,19 +1267,19 @@ class FileExplorer {
 
                                 if (window.tabManager) {
                                     if (file.type === 'folder') {
-                                        window.tabManager.updateTabPathsUnderDirectory?.(oldPath, newPath);
+                                        window.tabManager.updateTabPathsUnderDirectory?.(oldPath as string, newPath as string);
                                     } else {
-                                        const sep = newPath.includes('\\') ? '\\' : '/';
-                                        const newTitle = newPath.substring(newPath.lastIndexOf(sep) + 1);
+                                        const sep = (newPath as string).includes('\\') ? '\\' : '/';
+                                        const newTitle = (newPath as string).substring((newPath as string).lastIndexOf(sep) + 1);
                                         // Keep the tab title, file path, and editor path in one update.
-                                        try { window.tabManager.updateTabPathBySource(oldPath, newPath, newTitle); } catch (_) { }
+                                        try { window.tabManager.updateTabPathBySource(oldPath as string, newPath as string, newTitle); } catch (_) { }
                                     }
                                 }
 
                                 try {
-                                    const samplePanel = window.sidebarManager?.panels?.samples;
+                                    const samplePanel = window.sidebarManager?.panels?.samples as SampleTester | undefined;
                                     if (samplePanel && typeof samplePanel.handleFileRenamed === 'function') {
-                                        samplePanel.handleFileRenamed(oldPath, newPath);
+                                        samplePanel.handleFileRenamed(oldPath as string, newPath as string);
                                     }
                                 } catch (e) {
                                     logWarn('[文件管理器] 同步样例配置失败:', e);
@@ -1270,14 +1299,14 @@ class FileExplorer {
         }
     }
 
-    handleDragStart(event, file) {
+    handleDragStart(event: DragEvent, file: FileItem) {
         const filesToDrag = this.getActionSelection(file);
         const dragData = {
             files: filesToDrag.length ? filesToDrag : [file],
             action: 'move'
         };
-        event.dataTransfer.setData('text/plain', JSON.stringify(dragData));
-        event.dataTransfer.effectAllowed = 'move';
+        (event.dataTransfer as DataTransfer).setData('text/plain', JSON.stringify(dragData));
+        (event.dataTransfer as DataTransfer).effectAllowed = 'move';
 
         dragData.files.forEach((f) => {
             const dragItem = this._queryItemByPath(f.path, document);
@@ -1297,7 +1326,7 @@ class FileExplorer {
         this._draggingItems.clear();
     }
 
-    _applyDragHover(fileTree) {
+    _applyDragHover(fileTree: HTMLElement) {
         const target = this._pendingDragOverTarget;
         const nextItem = target?.dataset?.type === 'folder' && fileTree.contains(target) ? target : null;
         if (this._dragOverItem !== nextItem) {
@@ -1308,20 +1337,20 @@ class FileExplorer {
         fileTree.classList.toggle('drag-over-root', this._pendingDragOverRoot && !nextItem);
     }
 
-    _scheduleDragHover(fileTree, targetItem) {
+    _scheduleDragHover(fileTree: HTMLElement, targetItem: HTMLElement | null) {
         this._pendingDragOverTarget = targetItem;
         this._pendingDragOverRoot = !targetItem;
         if (this._dragHoverFrame !== null) return;
         const requestFrame = typeof window.requestAnimationFrame === 'function'
             ? window.requestAnimationFrame.bind(window)
-            : (callback) => setTimeout(callback, 0);
+            : (callback: () => void) => setTimeout(callback, 0);
         this._dragHoverFrame = requestFrame(() => {
             this._dragHoverFrame = null;
             this._applyDragHover(fileTree);
-        });
+        }) as number;
     }
 
-    _clearDragIndicators(fileTree) {
+    _clearDragIndicators(fileTree: HTMLElement) {
         if (this._dragHoverFrame !== null) {
             if (typeof window.cancelAnimationFrame === 'function') {
                 window.cancelAnimationFrame(this._dragHoverFrame);
@@ -1337,24 +1366,24 @@ class FileExplorer {
         fileTree?.classList.remove('drag-over-root');
     }
 
-    _clearDragState(fileTree) {
+    _clearDragState(fileTree: HTMLElement) {
         this._clearDragIndicators(fileTree);
         this._clearDraggingItems();
         this.isDragging = false;
     }
-    setupDragAndDrop(fileTree) {
+    setupDragAndDrop(fileTree: HTMLElement) {
         if (!fileTree || fileTree.__oicppDragAndDropBound) return;
         fileTree.__oicppDragAndDropBound = true;
 
         fileTree.addEventListener('dragover', (e) => {
             e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
+            (e.dataTransfer as DataTransfer).dropEffect = 'move';
             const targetItem = e.target?.closest?.('.tree-item');
-            this._scheduleDragHover(fileTree, targetItem && fileTree.contains(targetItem) ? targetItem : null);
+            this._scheduleDragHover(fileTree, targetItem && fileTree.contains(targetItem) ? (targetItem as HTMLElement) : null);
         });
 
         fileTree.addEventListener('dragleave', (e) => {
-            if (!fileTree.contains(e.relatedTarget)) this._clearDragIndicators(fileTree);
+            if (!fileTree.contains(e.relatedTarget as Node | null)) this._clearDragIndicators(fileTree);
         });
 
         fileTree.addEventListener('drop', (e) => {
@@ -1372,8 +1401,8 @@ class FileExplorer {
             this._clearDraggingItems();
 
             try {
-                const dragData = JSON.parse(e.dataTransfer.getData('text/plain'));
-                const targetItem = e.target.closest('.tree-item');
+                const dragData = JSON.parse((e.dataTransfer as DataTransfer).getData('text/plain'));
+                const targetItem = (e.target as HTMLElement).closest('.tree-item');
 
                 let targetPath;
                 if (targetItem) {
@@ -1404,7 +1433,7 @@ class FileExplorer {
         });
     }
 
-    async moveFiles(files, targetPath) {
+    async moveFiles(files: FileItem[], targetPath: string) {
         logInfo('移动文件:', files.map(f => f.name), '到:', targetPath);
 
         if (!window.electronIPC) {
@@ -1413,7 +1442,7 @@ class FileExplorer {
         }
 
         try {
-            const norm = (p) => {
+            const norm = (p: unknown) => {
                 const normalized = String(p || '').replace(/\\/g, '/').replace(/\/+$/, '');
                 return navigator.platform?.toLowerCase().includes('win') ? normalized.toLowerCase() : normalized;
             };
@@ -1455,7 +1484,7 @@ class FileExplorer {
                 await new Promise((resolve, reject) => {
                     let resolved = false;
 
-                    const successHandler = async (event, oldPath, movedNewPath) => {
+                    const successHandler = async (event: unknown, oldPath: unknown, movedNewPath: unknown) => {
                         if (oldPath === file.path && movedNewPath === newPath && !resolved) {
                             resolved = true;
                             window.electronIPC.ipcRenderer.removeListener('file-moved', successHandler);
@@ -1463,30 +1492,30 @@ class FileExplorer {
                             logInfo(`文件移动成功: ${oldPath} -> ${movedNewPath}`);
                             try {
                                 if (file.type === 'folder') {
-                                    window.tabManager?.updateTabPathsUnderDirectory?.(oldPath, movedNewPath);
+                                    window.tabManager?.updateTabPathsUnderDirectory?.(oldPath as string, movedNewPath as string);
                                 } else {
-                                    window.tabManager?.updateTabPathBySource?.(oldPath, movedNewPath);
+                                    window.tabManager?.updateTabPathBySource?.(oldPath as string, movedNewPath as string);
                                 }
                             } catch (e) { logWarn('移动后更新标签页路径失败:', e); }
                             try {
-                                const samplePanel = window.sidebarManager?.panels?.samples;
+                                const samplePanel = window.sidebarManager?.panels?.samples as SampleTester | undefined;
                                 if (samplePanel && typeof samplePanel.handleFileRenamed === 'function') {
                                     await samplePanel.handleFileRenamed(oldPath, movedNewPath);
                                 }
                             } catch (e) {
                                 logWarn('[文件管理器] 拖拽移动后同步样例配置失败:', e);
                             }
-                            resolve();
+                            resolve(undefined);
                         }
                     };
 
-                    const errorHandler = (event, oldPath, error) => {
+                    const errorHandler = (event: unknown, oldPath: unknown, error: unknown) => {
                         if (oldPath === file.path && !resolved) {
                             resolved = true;
                             window.electronIPC.ipcRenderer.removeListener('file-moved', successHandler);
                             window.electronIPC.ipcRenderer.removeListener('file-move-error', errorHandler);
                             logError(`文件移动失败: ${oldPath}, 错误: ${error}`);
-                            reject(new Error(error));
+                            reject(new Error(error as string));
                         }
                     };
 
@@ -1502,11 +1531,11 @@ class FileExplorer {
 
         } catch (error) {
             logError('移动文件时出错:', error);
-            this.showError(`移动文件时出错: ${error?.message || error}`);
+            this.showError(`移动文件时出错: ${(error as { message?: string })?.message || error}`);
         }
     }
 
-    selectFile(file, options = {}) {
+    selectFile(file: FileItem, options: { toggle?: boolean; append?: boolean; focus?: boolean } = {}) {
         const { toggle = false, append = false, focus = true } = options;
         if (!file || !file.path) return;
 
@@ -1528,7 +1557,7 @@ class FileExplorer {
         this.selectedFile = this.getPrimarySelection();
 
         if (focus) {
-            const target = item || document.querySelector('#file-tree');
+            const target = (item || document.querySelector('#file-tree')) as HTMLElement | null;
             if (target) {
                 target.setAttribute('tabindex', '0');
                 target.focus();
@@ -1550,7 +1579,7 @@ class FileExplorer {
 
 
 
-    async openFile(file) {
+    async openFile(file: FileItem) {
         if (file.type === 'file') {
             logInfo('打开文件:', file.name);
 
@@ -1568,7 +1597,7 @@ class FileExplorer {
                 if (window.electronAPI && window.electronAPI.readFileContent) {
                     const content = await window.electronAPI.readFileContent(file.path);
                     if (window.tabManager) {
-                        window.tabManager.openFile(file.name, content, false, file.path);
+                        window.tabManager.openFile(file.name, content, false, { filePath: file.path });
                     }
                 } else {
                     logError('electronAPI不可用');
@@ -1576,12 +1605,12 @@ class FileExplorer {
                 }
             } catch (error) {
                 logError('读取文件失败:', error);
-                this.showError(`无法读取文件: ${error?.message || error}`);
+                this.showError(`无法读取文件: ${(error as { message?: string })?.message || error}`);
             }
         }
     }
 
-    async compareFiles(fileList) {
+    async compareFiles(fileList: unknown) {
         const files = Array.isArray(fileList) ? fileList.filter(f => f && f.type === 'file' && f.path) : [];
         if (files.length !== 2) {
             logWarn('compareFiles 需要正好两个文件');
@@ -1597,7 +1626,7 @@ class FileExplorer {
             await window.tabManager.openDiff(files);
         } catch (error) {
             logError('打开文件对比失败:', error);
-            this.showError(`无法对比文件: ${error?.message || error}`);
+            this.showError(`无法对比文件: ${(error as { message?: string })?.message || error}`);
         }
     }
 
@@ -1608,7 +1637,7 @@ class FileExplorer {
         }
 
         try {
-            let fileName;
+            let fileName: string | null;
             let attempts = 0;
             const maxAttempts = 10;
             let errorMessage = '';
@@ -1632,7 +1661,7 @@ class FileExplorer {
             let defaultName = await computeDefaultName();
 
             do {
-                fileName = await dialogManager.showNewFileDialog(errorMessage, defaultName);
+                fileName = await window.dialogManager.showNewFileDialog(errorMessage, defaultName) as string | null;
                 if (!fileName) {
                     return;
                 }
@@ -1640,7 +1669,7 @@ class FileExplorer {
                 // Validate the file name for illegal characters
                 const validation = this.validateFileName(fileName);
                 if (!validation.valid) {
-                    errorMessage = validation.error;
+                    errorMessage = validation.error || '';
                     logWarn('文件创建失败 - 非法名称:', fileName, '-', validation.error);
                     attempts++;
                     continue;
@@ -1690,7 +1719,7 @@ class FileExplorer {
                         if (window.electronAPI && window.electronAPI.getAllSettings) {
                             const settings = await window.electronAPI.getAllSettings();
                             if (settings && settings.cppTemplate) {
-                                defaultContent = settings.cppTemplate;
+                                defaultContent = String(settings.cppTemplate);
                             } else {
                                 defaultContent = '';
                             }
@@ -1707,24 +1736,27 @@ class FileExplorer {
 
                     window.electronIPC.send('create-file', filePath, defaultContent);
 
-                    const handleFileCreated = (event, createdPath, error) => {
-                        if (!handleFileCreated._handled && createdPath && createdPath.startsWith(this.currentPath + '/')) {
-                            handleFileCreated._handled = true;
-                            if (error) {
-                                logError('创建文件失败:', error);
-                                this.showError(`创建文件失败: ${error}`);
-                            } else {
-                                logInfo('文件创建成功:', createdPath);
-                                this.refresh();
+                    const handleFileCreated: { (event: unknown, createdPath: string, error: unknown): void; _handled: boolean } = Object.assign(
+                        (event: unknown, createdPath: string, error: unknown) => {
+                            if (!handleFileCreated._handled && createdPath && createdPath.startsWith(this.currentPath + '/')) {
+                                handleFileCreated._handled = true;
+                                if (error) {
+                                    logError('创建文件失败:', error);
+                                    this.showError(`创建文件失败: ${error}`);
+                                } else {
+                                    logInfo('文件创建成功:', createdPath);
+                                    this.refresh();
 
-                                if (window.tabManager) {
-                                    const createdName = createdPath.substring(createdPath.lastIndexOf('/') + 1).replace(/^.*\\/, '');
-                                    window.tabManager.openFile(createdName, defaultContent, false, createdPath);
+                                    if (window.tabManager) {
+                                        const createdName = createdPath.substring(createdPath.lastIndexOf('/') + 1).replace(/^.*\\/, '');
+                                        window.tabManager.openFile(createdName, defaultContent, false, { filePath: createdPath });
+                                    }
                                 }
+                                window.electronIPC.ipcRenderer.removeListener('file-created', handleFileCreated);
                             }
-                            window.electronIPC.ipcRenderer.removeListener('file-created', handleFileCreated);
-                        }
-                    };
+                        },
+                        { _handled: false }
+                    );
 
                     window.electronIPC.on('file-created', handleFileCreated);
                 } else {
@@ -1745,7 +1777,7 @@ class FileExplorer {
         }
 
         try {
-            const folderName = await dialogManager.showNewFolderDialog();
+            const folderName = await window.dialogManager.showNewFolderDialog();
             if (folderName) {
                 // Validate the folder name before sending to backend
                 const validation = this.validateFileName(folderName);
@@ -1759,8 +1791,8 @@ class FileExplorer {
                     const folderPath = this.currentPath + '/' + folderName;
                     window.electronIPC.send('create-folder', folderPath);
 
-                    const handleFolderCreated = (event, createdPath, error) => {
-                        if (createdPath && createdPath.startsWith(this.currentPath)) {
+                    const handleFolderCreated = (event: unknown, createdPath: unknown, error: unknown) => {
+                        if (createdPath && (createdPath as string).startsWith(this.currentPath)) {
                             if (error) {
                                 logError('创建文件夹失败:', error);
                                 this.showError(`创建文件夹失败: ${error}`);
@@ -1782,7 +1814,7 @@ class FileExplorer {
         }
     }
 
-    async createNewFileInFolder(folder) {
+    async createNewFileInFolder(folder: FileItem) {
         logInfo('在文件夹中创建新文件:', folder.name);
 
         try {
@@ -1800,7 +1832,7 @@ class FileExplorer {
             };
             const defaultName = await computeDefaultName();
 
-            let fileName = await dialogManager.showNewFileDialog('', defaultName);
+            let fileName = await window.dialogManager.showNewFileDialog('', defaultName);
             if (fileName) {
                 // Validate the file name before sending to backend
                 const validation = this.validateFileName(fileName);
@@ -1817,12 +1849,12 @@ class FileExplorer {
                 } catch (_) { }
                 let defaultContent = '';
                 try {
-                    const ext = fileName.substring(fileName.lastIndexOf('.')).toLowerCase();
+                    const ext = (fileName as string).substring((fileName as string).lastIndexOf('.')).toLowerCase();
                     if (['.cpp', '.cc', '.cxx', '.c', '.hpp', '.h'].includes(ext)) {
                         if (window.electronAPI && window.electronAPI.getAllSettings) {
                             const settings = await window.electronAPI.getAllSettings();
                             if (settings && settings.cppTemplate) {
-                                defaultContent = settings.cppTemplate;
+                                defaultContent = String(settings.cppTemplate);
                             }
                         }
                         if (!defaultContent) {
@@ -1835,7 +1867,7 @@ class FileExplorer {
                     const filePath = folder.path + '/' + fileName;
                     window.electronIPC.send('create-file', filePath, defaultContent);
 
-                    const handleFileCreated = (event, createdPath, error) => {
+                    const handleFileCreated = (event: unknown, createdPath: string, error: unknown) => {
                         if (createdPath === filePath) {
                             if (error) {
                                 logError('创建文件失败:', error);
@@ -1844,7 +1876,7 @@ class FileExplorer {
                                 logInfo('在文件夹', folder.name, '中创建文件:', fileName);
                                 this.refresh();
                                 if (window.tabManager) {
-                                    window.tabManager.openFile(fileName, defaultContent, false, createdPath);
+                                    window.tabManager.openFile(fileName as string, defaultContent, false, { filePath: createdPath });
                                 }
                             }
                             window.electronIPC.ipcRenderer.removeListener('file-created', handleFileCreated);
@@ -1861,11 +1893,11 @@ class FileExplorer {
         }
     }
 
-    async createNewFolderInFolder(parentFolder) {
+    async createNewFolderInFolder(parentFolder: FileItem) {
         logInfo('在文件夹中创建新文件夹:', parentFolder.name);
 
         try {
-            const folderName = await dialogManager.showNewFolderDialog();
+            const folderName = await window.dialogManager.showNewFolderDialog();
             if (folderName) {
                 // Validate the folder name before sending to backend
                 const validation = this.validateFileName(folderName);
@@ -1879,7 +1911,7 @@ class FileExplorer {
                     const folderPath = parentFolder.path + '/' + folderName;
                     window.electronIPC.send('create-folder', folderPath);
 
-                    const handleFolderCreated = (event, createdPath, error) => {
+                    const handleFolderCreated = (event: unknown, createdPath: unknown, error: unknown) => {
                         if (createdPath === folderPath) {
                             if (error) {
                                 logError('创建文件夹失败:', error);
@@ -1907,7 +1939,7 @@ class FileExplorer {
         this.loadFiles();
     }
 
-    async checkFileExists(filePath) {
+    async checkFileExists(filePath: string) {
         try {
             if (window.electronAPI && window.electronAPI.checkFileExists) {
                 return await window.electronAPI.checkFileExists(filePath);
@@ -1919,9 +1951,9 @@ class FileExplorer {
         }
     }
 
-    async deleteFiles(files) {
+    async deleteFiles(files: FileItem[]): Promise<void> {
         const validFiles = Array.isArray(files) ? files.filter(f => f?.path) : [];
-        const uniqueFiles = [];
+        const uniqueFiles: FileItem[] = [];
         const seen = new Set();
         for (const f of validFiles) {
             if (!seen.has(f.path)) {
@@ -1958,9 +1990,10 @@ class FileExplorer {
 
         this.refresh();
         setTimeout(() => this.refocusSelectedFile(), 50);
+        return;
     }
 
-    async deleteFile(file, options = {}) {
+    async deleteFile(file: FileItem, options: { skipConfirm?: boolean; skipRefresh?: boolean; suppressFocus?: boolean } = {}): Promise<void> {
         if (!file) {
             logWarn('deleteFile 调用时未提供有效文件');
             return;
@@ -1984,7 +2017,7 @@ class FileExplorer {
             return await new Promise((resolve) => {
                 window.electronIPC.send('delete-file', file.path);
 
-                const handleFileDeleted = async (event, deletedPath, error) => {
+                const handleFileDeleted = async (event: unknown, deletedPath: unknown, error: unknown) => {
                     if (deletedPath === file.path) {
                         if (error) {
                             logError('删除文件失败:', error);
@@ -1996,7 +2029,7 @@ class FileExplorer {
                                 this.selectedFile = this.getPrimarySelection();
                             }
 
-                            const samplePanel = window.sidebarManager?.panels?.samples;
+                            const samplePanel = window.sidebarManager?.panels?.samples as SampleTester | undefined;
                             if (samplePanel && typeof samplePanel.handleFileDeleted === 'function') {
                                 await samplePanel.handleFileDeleted(file.path);
                             }
@@ -2022,7 +2055,7 @@ class FileExplorer {
                             }
                         }
                         window.electronIPC.ipcRenderer.removeListener('file-deleted', handleFileDeleted);
-                        resolve();
+                        resolve(undefined);
                     }
                 };
 
@@ -2077,7 +2110,7 @@ class FileExplorer {
             }
             targetPath = result.filePaths[0];
         } else if (typeof window.prompt === 'function') {
-            targetPath = window.prompt('请输入要清空的目录路径:');
+            targetPath = window.prompt('请输入要清空的目录路径:') || '';
         }
 
         if (!targetPath || !String(targetPath).trim()) return;
@@ -2108,11 +2141,11 @@ class FileExplorer {
                 this.showError('批量删除功能需要在完整应用环境中运行');
             }
         } catch (error) {
-            this.showError(`批量删除失败: ${error?.message || error}`);
+            this.showError(`批量删除失败: ${(error as { message?: string })?.message || error}`);
         }
     }
 
-    _closeTabsUnderPath(dirPath) {
+    _closeTabsUnderPath(dirPath: unknown) {
         try {
             const tabManager = window.tabManager;
             if (!tabManager || typeof tabManager.getAllTabs !== 'function') return;
@@ -2132,7 +2165,7 @@ class FileExplorer {
                 }
             }
         } catch (error) {
-            logWarn('关闭被删除路径下的标签页失败:', error?.message || error);
+            logWarn('关闭被删除路径下的标签页失败:', (error as { message?: string })?.message || error);
         }
     }
 }

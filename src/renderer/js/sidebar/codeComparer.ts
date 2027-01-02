@@ -1,4 +1,91 @@
+interface CompareTaskConfig {
+    standardCodePath: string;
+    testCodePath: string;
+    generatorPath: string;
+    useTestlib: boolean;
+    spjPath: string;
+    freopenInputFile: string;
+    freopenOutputFile: string;
+    threadCount: number;
+    compareCount: number;
+    timeLimit: number;
+}
+
+interface CompareTaskState {
+    isRunning: boolean;
+    shouldStop: boolean;
+    starting?: boolean;
+    currentTest: number;
+    totalTests: number;
+    statusText: string;
+    mode: 'idle' | 'running' | 'error' | 'complete';
+    errorResult: CompareTaskError | null;
+    warningMessage: string | null;
+}
+
+interface CompareTaskError {
+    [key: string]: unknown;
+    errorType?: string;
+    compileType?: string;
+    errorMessage?: string;
+    testNumber?: number;
+    input?: string;
+    stdOutput?: string;
+    testOutput?: string;
+    usedSpj?: boolean;
+    generatorErrorType?: string;
+    inputExpanded?: boolean;
+    stdOutputExpanded?: boolean;
+    testOutputExpanded?: boolean;
+}
+
+interface CompareTask {
+    key: string;
+    config: CompareTaskConfig;
+    state: CompareTaskState;
+    compiledExecutables: {
+        stdExe: string | null;
+        testExe: string | null;
+        generatorExe: string | null;
+        spjExe: string | null;
+    } | null;
+}
+
+interface RunProgramResult {
+    output: string;
+    error: string;
+    timeout: boolean;
+    time: number;
+    exitCode: number;
+    outputLimitExceeded: boolean;
+    outputLimitBytes: number;
+    capturedOutputBytes: number;
+    observedOutputBytes: number;
+}
+
+interface CompileProgramsResult {
+    stdExe: string | null;
+    testExe: string | null;
+    generatorExe: string | null;
+    generatorRunTarget: { executablePath: string; args: string[]; workingDirectory: string } | string | null;
+    spjExe: string | null;
+}
+
+type CompileFileResult = NonNullable<Awaited<ReturnType<typeof window.electronAPI.compileFile>>>;
+type RunProgramResultValue = NonNullable<Awaited<ReturnType<typeof window.electronAPI.runProgram>>>;
+
 class CodeComparer {
+    activeTaskKey: string | null;
+    standardCodePath: string;
+    testCodePath: string;
+    generatorPath: string;
+    useTestlib: boolean;
+    spjPath: string;
+    freopenInputFile: string;
+    freopenOutputFile: string;
+    maxParallelThreads: number;
+    tasks: Map<string, CompareTask>;
+    eventsbound: boolean;
     constructor() {
         this.activeTaskKey = null;
         this.standardCodePath = '';
@@ -16,7 +103,7 @@ class CodeComparer {
         this.setupActiveFileListener();
     }
 
-    normalizeTaskKey(taskKey) {
+    normalizeTaskKey(taskKey: unknown) {
         if (!taskKey || typeof taskKey !== 'string') return '';
         const isWin = typeof window !== 'undefined' && window.process?.platform === 'win32';
         const normalized = String(taskKey).trim();
@@ -26,8 +113,9 @@ class CodeComparer {
 
     setupActiveFileListener() {
         try {
-            window.addEventListener('oicpp:active-file-changed', (e) => {
-                const filePath = e?.detail?.filePath;
+            window.addEventListener('oicpp:active-file-changed', (event: Event) => {
+                const detail = (event as CustomEvent<{ filePath?: string }>).detail;
+                const filePath = detail?.filePath;
                 if (!filePath || typeof filePath !== 'string') return;
                 if (!this.isSupportedCodeFile(filePath)) return;
                 this.setActiveTaskKey(filePath, { syncTestCodePath: true });
@@ -37,17 +125,17 @@ class CodeComparer {
         }
     }
 
-    isSupportedCodeFile(filePath) {
+    isSupportedCodeFile(filePath: unknown) {
         const lower = String(filePath || '').toLowerCase();
         return lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.cxx') || lower.endsWith('.c');
     }
 
-    isPythonGenerator(filePath) {
+    isPythonGenerator(filePath: unknown) {
         const lower = String(filePath || '').trim().toLowerCase();
         return lower.endsWith('.py');
     }
 
-    async promptMissingPythonInterpreter(task) {
+    async promptMissingPythonInterpreter(task: CompareTask) {
         this.showTaskCompileError(task, 'settings', window.i18n ? window.i18n.t('compare.setPythonFirst') : 'Please set the Python interpreter path first');
         try {
             await window.electronAPI?.openCompilerSettings?.();
@@ -56,7 +144,7 @@ class CodeComparer {
         }
     }
 
-    getOrCreateTask(taskKey) {
+    getOrCreateTask(taskKey: string) {
         const normalizedKey = this.normalizeTaskKey(taskKey);
         if (!normalizedKey) return null;
         let task = this.tasks.get(normalizedKey);
@@ -98,7 +186,7 @@ class CodeComparer {
         return this.getOrCreateTask(key);
     }
 
-    setActiveTaskKey(taskKey, options = {}) {
+    setActiveTaskKey(taskKey: unknown, options: { syncTestCodePath?: boolean } = {}) {
         if (!taskKey || typeof taskKey !== 'string') return;
         const normalizedKey = this.normalizeTaskKey(taskKey);
         if (!normalizedKey) return;
@@ -117,7 +205,7 @@ class CodeComparer {
         this.renderTask(task);
     }
 
-    applyTaskConfigToInstance(task) {
+    applyTaskConfigToInstance(task: CompareTask) {
         const cfg = task?.config;
         if (!cfg) return;
         this.standardCodePath = cfg.standardCodePath || '';
@@ -129,7 +217,7 @@ class CodeComparer {
         this.freopenOutputFile = cfg.freopenOutputFile || '';
     }
 
-    syncInstanceConfigToTask(task) {
+    syncInstanceConfigToTask(task: CompareTask) {
         if (!task?.config) return;
         task.config.standardCodePath = this.standardCodePath || '';
         task.config.testCodePath = this.testCodePath || task.key;
@@ -144,9 +232,9 @@ class CodeComparer {
         const compareCountEl = document.getElementById('compare-count');
         const timeLimitEl = document.getElementById('time-limit');
         const threadCountEl = document.getElementById('compare-threads');
-        const compareCount = parseInt(compareCountEl?.value);
-        const timeLimit = parseInt(timeLimitEl?.value);
-        const threadCount = parseInt(threadCountEl?.value);
+        const compareCount = parseInt(compareCountEl?.value as string);
+        const timeLimit = parseInt(timeLimitEl?.value as string);
+        const threadCount = parseInt(threadCountEl?.value as string);
         if (Number.isFinite(compareCount)) task.config.compareCount = Math.max(1, Math.min(compareCount, 100000));
         if (Number.isFinite(timeLimit)) task.config.timeLimit = timeLimit;
         if (Number.isFinite(threadCount)) {
@@ -156,7 +244,7 @@ class CodeComparer {
         }
     }
 
-    mergeTaskConfigIfEmpty(targetTask, sourceConfig) {
+    mergeTaskConfigIfEmpty(targetTask: CompareTask, sourceConfig: Partial<CompareTaskConfig>) {
         if (!targetTask?.config || !sourceConfig) return;
 
         const t = targetTask.config;
@@ -169,9 +257,18 @@ class CodeComparer {
 
         if (!t.useTestlib && s.useTestlib) t.useTestlib = !!s.useTestlib;
 
-        if (!Number.isFinite(t.compareCount) && Number.isFinite(s.compareCount)) t.compareCount = s.compareCount;
-        if (!Number.isFinite(t.timeLimit) && Number.isFinite(s.timeLimit)) t.timeLimit = s.timeLimit;
-        if (!Number.isFinite(t.threadCount) && Number.isFinite(s.threadCount)) t.threadCount = s.threadCount;
+        if (!Number.isFinite(t.compareCount)) {
+            const sc = s.compareCount;
+            if (typeof sc === 'number' && Number.isFinite(sc)) t.compareCount = sc;
+        }
+        if (!Number.isFinite(t.timeLimit)) {
+            const tl = s.timeLimit;
+            if (typeof tl === 'number' && Number.isFinite(tl)) t.timeLimit = tl;
+        }
+        if (!Number.isFinite(t.threadCount)) {
+            const tc = s.threadCount;
+            if (typeof tc === 'number' && Number.isFinite(tc)) t.threadCount = tc;
+        }
 
         t.testCodePath = targetTask.key;
     }
@@ -203,14 +300,16 @@ class CodeComparer {
                 const noCompilerMessage = document.getElementById('no-compiler-message');
                 const compareFileSection = document.getElementById('compare-file-section');
 
-                if (hasCompiler) {
-                    noCompilerMessage.style.display = 'none';
-                    // 不要写死 display:block：.compare-file-section 在 CSS 里是 flex 列布局，
-                    // 内联的 block 会覆盖它并让 gap 失效，导致各区块紧紧贴在一起。
-                    compareFileSection.style.display = '';
-                } else {
-                    noCompilerMessage.style.display = 'flex';
-                    compareFileSection.style.display = 'none';
+                if (noCompilerMessage && compareFileSection) {
+                    if (hasCompiler) {
+                        noCompilerMessage.style.display = 'none';
+                        // 不要写死 display:block：.compare-file-section 在 CSS 里是 flex 列布局，
+                        // 内联的 block 会覆盖它并让 gap 失效，导致各区块紧紧贴在一起。
+                        compareFileSection.style.display = '';
+                    } else {
+                        noCompilerMessage.style.display = 'flex';
+                        compareFileSection.style.display = 'none';
+                    }
                 }
             }
         } catch (error) {
@@ -290,7 +389,7 @@ class CodeComparer {
 
         if (useTestlibCheckbox) {
             useTestlibCheckbox.addEventListener('change', (e) => {
-                this.useTestlib = e.target.checked;
+                this.useTestlib = (e.target as HTMLInputElement).checked;
                 const task = this.getActiveTask();
                 if (task) {
                     task.config.useTestlib = !!this.useTestlib;
@@ -326,9 +425,10 @@ class CodeComparer {
         }
 
         if (freopenInputInput) {
-            freopenInputInput.addEventListener('change', (e) => {
-                const normalized = this.normalizeFreopenFileName(e.target.value);
-                e.target.value = normalized;
+            freopenInputInput.addEventListener('change', (event: Event) => {
+                const target = event.target as HTMLInputElement;
+                const normalized = this.normalizeFreopenFileName(target.value);
+                target.value = normalized;
                 this.freopenInputFile = normalized;
                 const task = this.getActiveTask();
                 if (!task) return;
@@ -337,9 +437,10 @@ class CodeComparer {
         }
 
         if (freopenOutputInput) {
-            freopenOutputInput.addEventListener('change', (e) => {
-                const normalized = this.normalizeFreopenFileName(e.target.value);
-                e.target.value = normalized;
+            freopenOutputInput.addEventListener('change', (event: Event) => {
+                const target = event.target as HTMLInputElement;
+                const normalized = this.normalizeFreopenFileName(target.value);
+                target.value = normalized;
                 this.freopenOutputFile = normalized;
                 const task = this.getActiveTask();
                 if (!task) return;
@@ -359,8 +460,8 @@ class CodeComparer {
                 properties: ['openFile']
             });
 
-            if (!result.canceled && result.filePaths.length > 0) {
-                this.standardCodePath = result.filePaths[0];
+            if (!(result as { canceled?: boolean; filePaths?: string[] }).canceled && (result as { filePaths: string[] }).filePaths.length > 0) {
+                this.standardCodePath = (result as { filePaths: string[] }).filePaths[0];
                 this.updateFilePath('std-code-path', this.standardCodePath);
 
                 const task = this.getActiveTask();
@@ -389,8 +490,8 @@ class CodeComparer {
                 properties: ['openFile']
             });
 
-            if (!result.canceled && result.filePaths.length > 0) {
-                this.testCodePath = result.filePaths[0];
+            if (!(result as { canceled?: boolean; filePaths?: string[] }).canceled && (result as { filePaths: string[] }).filePaths.length > 0) {
+                this.testCodePath = (result as { filePaths: string[] }).filePaths[0];
                 this.updateFilePath('test-code-path', this.testCodePath);
 
                 const prevConfig = prevTask?.config ? { ...prevTask.config } : {
@@ -400,15 +501,14 @@ class CodeComparer {
                     spjPath: this.spjPath,
                     freopenInputFile: this.freopenInputFile,
                     freopenOutputFile: this.freopenOutputFile,
-                    compareCount: parseInt(document.getElementById('compare-count')?.value) || 100,
-                    timeLimit: parseInt(document.getElementById('time-limit')?.value) || 1000
+                    compareCount: parseInt(document.getElementById('compare-count')?.value as string) || 100,
+                    timeLimit: parseInt(document.getElementById('time-limit')?.value as string) || 1000
                 };
 
                 this.setActiveTaskKey(this.testCodePath, { syncTestCodePath: true });
                 const newTask = this.getActiveTask();
-                this.mergeTaskConfigIfEmpty(newTask, prevConfig);
-
                 if (newTask) {
+                    this.mergeTaskConfigIfEmpty(newTask, prevConfig);
                     this.applyTaskConfigToInstance(newTask);
                     this.renderTask(newTask);
                 }
@@ -429,8 +529,8 @@ class CodeComparer {
                 properties: ['openFile']
             });
 
-            if (!result.canceled && result.filePaths.length > 0) {
-                this.generatorPath = result.filePaths[0];
+            if (!(result as { canceled?: boolean; filePaths?: string[] }).canceled && (result as { filePaths: string[] }).filePaths.length > 0) {
+                this.generatorPath = (result as { filePaths: string[] }).filePaths[0];
                 this.updateFilePath('generator-path', this.generatorPath);
 
                 const task = this.getActiveTask();
@@ -454,8 +554,8 @@ class CodeComparer {
                 properties: ['openFile']
             });
 
-            if (!result.canceled && result.filePaths.length > 0) {
-                this.spjPath = result.filePaths[0];
+            if (!(result as { canceled?: boolean; filePaths?: string[] }).canceled && (result as { filePaths: string[] }).filePaths.length > 0) {
+                this.spjPath = (result as { filePaths: string[] }).filePaths[0];
                 const spjPathInput = document.getElementById('compare-spj-path');
                 if (spjPathInput) {
                     spjPathInput.value = this.spjPath;
@@ -471,7 +571,7 @@ class CodeComparer {
         }
     }
 
-    updateFilePath(elementId, filePath) {
+    updateFilePath(elementId: string, filePath: unknown) {
         const element = document.getElementById(elementId);
         if (element) {
             const value = (filePath && String(filePath).trim()) ? String(filePath) : (window.i18n ? window.i18n.t('compare.noFileSelected') : 'No file selected');
@@ -484,7 +584,7 @@ class CodeComparer {
         }
     }
 
-    renderTask(task) {
+    renderTask(task: CompareTask) {
         if (!task) return;
 
         this.updateFilePath('std-code-path', task.config.standardCodePath || '');
@@ -529,7 +629,7 @@ class CodeComparer {
         } else if (task.state.mode === 'error') {
             this.showError(task.state.errorResult);
         } else if (task.state.mode === 'complete') {
-            this.showComplete(task.state.totalTests, task.state.warningMessage);
+            this.showComplete(task.state.totalTests as number, task.state.warningMessage as string | null);
         } else {
             this.hideStatus();
             this.hideError();
@@ -540,7 +640,7 @@ class CodeComparer {
     async startComparison() {
         if (!this.testCodePath) {
             const task = this.getActiveTask();
-            this.showTaskCompileError(task, 'general', window.i18n ? window.i18n.t('compare.selectTestCodeFirst') : 'Please select the code to compare first');
+            this.showTaskCompileError(task as CompareTask, 'general', window.i18n ? window.i18n.t('compare.selectTestCodeFirst') : 'Please select the code to compare first');
             return;
         }
 
@@ -590,13 +690,13 @@ class CodeComparer {
             return;
         }
 
-        let compareCount = parseInt(document.getElementById('compare-count').value) || task.config.compareCount || 100;
+        let compareCount = parseInt((document.getElementById('compare-count') as HTMLInputElement).value) || task.config.compareCount || 100;
         compareCount = Math.max(1, Math.min(compareCount, 100000));
-        const timeLimit = parseInt(document.getElementById('time-limit').value);
+        const timeLimit = parseInt((document.getElementById('time-limit') as HTMLInputElement).value);
         const effectiveTimeLimit = Number.isFinite(timeLimit) ? timeLimit : (task.config.timeLimit || 1000);
         const { cpuThreads, maxParallel } = await this.getMaxParallelThreads();
         this.maxParallelThreads = maxParallel;
-        const requestedThreadsRaw = parseInt(document.getElementById('compare-threads')?.value);
+        const requestedThreadsRaw = parseInt(document.getElementById('compare-threads')?.value as string);
         const requestedThreads = Number.isFinite(requestedThreadsRaw) ? Math.max(1, requestedThreadsRaw) : 1;
 
         task.config.compareCount = compareCount;
@@ -630,7 +730,7 @@ class CodeComparer {
         }
     }
 
-    async runTask(task, effectiveTimeLimit, workerCount, maxParallel) {
+    async runTask(task: CompareTask, effectiveTimeLimit: number, workerCount: number, maxParallel: number) {
         try {
             logInfo(`开始对拍！计划执行 ${task.state.totalTests} 组测试，时间限制 ${task.config.timeLimit}ms`);
 
@@ -653,19 +753,19 @@ class CodeComparer {
         }
     }
 
-    async compilePrograms(task) {
-        const createdExes = [];
+    async compilePrograms(task: CompareTask): Promise<CompileProgramsResult | null> {
+        const createdExes: Array<string | null> = [];
         const cleanupCreated = async () => {
             if (createdExes.length === 0) return;
             for (const exe of createdExes) {
                 if (!exe) continue;
-                try { await window.electronAPI.deleteTempFile(exe); } catch (_) { }
+                try { await window.electronAPI.deleteTempFile(exe as string); } catch (_) { }
             }
             createdExes.length = 0;
         };
         try {
             const settings = await window.electronAPI.getAllSettings();
-            const compilerPath = settings.compilerPath;
+            const compilerPath = settings.compilerPath as string;
             let compilerArgs = settings.compilerArgs || '-std=c++14 -O2';
 
             if (task.config.useTestlib) {
@@ -684,8 +784,8 @@ class CodeComparer {
             const exeSuffix = isWin ? '.exe' : '';
             const stdExe = await window.electronAPI.pathJoin(tempDir, `std_${timestamp}${exeSuffix}`);
             const testExe = await window.electronAPI.pathJoin(tempDir, `test_${timestamp}${exeSuffix}`);
-            let generatorExe = null;
-            let generatorRunTarget = null;
+            let generatorExe: string | null = null;
+            let generatorRunTarget: { executablePath: string; args: string[]; workingDirectory: string } | string | null = null;
 
             this.updateTaskStatus(task, window.i18n ? window.i18n.t('compare.compileStd') : 'Compiling standard program...');
             const stdResult = await window.electronAPI.compileFile({
@@ -694,7 +794,7 @@ class CodeComparer {
                 compilerPath: compilerPath,
                 compilerArgs: compilerArgs,
                 workingDirectory: await window.electronAPI.pathDirname(task.config.standardCodePath)
-            });
+            }) as CompileFileResult;
             createdExes.push(stdExe);
 
             if (!stdResult.success) {
@@ -710,7 +810,7 @@ class CodeComparer {
                 compilerPath: compilerPath,
                 compilerArgs: compilerArgs,
                 workingDirectory: await window.electronAPI.pathDirname(task.config.testCodePath)
-            });
+            }) as CompileFileResult;
             createdExes.push(testExe);
 
             if (!testResult.success) {
@@ -752,7 +852,7 @@ class CodeComparer {
                     compilerPath: compilerPath,
                     compilerArgs: compilerArgs,
                     workingDirectory: await window.electronAPI.pathDirname(task.config.generatorPath)
-                });
+                }) as CompileFileResult;
                 createdExes.push(generatorExe);
 
                 if (!generatorResult.success) {
@@ -763,7 +863,7 @@ class CodeComparer {
                 generatorRunTarget = generatorExe;
             }
 
-            let spjExe = null;
+            let spjExe: string | null = null;
 
             if (task.config.useTestlib && task.config.spjPath) {
                 this.updateTaskStatus(task, window.i18n ? window.i18n.t('compare.compileSpj') : 'Compiling Special Judge...');
@@ -773,15 +873,14 @@ class CodeComparer {
 
 
                 if (settings.testlibPath) {
-                    const testlibPathInfo = await window.electronAPI.getPathInfo(settings.testlibPath);
+                    const testlibPathInfo = await window.electronAPI.getPathInfo(settings.testlibPath as string) as { dirname?: string };
                     const testlibIncludePath = testlibPathInfo.dirname;
                     spjCompilerArgs += ` -I"${testlibIncludePath}"`;
                 } else {
-                    const pathInfo = await window.electronAPI.getPathInfo(compilerPath);
-                    const testlibIncludePath = await window.electronAPI.pathJoin(pathInfo.dirname, '..', 'include');
+                    const pathInfo = await window.electronAPI.getPathInfo(compilerPath) as { dirname?: string };
+                    const testlibIncludePath = await window.electronAPI.pathJoin(pathInfo.dirname as string, '..', 'include');
                     spjCompilerArgs += ` -I"${testlibIncludePath}"`;
                 }
-
 
 
                 const spjResult = await window.electronAPI.compileFile({
@@ -790,7 +889,7 @@ class CodeComparer {
                     compilerPath: compilerPath,
                     compilerArgs: spjCompilerArgs,
                     workingDirectory: await window.electronAPI.pathDirname(task.config.spjPath)
-                });
+                }) as CompileFileResult;
                 createdExes.push(spjExe);
 
                 if (!spjResult.success) {
@@ -818,18 +917,19 @@ class CodeComparer {
         } catch (error) {
             await cleanupCreated();
             logError('编译程序失败:', error);
-            this.showTaskCompileError(task, 'general', (window.i18n ? window.i18n.t('compare.compileError') : 'Compilation failed') + ': ' + error.message);
+            this.showTaskCompileError(task, 'general', (window.i18n ? window.i18n.t('compare.compileError') : 'Compilation failed') + ': ' + (error as Error).message);
             return null;
         }
     }
 
-    async runComparison(task, programs, timeLimit, workerCountFromConfig = 1, maxParallelFromStart = 1) {
-        const { stdExe, testExe, generatorExe, generatorRunTarget, spjExe } = programs;
+    async runComparison(task: CompareTask, programs: CompileProgramsResult, timeLimit: number, workerCountFromConfig = 1, maxParallelFromStart = 1) {
         let failedGenerations = 0;
 
         const maxParallel = Math.max(1, maxParallelFromStart || 1);
         const workerCount = Math.max(1, Math.min(workerCountFromConfig || 1, maxParallel, task.state.totalTests));
         const totalTests = task.state.totalTests;
+
+        const { stdExe, testExe, generatorExe, generatorRunTarget, spjExe } = programs;
 
         let nextIndex = 1;
         let completed = 0;
@@ -848,7 +948,7 @@ class CodeComparer {
                 }
 
                 try {
-                    const generation = await this.generateTestData(generatorRunTarget || generatorExe, 0);
+                    const generation = await this.generateTestData((generatorRunTarget || generatorExe) as string | { executablePath: string; args: string[]; workingDirectory: string }, 0);
                     if (!generation || generation.success !== true) {
                         const generatorMessage = generation?.message || (window.i18n ? window.i18n.t('compare.genRunError') : 'Failed to run data generator');
                         const generatedOutput = generation?.result?.output || '';
@@ -871,14 +971,14 @@ class CodeComparer {
                         return;
                     }
 
-                    const inputData = generation.input;
+                    const inputData = generation.input as string;
 
                     const stdFreopenContext = await this.prepareFreopenContext(task, 'std', i, inputData);
                     let stdOutput;
                     try {
                         const stdRunOptions = stdFreopenContext.workingDirectory
-                            ? { executablePath: stdExe, workingDirectory: stdFreopenContext.workingDirectory }
-                            : stdExe;
+                            ? { executablePath: stdExe as string, workingDirectory: stdFreopenContext.workingDirectory }
+                            : stdExe as string;
                         stdOutput = await this.runProgram(stdRunOptions, stdFreopenContext.runInput, 0);
                         stdOutput.output = await this.resolveProgramOutput(stdOutput.output, stdFreopenContext);
                     } finally {
@@ -922,8 +1022,8 @@ class CodeComparer {
                     let testOutput;
                     try {
                         const testRunOptions = testFreopenContext.workingDirectory
-                            ? { executablePath: testExe, workingDirectory: testFreopenContext.workingDirectory }
-                            : testExe;
+                            ? { executablePath: testExe as string, workingDirectory: testFreopenContext.workingDirectory }
+                            : testExe as string;
                         testOutput = await this.runProgram(testRunOptions, testFreopenContext.runInput, timeLimit);
                         testOutput.output = await this.resolveProgramOutput(testOutput.output, testFreopenContext);
                     } finally {
@@ -992,7 +1092,7 @@ class CodeComparer {
                                 input: inputData,
                                 stdOutput: stdOutput.output,
                                 testOutput: testOutput.output,
-                                usedSpj: false
+                                                                usedSpj: false
                             };
                             task.state.mode = 'error';
                             errorOccurred = true;
@@ -1042,14 +1142,14 @@ class CodeComparer {
         }
     }
 
-    renderIfActive(task) {
+    renderIfActive(task: CompareTask) {
         if (!task) return;
         if (this.activeTaskKey === task.key) {
             this.renderTask(task);
         }
     }
 
-    async generateTestData(generatorProgram, timeLimit) {
+    async generateTestData(generatorProgram: string | { executablePath: string; args: string[]; workingDirectory: string }, timeLimit: number) {
         try {
             const result = await this.runProgram(generatorProgram, '', timeLimit);
 
@@ -1104,17 +1204,17 @@ class CodeComparer {
             return {
                 success: false,
                 type: 'exception',
-                message: error?.message || '生成测试数据失败',
+                message: (error as { message?: string } | null | undefined)?.message || '生成测试数据失败',
                 result: null
             };
         }
     }
 
-    async runProgram(executablePath, input, timeLimit) {
+    async runProgram(executablePath: string | { executablePath: string; workingDirectory?: string }, input: string, timeLimit: number) {
         const execOptions = typeof executablePath === 'object'
             ? { ...executablePath, skipPreKill: true }
             : { executablePath, skipPreKill: true };
-        const result = await window.electronAPI.runProgram(execOptions, input, timeLimit);
+        const result = await window.electronAPI.runProgram(execOptions, input, timeLimit) as { output?: string; outputLimitExceeded?: boolean; outputLimitBytes?: number; timeout?: boolean; time?: number; exitCode?: number; capturedOutputBytes?: number; observedOutputBytes?: number; stderr?: string };
         // 不能 trim：生成器输出的前导空白属于测试数据，程序输出的前导空白也会影响判题。
         const rawOutput = result.output || '';
         const trimmedOutput = rawOutput.trim();
@@ -1140,18 +1240,18 @@ class CodeComparer {
         };
     }
 
-    normalizeFreopenFileName(value) {
+    normalizeFreopenFileName(value: unknown): string {
         const raw = String(value || '').trim();
         if (!raw) return '';
         return raw.replace(/[\\/]/g, '').replace(/[<>:"|?*]/g, '').trim();
     }
 
-    buildFreopenTaskDirName(taskKey) {
+    buildFreopenTaskDirName(taskKey: unknown): string {
         const normalized = String(taskKey || 'task').replace(/[\\/]/g, '_');
         return normalized.replace(/[<>:"|?*]/g, '_').slice(0, 120);
     }
 
-    async prepareFreopenContext(task, role, caseIndex, inputData) {
+    async prepareFreopenContext(task: CompareTask, role: string, caseIndex: number, inputData: string) {
         const inputFileName = this.normalizeFreopenFileName(task?.config?.freopenInputFile || '');
         const outputFileName = this.normalizeFreopenFileName(task?.config?.freopenOutputFile || '');
 
@@ -1173,8 +1273,8 @@ class CodeComparer {
         await window.electronAPI.ensureDir(baseDir);
         await window.electronAPI.ensureDir(runDir);
 
-        const cleanupFiles = [];
-        let outputFilePath = null;
+        const cleanupFiles: string[] = [];
+        let outputFilePath: string | null = null;
 
         if (inputFileName) {
             const inputFilePath = await window.electronAPI.pathJoin(runDir, inputFileName);
@@ -1195,19 +1295,19 @@ class CodeComparer {
         };
     }
 
-    async cleanupFreopenContext(context) {
+    async cleanupFreopenContext(context: { cleanupFiles?: unknown[]; [key: string]: unknown } | null | undefined) {
         if (!context || !Array.isArray(context.cleanupFiles)) return;
-        for (const filePath of context.cleanupFiles) {
+        for (const filePath of context.cleanupFiles as Array<string | null | undefined>) {
             try {
-                const exists = await window.electronAPI.checkFileExists(filePath);
+                const exists = await window.electronAPI.checkFileExists(filePath as string);
                 if (exists) {
-                    await window.electronAPI.deleteFile(filePath);
+                    await window.electronAPI.deleteFile(filePath as string);
                 }
             } catch (_) { }
         }
     }
 
-    async resolveProgramOutput(stdoutOutput, freopenContext) {
+    async resolveProgramOutput(stdoutOutput: string, freopenContext: { runInput: string; workingDirectory: string | null; outputFilePath: string | null; cleanupFiles: string[] }) {
         if (!freopenContext?.outputFilePath) {
             return stdoutOutput || '';
         }
@@ -1224,8 +1324,8 @@ class CodeComparer {
         }
     }
 
-    compareOutputs(output1, output2) {
-        const normalize = (str) => {
+    compareOutputs(output1: string, output2: string) {
+        const normalize = (str: string) => {
             return str.split('\n')
                 .map(line => line.trimEnd())
                 .join('\n')
@@ -1238,7 +1338,7 @@ class CodeComparer {
         return normalized1 === normalized2;
     }
 
-    async judgeWithSpj(spjExecutablePath, inputData, actualOutput, expectedOutput, timeLimit) {
+    async judgeWithSpj(spjExecutablePath: string, inputData: string, actualOutput: string, expectedOutput: string, timeLimit: number) {
         try {
             const timestamp = Date.now();
             const inputFile = await window.electronAPI.saveTempFile(`spj_input_${timestamp}.txt`, inputData);
@@ -1255,8 +1355,7 @@ class CodeComparer {
                     skipPreKill: true
                 };
 
-                const spjResult = await window.electronAPI.runProgram(spjParams);
-
+                const spjResult = await window.electronAPI.runProgram(spjParams) as { outputLimitExceeded?: boolean; timeout?: boolean; exitCode?: number };
                 if (spjResult.outputLimitExceeded) {
                     return 'OLE';
                 } else if (spjResult.timeout) {
@@ -1281,7 +1380,7 @@ class CodeComparer {
         let cpuThreads = fallbackThreads;
         try {
             const remoteCount = await window.electronAPI?.getCpuThreads?.();
-            if (Number.isFinite(remoteCount) && remoteCount > 0) {
+            if (typeof remoteCount === 'number' && Number.isFinite(remoteCount) && remoteCount > 0) {
                 cpuThreads = remoteCount;
             }
         } catch (_) { }
@@ -1293,7 +1392,7 @@ class CodeComparer {
         try {
             const { cpuThreads, maxParallel } = await this.getMaxParallelThreads();
             this.maxParallelThreads = maxParallel;
-            const input = document.getElementById('compare-threads');
+            const input = document.getElementById('compare-threads') as HTMLInputElement | null;
             const hint = document.getElementById('compare-threads-hint');
             if (input) {
                 input.max = String(maxParallel);
@@ -1338,7 +1437,7 @@ class CodeComparer {
         this.renderTask(task);
     }
 
-    updateUIForTask(task) {
+    updateUIForTask(task: CompareTask) {
         const startBtn = document.getElementById('compare-start-btn');
         const stopBtn = document.getElementById('compare-stop-btn');
         const resetBtn = document.getElementById('compare-reset-btn');
@@ -1350,12 +1449,12 @@ class CodeComparer {
         if (resetBtn) resetBtn.disabled = running;
     }
 
-    updateStatusText(text) {
+    updateStatusText(text: string) {
         const statusText = document.getElementById('status-text');
         if (statusText) statusText.textContent = text;
     }
 
-    updateTaskStatus(task, text) {
+    updateTaskStatus(task: CompareTask, text: string) {
         if (!task) return;
         task.state.statusText = text;
         if (this.activeTaskKey === task.key) {
@@ -1363,7 +1462,7 @@ class CodeComparer {
         }
     }
 
-    updateProgress(currentTest, totalTests) {
+    updateProgress(currentTest: number, totalTests: number) {
         const currentTestEl = document.getElementById('current-test');
         const progressFill = document.getElementById('progress-fill');
 
@@ -1377,7 +1476,7 @@ class CodeComparer {
         }
     }
 
-    updateTaskProgress(task) {
+    updateTaskProgress(task: CompareTask) {
         if (!task) return;
         if (this.activeTaskKey !== task.key) return;
         this.updateProgress(task.state.currentTest, task.state.totalTests);
@@ -1399,7 +1498,7 @@ class CodeComparer {
         }
     }
 
-    showError(errorResult) {
+    showError(errorResult: { compileType?: unknown; errors?: unknown[]; stderr?: string; stdout?: string; message?: string; input?: unknown; inputExpanded?: unknown; stdOutput?: unknown; stdOutputExpanded?: unknown; testOutput?: unknown; testOutputExpanded?: unknown; errorType?: unknown; errorMessage?: unknown; usedSpj?: unknown; [key: string]: unknown } | null) {
         const errorSection = document.getElementById('compare-result');
         const errorTitle = document.getElementById('error-title');
         const errorTestNum = document.getElementById('error-test-num');
@@ -1442,7 +1541,7 @@ class CodeComparer {
                         'settings': window.i18n ? window.i18n.t('compare.envNotSet') : 'Runtime environment not set',
                         'general': window.i18n ? window.i18n.t('compare.compileFail') : 'Compilation failed'
                     };
-                    errorTitle.textContent = compileTypeMap[errorResult.compileType] || (window.i18n ? window.i18n.t('compare.compileFail') : 'Compilation failed');
+                    errorTitle.textContent = (compileTypeMap as Record<string, string>)[errorResult.compileType as string] || (window.i18n ? window.i18n.t('compare.compileFail') : 'Compilation failed');
                 } else {
                     errorTitle.textContent = window.i18n ? window.i18n.t('compare.foundDiff') : 'Difference Found';
                 }
@@ -1454,25 +1553,25 @@ class CodeComparer {
 
             if (inputDiff) {
                 const inputFull = errorResult.input || '';
-                inputDiff.textContent = errorResult.inputExpanded ? inputFull : this.limitOutputLines(inputFull, 100);
+                inputDiff.textContent = errorResult.inputExpanded ? inputFull as string : this.limitOutputLines(inputFull, 100);
             }
 
             if (stdOutputDiff) {
                 const errType = errorResult.errorType;
                 if (errType === 'compile_error') {
-                    stdOutputDiff.textContent = errorResult.errorMessage;
+                    stdOutputDiff.textContent = errorResult.errorMessage as string;
                     if (stdOutputDiffLabel) {
                         stdOutputDiffLabel.textContent = window.i18n ? window.i18n.t('compare.errorStandardOutput') : 'Standard Program Output';
                     }
                 } else if (errType === 'generator_program_error') {
                     const stdFullOutput = errorResult.stdOutput || '';
-                    stdOutputDiff.textContent = errorResult.stdOutputExpanded ? stdFullOutput : this.limitOutputLines(stdFullOutput, 100);
+                    stdOutputDiff.textContent = errorResult.stdOutputExpanded ? stdFullOutput as string : this.limitOutputLines(stdFullOutput, 100);
                     if (stdOutputDiffLabel) {
                         stdOutputDiffLabel.textContent = window.i18n ? window.i18n.t('compare.errorGeneratorOutput') : 'Generator Output/Error';
                     }
                 } else if (errType === 'standard_program_error' || errType === 'test_program_error') {
                     const stdFullOutput = errorResult.stdOutput || '';
-                    stdOutputDiff.textContent = errorResult.stdOutputExpanded ? stdFullOutput : this.limitOutputLines(stdFullOutput, 100);
+                    stdOutputDiff.textContent = errorResult.stdOutputExpanded ? stdFullOutput as string : this.limitOutputLines(stdFullOutput, 100);
                     if (stdOutputDiffLabel) {
                         stdOutputDiffLabel.textContent = window.i18n ? window.i18n.t('compare.errorStandardOutput') : 'Standard Program Output';
                     }
@@ -1482,9 +1581,9 @@ class CodeComparer {
                             stdOutputDiffLabel.textContent = window.i18n ? window.i18n.t('compare.errorStandardOutput') : 'Standard Program Output';
                         }
                         const stdFullOutput = errorResult.stdOutput || '';
-                        stdOutputDiff.textContent = errorResult.stdOutputExpanded ? stdFullOutput : this.limitOutputLines(stdFullOutput, 100);
+                        stdOutputDiff.textContent = errorResult.stdOutputExpanded ? stdFullOutput as string : this.limitOutputLines(stdFullOutput, 100);
                     } else {
-                        const diffPosition = this.getDifferenceInfo(errorResult.stdOutput, errorResult.testOutput);
+                        const diffPosition = this.getDifferenceInfo(errorResult.stdOutput as string, errorResult.testOutput as string);
                         if (stdOutputDiffLabel) {
                             if (diffPosition) {
                                 const diffMsg = window.i18n ? window.i18n.t('compare.diffPosition', { line: diffPosition.line, char: diffPosition.char }) : `Difference at line ${diffPosition.line}, char ${diffPosition.char}`;
@@ -1496,7 +1595,7 @@ class CodeComparer {
                         if (errorResult.stdOutputExpanded) {
                             this.renderExpandedOutput(stdOutputDiff, errorResult.stdOutput);
                         } else {
-                            stdOutputDiff.innerHTML = this.formatCompareOutput(errorResult.stdOutput, errorResult.testOutput, 'standard');
+                            stdOutputDiff.innerHTML = this.formatCompareOutput(errorResult.stdOutput as string, errorResult.testOutput as string, 'standard');
                         }
                     }
                 }
@@ -1511,13 +1610,13 @@ class CodeComparer {
                     }
                 } else if (errType === 'generator_program_error') {
                     const testFullOutput = errorResult.testOutput || '';
-                    testOutputDiff.textContent = errorResult.testOutputExpanded ? testFullOutput : this.limitOutputLines(testFullOutput, 100);
+                    testOutputDiff.textContent = errorResult.testOutputExpanded ? testFullOutput as string : this.limitOutputLines(testFullOutput, 100);
                     if (testOutputDiffLabel) {
                         testOutputDiffLabel.textContent = window.i18n ? window.i18n.t('compare.errorStdTestOutput') : 'Standard/Test Program Output';
                     }
                 } else if (errType === 'standard_program_error' || errType === 'test_program_error') {
                     const testFullOutput = errorResult.testOutput || '';
-                    testOutputDiff.textContent = errorResult.testOutputExpanded ? testFullOutput : this.limitOutputLines(testFullOutput, 100);
+                    testOutputDiff.textContent = errorResult.testOutputExpanded ? testFullOutput as string : this.limitOutputLines(testFullOutput, 100);
                     if (testOutputDiffLabel) {
                         testOutputDiffLabel.textContent = window.i18n ? window.i18n.t('compare.errorTestOutput') : 'Test Program Output';
                     }
@@ -1527,9 +1626,9 @@ class CodeComparer {
                             testOutputDiffLabel.textContent = window.i18n ? window.i18n.t('compare.errorTestOutput') : 'Test Program Output';
                         }
                         const testFullOutput = errorResult.testOutput || '';
-                        testOutputDiff.textContent = errorResult.testOutputExpanded ? testFullOutput : this.limitOutputLines(testFullOutput, 100);
+                        testOutputDiff.textContent = errorResult.testOutputExpanded ? testFullOutput as string : this.limitOutputLines(testFullOutput, 100);
                     } else {
-                        const diffPosition = this.getDifferenceInfo(errorResult.testOutput, errorResult.stdOutput);
+                        const diffPosition = this.getDifferenceInfo(errorResult.testOutput as string, errorResult.stdOutput as string);
                         if (testOutputDiffLabel) {
                             if (diffPosition) {
                                 const diffMsg = window.i18n ? window.i18n.t('compare.diffPosition', { line: diffPosition.line, char: diffPosition.char }) : `Difference at line ${diffPosition.line}, char ${diffPosition.char}`;
@@ -1541,7 +1640,7 @@ class CodeComparer {
                         if (errorResult.testOutputExpanded) {
                             this.renderExpandedOutput(testOutputDiff, errorResult.testOutput);
                         } else {
-                            testOutputDiff.innerHTML = this.formatCompareOutput(errorResult.testOutput, errorResult.stdOutput, 'test');
+                            testOutputDiff.innerHTML = this.formatCompareOutput(errorResult.testOutput as string, errorResult.stdOutput as string, 'test');
                         }
                     }
                 }
@@ -1563,10 +1662,10 @@ class CodeComparer {
         }
     }
 
-    showComplete(totalTests, warningMessage = null) {
+    showComplete(totalTests: number, warningMessage: string | null = null) {
         const completeSection = document.getElementById('compare-complete');
         const completedTests = document.getElementById('completed-tests');
-        const completeInfo = completeSection?.querySelector('.complete-info span');
+        const completeInfo = completeSection ? (completeSection as { querySelector: (selector: string) => Element | null }).querySelector('.complete-info span') : null;
 
         if (completeSection) {
             // 交给 CSS 控制（.compare-complete 是 block + 居中的卡片）；
@@ -1575,7 +1674,7 @@ class CodeComparer {
         }
 
         if (completedTests) {
-            completedTests.textContent = totalTests;
+            completedTests.textContent = totalTests as unknown as string;
         }
 
         if (warningMessage && completeInfo) {
@@ -1595,7 +1694,7 @@ class CodeComparer {
         }
     }
 
-    showTaskCompileError(task, errorType, errorMessage) {
+    showTaskCompileError(task: CompareTask, errorType: string, errorMessage: string) {
         if (!task) {
             this.showError({
                 errorType: 'compile_error',
@@ -1646,7 +1745,7 @@ class CodeComparer {
         try {
             const text = String(errorMessage || '');
             const lines = text.split(/\r?\n/).filter(l => l.trim());
-            const diags = [];
+            const diags = [] as unknown[];
             for (const line of lines) {
                 const m = line.match(/^(.+?):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note):\s*(.+)$/i);
                 if (m) {
@@ -1667,18 +1766,18 @@ class CodeComparer {
         } catch { }
     }
 
-    showSuccessMessage(message) {
-        this.showComplete(message);
+    showSuccessMessage(message: number | string) {
+        this.showComplete(message as number);
     }
 
-    renderExpandedOutput(element, output) {
+    renderExpandedOutput(element: HTMLElement | null | undefined, output: unknown) {
         if (!element) {
             return;
         }
         element.textContent = output == null ? '' : String(output);
     }
 
-    getOutputSizeBytes(output) {
+    getOutputSizeBytes(output: unknown): number {
         const safeOutput = output == null ? '' : String(output);
         try {
             return new TextEncoder().encode(safeOutput).length;
@@ -1687,19 +1786,19 @@ class CodeComparer {
         }
     }
 
-    getOutputSizeMbText(output) {
+    getOutputSizeMbText(output: unknown): string {
         const bytes = this.getOutputSizeBytes(output);
         return (bytes / (1024 * 1024)).toFixed(2);
     }
 
-    isLineLimitedOutputTruncated(output, maxLines = 100) {
+    isLineLimitedOutputTruncated(output: unknown, maxLines = 100): boolean {
         const safeOutput = output == null ? '' : String(output);
         return safeOutput.split('\n').length > maxLines;
     }
 
-    isCompareOutputTruncated(currentOutput, otherOutput) {
-        const currentLines = (currentOutput || '').split('\n');
-        const otherLines = (otherOutput || '').split('\n');
+    isCompareOutputTruncated(currentOutput: unknown, otherOutput: unknown): boolean {
+        const currentLines = ((currentOutput as string) || '').split('\n');
+        const otherLines = ((otherOutput as string) || '').split('\n');
         const maxLines = 100;
         const contextLines = 10;
 
@@ -1726,7 +1825,7 @@ class CodeComparer {
         return startLine > 0 || actualEndLine < currentLines.length;
     }
 
-    isErrorOutputTruncated(errorResult, outputType) {
+    isErrorOutputTruncated(errorResult: { inputExpanded?: unknown; stdOutputExpanded?: unknown; testOutputExpanded?: unknown; [key: string]: unknown } | null | undefined, outputType: string): boolean {
         if (!errorResult) return false;
 
         if (outputType === 'input') {
@@ -1752,7 +1851,7 @@ class CodeComparer {
         return this.isCompareOutputTruncated(output, otherOutput);
     }
 
-    updateErrorOutputExpandButton(button, errorResult, outputType) {
+    updateErrorOutputExpandButton(button: HTMLElement | null | undefined, errorResult: { inputExpanded?: unknown; stdOutputExpanded?: unknown; testOutputExpanded?: unknown; [key: string]: unknown } | null | undefined, outputType: string) {
         if (!button) return;
         const truncated = this.isErrorOutputTruncated(errorResult, outputType);
         if (!truncated) {
@@ -1772,7 +1871,7 @@ class CodeComparer {
         button.title = expanded ? 'Collapse output' : 'Expand full output';
     }
 
-    async toggleErrorOutputExpand(outputType) {
+    async toggleErrorOutputExpand(outputType: string) {
         const task = this.getActiveTask();
         const errorResult = task?.state?.errorResult;
         if (!task || !errorResult) {
@@ -1807,7 +1906,7 @@ class CodeComparer {
                 ]);
                 shouldExpand = action === 'expand';
             } else if (window.dialogManager?.showConfirmDialog) {
-                shouldExpand = await window.dialogManager.showConfirmDialog('展开完整输出确认', `当前输出大小约 ${sizeMbText} MB。\n\n过大的输出可能导致界面或进程无响应，是否仍要展开完整输出？`);
+                shouldExpand = (await window.dialogManager.showConfirmDialog('展开完整输出确认', `当前输出大小约 ${sizeMbText} MB。\n\n过大的输出可能导致界面或进程无响应，是否仍要展开完整输出？`)) as boolean;
             } else {
                 shouldExpand = window.confirm(`当前输出大小约 ${sizeMbText} MB。\n\n过大的输出可能导致界面或进程无响应，是否仍要展开完整输出？`);
             }
@@ -1824,7 +1923,7 @@ class CodeComparer {
         this.renderIfActive(task);
     }
 
-    limitOutputLines(output, maxLines) {
+    limitOutputLines(output: unknown, maxLines: number): string {
         const safeOutput = output == null ? '' : String(output);
         const lines = safeOutput.split('\n');
         if (lines.length > maxLines) {
@@ -1833,7 +1932,7 @@ class CodeComparer {
         return safeOutput;
     }
 
-    formatCompareOutput(currentOutput, otherOutput, outputType) {
+    formatCompareOutput(currentOutput: string, otherOutput: string, outputType: string): string {
         const currentLines = currentOutput.split('\n');
         const otherLines = otherOutput.split('\n');
         const maxLines = 100;
@@ -1884,8 +1983,8 @@ class CodeComparer {
         return result;
     }
 
-    addLineNumbers(output) {
-        const lines = output.split('\n');
+    addLineNumbers(output: unknown): string {
+        const lines = (output as string).split('\n');
         let result = '';
 
         for (let i = 0; i < lines.length; i++) {
@@ -1901,7 +2000,7 @@ class CodeComparer {
         return result;
     }
 
-    highlightCharacterDifferences(text1, text2) {
+    highlightCharacterDifferences(text1: string, text2: string) {
         if (!text1 && !text2) return '';
         if (!text1) return `<span class="diff-highlight">${this.escapeHtml(text2)}</span>`;
         if (!text2) return this.escapeHtml(text1);
@@ -1927,7 +2026,7 @@ class CodeComparer {
         return result;
     }
 
-    getDifferenceInfo(actual, expected) {
+    getDifferenceInfo(actual: string, expected: string): { line?: number; char?: number } | null {
         const normActual = this.normalizeForCompare(actual);
         const normExpected = this.normalizeForCompare(expected);
 
@@ -1959,7 +2058,7 @@ class CodeComparer {
         return null;
     }
 
-    normalizeForCompare(text) {
+    normalizeForCompare(text: unknown): string {
         if (text == null) return '';
         let s = String(text);
         s = s.replace(/^\uFEFF/, '');
@@ -1968,13 +2067,13 @@ class CodeComparer {
         return s;
     }
 
-    escapeHtml(text) {
+    escapeHtml(text: unknown): string {
         const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        div.textContent = text as string | null;
+        return div.innerHTML as string;
     }
 
-    highlightDifferences(text1, text2) {
+    highlightDifferences(text1: string, text2: string) {
         return this.highlightCharacterDifferences(text1, text2);
     }
 
@@ -1982,7 +2081,7 @@ class CodeComparer {
         const task = this.getActiveTask();
         const errorResult = task?.state?.errorResult;
         if (!errorResult) {
-            this.showTaskCompileError(task, 'general', '没有可导出的错误结果');
+            this.showTaskCompileError(task as CompareTask, 'general', '没有可导出的错误结果');
             return;
         }
 
@@ -1991,7 +2090,7 @@ class CodeComparer {
                 title: '选择导出目录',
                 defaultPath: 'test_data',
                 properties: ['openDirectory', 'createDirectory']
-            });
+            }) as { canceled: boolean; filePaths: string[] };
 
             if (!result.canceled && result.filePaths && result.filePaths.length > 0) {
                 const exportDir = result.filePaths[0];
@@ -2002,19 +2101,19 @@ class CodeComparer {
                 const stdOutputFile = await window.electronAPI.pathJoin(exportDir, 'std_or_force_output.out');
                 const testOutputFile = await window.electronAPI.pathJoin(exportDir, 'code_output.out');
 
-                await window.electronAPI.createFile(inputFile, errorResult.input);
-                await window.electronAPI.createFile(stdOutputFile, errorResult.stdOutput);
-                await window.electronAPI.createFile(testOutputFile, errorResult.testOutput);
+                await window.electronAPI.createFile(inputFile, errorResult.input as string);
+                await window.electronAPI.createFile(stdOutputFile, errorResult.stdOutput as string);
+                await window.electronAPI.createFile(testOutputFile, errorResult.testOutput as string);
 
                 this.showSuccessMessage(`测试数据已导出到: ${exportDir}`);
             }
         } catch (error) {
             logError('导出失败:', error);
-            this.showTaskCompileError(task, 'general', '导出失败: ' + (error?.message || String(error)));
+            this.showTaskCompileError(task, 'general', '导出失败: ' + ((error as { message?: string } | null | undefined)?.message || String(error)));
         }
     }
 
-    async cleanupCompiledExecutables(task) {
+    async cleanupCompiledExecutables(task: CompareTask) {
         if (!task?.compiledExecutables) {
             return;
         }
@@ -2024,7 +2123,7 @@ class CodeComparer {
 
         for (const exe of executables) {
             try {
-                await window.electronAPI.deleteTempFile(exe);
+                await window.electronAPI.deleteTempFile(exe as string);
                 logInfo('[对拍器] 已清理编译产物:', exe);
             } catch (error) {
                 logWarn('[对拍器] 清理编译产物失败:', exe, error);
@@ -2042,22 +2141,24 @@ class CodeComparer {
                 return;
             }
 
-            const filePath = currentEditor.filePath || (currentEditor.getFilePath && currentEditor.getFilePath());
+            const filePath = currentEditor.filePath || (typeof currentEditor.getFilePath === 'function' ? currentEditor.getFilePath() : undefined);
             if (!filePath || filePath.startsWith('untitled')) {
                 logInfo('[对拍器-自动保存] 文件未保存或为临时文件，跳过自动保存');
                 return;
             }
 
-            const content = currentEditor.getValue();
+            const content = typeof currentEditor.getValue === 'function' ? currentEditor.getValue() : undefined;
             if (content === null || content === undefined) {
                 logInfo('[对拍器-自动保存] 无法获取文件内容');
                 return;
             }
 
             if (window.tabManager) {
-                const fileName = filePath.split(/[\\/]/).pop();
-                const tab = window.tabManager.getTabByFileName && window.tabManager.getTabByFileName(fileName);
-                if (tab && !tab.modified) {
+                const fileName = filePath.split(/[\\/]/).pop() || '';
+                const tab = typeof window.tabManager.getTabByFileName === 'function'
+                    ? window.tabManager.getTabByFileName(fileName)
+                    : undefined;
+                if (tab && !(tab as { modified?: boolean }).modified) {
                     logInfo('[对拍器-自动保存] 文件未修改，跳过保存');
                     return;
                 }
@@ -2070,7 +2171,7 @@ class CodeComparer {
                 logInfo('[对拍器-自动保存] 文件保存成功');
 
                 if (window.tabManager) {
-                    const fileName = filePath.split(/[\\/]/).pop();
+                    const fileName = filePath.split(/[\\/]/).pop() || '';
                     if (window.tabManager.markTabAsSaved) {
                         window.tabManager.markTabAsSaved(fileName);
                     }

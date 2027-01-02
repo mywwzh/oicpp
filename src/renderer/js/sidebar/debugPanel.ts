@@ -1,4 +1,11 @@
 class DebugPanel {
+    isActive: boolean;
+    root: HTMLElement | null;
+    bound: boolean;
+    expandedVars: Set<string>;
+    loadingMore: Set<string>;
+    variableCache: { local: Record<string, OicppVarData>; watches: Record<string, OicppVarData>; global: Record<string, OicppVarData> };
+    pendingWatchRemovals: Set<string>;
     constructor() {
         this.isActive = false;
         this.root = null;
@@ -86,14 +93,14 @@ class DebugPanel {
   </div>`;
         host.appendChild(wrap);
         this.root = wrap;
-        this._setToolbarState(window.oicppApp?._debugPhase || 'idle');
+        this._setToolbarState((window.oicppApp as { _debugPhase?: string } | undefined)?._debugPhase || 'idle');
     }
 
     _bind() {
         this.bound = true;
-        const $ = (id) => this.root && this.root.querySelector(id);
-        const send = (ch, ...args) => this._ipcSend(ch, ...args);
-        $('#dbg-start')?.addEventListener('click', () => (window.oicppApp || window.app)?.startDebug?.());
+        const $ = (id: string) => this.root?.querySelector(id) ?? null;
+        const send = (ch: string, ...args: unknown[]) => this._ipcSend(ch, ...args);
+        $('#dbg-start')?.addEventListener('click', () => ((window.oicppApp || (window as unknown as { app?: unknown }).app) as { startDebug?: () => void } | undefined)?.startDebug?.());
         $('#dbg-continue')?.addEventListener('click', () => send('debug-continue'));
         $('#dbg-step-over')?.addEventListener('click', () => send('debug-step-over'));
         $('#dbg-step-into')?.addEventListener('click', () => send('debug-step-into'));
@@ -101,42 +108,51 @@ class DebugPanel {
         $('#dbg-stop')?.addEventListener('click', () => send('stop-debug'));
         $('#dbg-add-watch')?.addEventListener('click', () => {
             const input = $('#dbg-watch-input');
-            const expr = input?.value?.trim();
-            if (expr) { send('debug-add-watch', expr); input.value = ''; }
-        });
-        $('#dbg-watch-input')?.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                const input = $('#dbg-watch-input');
-                const expr = input?.value?.trim();
+            if (!input) return;
+            const value = input.value;
+            if (value) {
+                const expr = value.trim();
                 if (expr) { send('debug-add-watch', expr); input.value = ''; }
             }
         });
+        $('#dbg-watch-input')?.addEventListener('keydown', (e: Event) => {
+            if ((e as KeyboardEvent).key === 'Enter') {
+                const input = $('#dbg-watch-input');
+                if (!input) return;
+                const value = input.value;
+                if (value) {
+                    const expr = value.trim();
+                    if (expr) { send('debug-add-watch', expr); input.value = ''; }
+                }
+            }
+        });
 
-        this.root.querySelectorAll('.category-header').forEach(el => {
+        const headers = this.root ? this.root.querySelectorAll('.category-header') : [];
+        headers.forEach(el => {
             el.addEventListener('click', () => {
                 const arrow = el.querySelector('.expand-arrow');
                 const content = el.nextElementSibling;
-                const hidden = content.style.display === 'none';
-                content.style.display = hidden ? 'block' : 'none';
-                arrow.textContent = hidden ? '▼' : '▶';
+                const hidden = (content as HTMLElement).style.display === 'none';
+                (content as HTMLElement).style.display = hidden ? 'block' : 'none';
+                (arrow as HTMLElement).textContent = hidden ? '▼' : '▶';
             });
         });
 
         try {
             const { ipcRenderer } = require('electron');
-            ipcRenderer.on('debug-variables-updated', (_e, variables) => this._renderVariables(variables));
-            ipcRenderer.on('debug-callstack-updated', (_e, stack) => this._renderStack(stack));
+            ipcRenderer.on('debug-variables-updated', (_e: unknown, variables: { local?: unknown; global?: unknown; watches?: unknown; [key: string]: unknown } | null | undefined) => this._renderVariables(variables));
+            ipcRenderer.on('debug-callstack-updated', (_e: unknown, stack: unknown) => this._renderStack(stack));
             ipcRenderer.on('debug-program-exited', () => this._setToolbarState('idle'));
-            ipcRenderer.on('debug-stopped', (_e, data) => {
+            ipcRenderer.on('debug-stopped', (_e: unknown, data: { success?: unknown; reason?: unknown; [key: string]: unknown }) => {
                 const ended = data?.success || /exit|manual-stop/.test(String(data?.reason || ''));
                 this._setToolbarState(ended ? 'idle' : 'paused');
             });
             ipcRenderer.on('debug-started', () => this._setToolbarState('starting'));
             ipcRenderer.on('debug-ready-waiting', () => this._setToolbarState('ready'));
             ipcRenderer.on('debug-running', () => this._setToolbarState('running'));
-            ipcRenderer.on('debug-variable-expanded', (_e, payload) => this._handleVariableExpanded(payload));
-            ipcRenderer.on('debug-error', (_e, msg) => {
-                if (msg?.fatal) this._setToolbarState('idle');
+            ipcRenderer.on('debug-variable-expanded', (_e: unknown, payload: { name?: unknown; scope?: unknown; path?: unknown[]; data?: unknown; [key: string]: unknown } | null | undefined) => this._handleVariableExpanded(payload));
+            ipcRenderer.on('debug-error', (_e: unknown, msg: unknown) => {
+                if ((msg as { fatal?: unknown } | null | undefined)?.fatal) this._setToolbarState('idle');
 
                 if (this.loadingMore.size > 0) {
                     this.loadingMore.clear();
@@ -148,22 +164,23 @@ class DebugPanel {
 
         if (this.root) {
             this.root.addEventListener('click', (ev) => {
-                const toggleBtn = ev.target.closest('.expand-toggle-btn');
-                if (toggleBtn && this.root.contains(toggleBtn)) {
-                    this._handleToggleButtonClick(toggleBtn, ev);
+                const target = ev.target;
+                const toggleBtn = target && target.closest ? target.closest('.expand-toggle-btn') : null;
+                if (toggleBtn && this.root?.contains(toggleBtn)) {
+                    this._handleToggleButtonClick(toggleBtn as HTMLElement, ev);
                     return;
                 }
 
-                const removeBtn = ev.target.closest('.remove-watch-btn');
-                if (removeBtn && this.root.contains(removeBtn)) {
-                    this._handleRemoveWatchClick(removeBtn, ev);
+                const removeBtn = target && target.closest ? target.closest('.remove-watch-btn') : null;
+                if (removeBtn && this.root?.contains(removeBtn)) {
+                    this._handleRemoveWatchClick(removeBtn as HTMLElement, ev);
                     return;
                 }
             });
         }
     }
 
-    _normalizeScope(scope) {
+    _normalizeScope(scope: unknown): string {
         const value = typeof scope === 'string' ? scope.toLowerCase() : '';
         if (value === 'watches') return 'watch';
         if (value === 'locals') return 'local';
@@ -172,7 +189,7 @@ class DebugPanel {
         return 'local';
     }
 
-    _resolveBackendName(scope, rootName, data) {
+    _resolveBackendName(scope: unknown, rootName: unknown, data: OicppVarData | null | undefined): string {
         const normalizedScope = this._normalizeScope(scope);
         if (data && typeof data.backendName === 'string' && data.backendName) {
             return String(data.backendName);
@@ -191,19 +208,19 @@ class DebugPanel {
         if (data && typeof data.displayExpression === 'string' && data.displayExpression) {
             return String(data.displayExpression);
         }
-        return rootName;
+        return rootName as string;
     }
 
-    _makeNodeKey(scope, rootName, path = []) {
+    _makeNodeKey(scope: unknown, rootName: unknown, path: unknown[] = []): string {
         const normalizedScope = this._normalizeScope(scope);
-        const safeName = encodeURIComponent(rootName || '');
+        const safeName = encodeURIComponent(rootName as string || '');
         if (!Array.isArray(path) || path.length === 0) {
             return `${normalizedScope}:${safeName}`;
         }
-        return `${normalizedScope}:${safeName}:${path.map((p) => String(p)).join('.')}`;
+        return `${normalizedScope}:${safeName}:${path.map((p: unknown) => String(p)).join('.')}`;
     }
 
-    _getCacheRoot(scope) {
+    _getCacheRoot(scope: unknown) {
         scope = this._normalizeScope(scope);
         if (!this.variableCache) this.variableCache = { local: {}, watches: {}, global: {} };
         if (scope === 'watch') {
@@ -218,12 +235,12 @@ class DebugPanel {
         return this.variableCache.local;
     }
 
-    _getVariableNode(scope, rootName, path = []) {
+    _getVariableNode(scope: unknown, rootName: unknown, path: unknown[] = []) {
         scope = this._normalizeScope(scope);
         const cacheRoot = this._getCacheRoot(scope);
-        const root = cacheRoot ? cacheRoot[rootName] : null;
+        const root = (cacheRoot ? cacheRoot[rootName as string] : null) as OicppVarData | null;
         if (!path || path.length === 0) return root || null;
-        let node = root;
+        let node: OicppVarData | null = root;
         for (const segment of path) {
             const idx = Number(segment);
             if (!node || !Array.isArray(node.children) || idx < 0 || idx >= node.children.length) {
@@ -234,10 +251,10 @@ class DebugPanel {
         return node || null;
     }
 
-    _pruneExpandedKeys(scope, rootName) {
+    _pruneExpandedKeys(scope: unknown, rootName: unknown) {
         scope = this._normalizeScope(scope);
-        const prefix = `${scope}:${encodeURIComponent(rootName || '')}`;
-        const expandedToDelete = [];
+        const prefix = `${scope}:${encodeURIComponent(rootName as string || '')}`;
+        const expandedToDelete: string[] = [];
         this.expandedVars.forEach((key) => {
             if (key === prefix || key.startsWith(`${prefix}:`)) {
                 expandedToDelete.push(key);
@@ -245,7 +262,7 @@ class DebugPanel {
         });
         expandedToDelete.forEach((key) => this.expandedVars.delete(key));
 
-        const loadingToDelete = [];
+        const loadingToDelete: string[] = [];
         this.loadingMore.forEach((key) => {
             if (key === prefix || key.startsWith(`${prefix}:`)) {
                 loadingToDelete.push(key);
@@ -254,8 +271,8 @@ class DebugPanel {
         loadingToDelete.forEach((key) => this.loadingMore.delete(key));
     }
 
-    _setToolbarState(state) {
-        const controls = {
+    _setToolbarState(state: string) {
+        const controls: Record<string, boolean> = {
             '#dbg-start': state === 'idle',
             '#dbg-continue': state === 'ready' || state === 'paused',
             '#dbg-step-over': state === 'paused',
@@ -269,7 +286,7 @@ class DebugPanel {
         }
     }
 
-    _handleVariableExpanded(payload) {
+    _handleVariableExpanded(payload: { name?: unknown; scope?: unknown; path?: unknown[]; data?: unknown; [key: string]: unknown } | null | undefined) {
         if (!payload || !payload.name) return;
         if (!this.variableCache) return;
         let scope = 'local';
@@ -278,10 +295,10 @@ class DebugPanel {
         const cacheRoot = this._getCacheRoot(scope);
         if (payload.data) {
             if (payload.path && payload.path.length > 0) {
-                let current = cacheRoot[payload.name];
+                let current = (cacheRoot[payload.name as string] as OicppVarData | null);
                 if (current) {
                     for (let i = 0; i < payload.path.length - 1; i++) {
-                        const idx = payload.path[i];
+                        const idx = payload.path[i] as number;
                         if (current.children && current.children[idx]) {
                             current = current.children[idx];
                         } else {
@@ -290,19 +307,19 @@ class DebugPanel {
                         }
                     }
                     if (current && current.children) {
-                        const lastIdx = payload.path[payload.path.length - 1];
+                        const lastIdx = payload.path[payload.path.length - 1] as number;
                         if (current.children[lastIdx]) {
-                            current.children[lastIdx] = payload.data;
+                            current.children[lastIdx] = payload.data as OicppVarData;
                         }
                     }
                 }
             } else {
-                cacheRoot[payload.name] = payload.data;
+                cacheRoot[payload.name as string] = payload.data as OicppVarData;
             }
-            
+
             if (scope === 'watch') {
-                this.pendingWatchRemovals.delete(payload.name);
-                const alias = payload.data?.expression || payload.data?.backendName || payload.data?.varObjectName;
+                this.pendingWatchRemovals.delete(payload.name as string);
+                const alias = (payload.data as OicppVarData | null | undefined)?.expression || (payload.data as OicppVarData | null | undefined)?.backendName || (payload.data as OicppVarData | null | undefined)?.varObjectName;
                 if (alias) {
                     this.pendingWatchRemovals.delete(String(alias));
                 }
@@ -313,14 +330,14 @@ class DebugPanel {
         this._renderVariableGroup('#watch-variables', this.variableCache.watches, 'watch');
     }
 
-    _renderVariables(v) {
+    _renderVariables(v: { local?: unknown; watches?: unknown; global?: unknown; [key: string]: unknown } | null | undefined) {
         console.log('[DebugPanel] _renderVariables:', v);
         if (!this.root) return;
         this.loadingMore.clear();
         this.variableCache = {
-            local: v?.local || {},
-            global: v?.global || {},
-            watches: v?.watches || {}
+            local: v?.local as Record<string, OicppVarData> || {},
+            global: v?.global as Record<string, OicppVarData> || {},
+            watches: v?.watches as Record<string, OicppVarData> || {}
         };
 
         if (this.pendingWatchRemovals.size > 0) {
@@ -338,9 +355,10 @@ class DebugPanel {
         this._renderVariableGroup('#watch-variables', this.variableCache.watches, 'watch');
     }
 
-    _renderVariableGroup(selector, variables, scope) {
+    _renderVariableGroup(selector: string, variables: unknown, scope: string) {
         scope = this._normalizeScope(scope);
-        const container = this.root.querySelector(selector);
+        const root = this.root as HTMLElement;
+        const container = root.querySelector(selector);
         if (!container) return;
         const names = Object.keys(variables || {});
         if (names.length === 0) {
@@ -355,7 +373,7 @@ class DebugPanel {
             if (scope === 'watch' && this.pendingWatchRemovals.has(name)) {
                 continue;
             }
-            const data = variables[name] || {};
+            const data = (variables as Record<string, OicppVarData>)[name] || {};
             const nodeEl = this._renderVariableNode({
                 scope,
                 rootName: name,
@@ -370,14 +388,14 @@ class DebugPanel {
         container.appendChild(frag);
     }
 
-    _renderVariableNode({ scope, rootName, data = {}, path = [], isRoot = false }) {
+    _renderVariableNode({ scope, rootName, data = {}, path = [], isRoot = false }: { scope?: string; rootName?: string | undefined; data?: OicppVarData; path?: unknown[]; isRoot?: boolean }) {
         scope = this._normalizeScope(scope);
         const nodeKey = this._makeNodeKey(scope, rootName, path);
         const item = document.createElement('div');
         item.className = isRoot ? 'variable-item' : 'variable-item variable-child';
         item.dataset.scope = scope;
-        item.dataset.name = isRoot ? rootName : (data?.name != null ? String(data.name) : '');
-        item.dataset.root = rootName;
+        item.dataset.name = isRoot ? rootName as string : (data?.name != null ? String(data.name) : '');
+        item.dataset.root = rootName as string;
         const pathSegments = Array.isArray(path) ? path.map((seg) => String(seg)) : [];
         item.dataset.path = pathSegments.join(',');
         const backendName = this._resolveBackendName(scope, rootName, data);
@@ -386,13 +404,14 @@ class DebugPanel {
         const header = document.createElement('div');
         header.className = 'variable-header';
         item.appendChild(header);
-        item.__variableData = data;
+        (item as { __variableData?: unknown }).__variableData = data;
 
-        const hasChildren = Array.isArray(data?.children) && data.children.length > 0;
+        const children = data?.children;
+        const hasChildren = Array.isArray(children) && children.length > 0;
         const numericCount = Number(data?.elementCount);
         const elementCount = Number.isFinite(numericCount)
             ? numericCount
-            : (hasChildren ? data.children.filter(ch => !ch?.isPlaceholder).length : null);
+            : (hasChildren ? children.filter(ch => !ch?.isPlaceholder).length : null);
         const inferredExpandable = this._isExpandableVariable(data, elementCount, hasChildren);
         const extraExpandable = Number.isFinite(Number(data?.numchild)) && Number(data.numchild) > 0;
         const canExpand = inferredExpandable || !!data?.canExpand || extraExpandable;
@@ -405,7 +424,7 @@ class DebugPanel {
         const needsLabel = (isRoot && scope === 'watch') || this._shouldEmphasizeToggle(data);
         const isExpanded = this.expandedVars.has(nodeKey);
 
-        let toggleEl = null;
+        let toggleEl: HTMLButtonElement | null = null;
         if (isWatchRoot) {
             toggleEl = document.createElement('button');
             toggleEl.type = 'button';
@@ -433,7 +452,7 @@ class DebugPanel {
         } else {
             toggleEl.dataset.nodeKey = nodeKey;
             toggleEl.dataset.scope = scope;
-            toggleEl.dataset.root = rootName;
+            toggleEl.dataset.root = rootName as string;
             toggleEl.dataset.path = item.dataset.path || '';
             toggleEl.dataset.backendName = backendName || rootName || '';
         }
@@ -441,7 +460,7 @@ class DebugPanel {
         const nameEl = document.createElement('span');
         nameEl.className = 'variable-name';
         const displayName = isRoot ? rootName : (data?.name != null ? String(data.name) : '');
-        nameEl.textContent = displayName;
+        nameEl.textContent = displayName as string;
         if (data?.type) {
             nameEl.title = data.type;
         }
@@ -455,7 +474,7 @@ class DebugPanel {
         if (rawValue) valueEl.title = rawValue;
         header.appendChild(valueEl);
 
-        let removeBtn = null;
+        let removeBtn: HTMLButtonElement | null = null;
         if (isRoot && scope === 'watch') {
             const rm = document.createElement('button');
             rm.className = 'remove-watch-btn';
@@ -468,7 +487,7 @@ class DebugPanel {
                 rm.dataset.watchExpression = watchExpression;
             }
             rm.dataset.scope = scope;
-            rm.dataset.root = rootName;
+            rm.dataset.root = rootName as string;
             rm.dataset.backendName = backendName || rootName || '';
             rm.addEventListener('mousedown', (ev) => {
                 ev.preventDefault();
@@ -481,15 +500,17 @@ class DebugPanel {
         const childrenWrap = document.createElement('div');
         childrenWrap.className = 'variable-children';
         if (!isExpanded) {
-            childrenWrap.style.display = 'none';
+            (childrenWrap as HTMLElement).style.display = 'none';
         }
-        childrenWrap.dataset.nodeKey = nodeKey;
+        const cds = childrenWrap.dataset;
+        cds.nodeKey = nodeKey;
         item.appendChild(childrenWrap);
 
         header.addEventListener('dblclick', (ev) => {
             if (!toggleEl) return;
-            if (removeBtn && (ev.target === removeBtn || removeBtn.contains(ev.target))) return;
-            if (ev.target === toggleEl || toggleEl.contains(ev.target)) return;
+            const target = ev.target as Node | null;
+            if (removeBtn && (target === removeBtn || removeBtn.contains(target))) return;
+            if (target === toggleEl || toggleEl.contains(target)) return;
             ev.preventDefault();
             ev.stopPropagation();
             toggleEl.click();
@@ -503,18 +524,18 @@ class DebugPanel {
         return item;
     }
 
-    _parsePathSegments(pathStr) {
+    _parsePathSegments(pathStr: unknown): Array<string | number> {
         if (!pathStr) return [];
-        return pathStr
+        return (pathStr as string)
             .split(',')
             .filter(segment => segment.length > 0)
-            .map((segment) => {
+            .map((segment: string) => {
                 const maybeNumber = Number(segment);
                 return Number.isNaN(maybeNumber) ? segment : maybeNumber;
             });
     }
 
-    _handleToggleButtonClick(button, ev) {
+    _handleToggleButtonClick(button: HTMLElement | null | undefined, ev: MouseEvent | undefined) {
         if (!button) return;
         if (ev) {
             ev.preventDefault();
@@ -535,7 +556,7 @@ class DebugPanel {
         const currentlyExpanded = this.expandedVars.has(nodeKey);
         if (currentlyExpanded) {
             this.expandedVars.delete(nodeKey);
-            childrenWrap.style.display = 'none';
+            (childrenWrap as HTMLElement).style.display = 'none';
             this._updateToggleButton(button, false);
             const collapseTarget = backendName || rootName;
             this._ipcSend('debug-collapse-variable', collapseTarget, { scope, path, cacheKey: nodeKey });
@@ -544,17 +565,17 @@ class DebugPanel {
 
         this.expandedVars.add(nodeKey);
         this._updateToggleButton(button, true);
-        childrenWrap.style.display = 'block';
+        (childrenWrap as HTMLElement).style.display = 'block';
         const latestNode = this._getVariableNode(scope, rootName, path);
-        const candidate = latestNode || item.__variableData || {};
+        const candidate = latestNode || item.__variableData as OicppVarData | null || {} as OicppVarData;
         const childData = Array.isArray(candidate?.children) ? candidate.children : [];
         if (childData.length > 0) {
-            this._renderVariableChildren(childrenWrap, childData, rootName, scope, path, candidate);
+            this._renderVariableChildren(childrenWrap as HTMLElement, childData, rootName, scope, path, candidate as OicppVarData | null);
             return;
         }
 
         childrenWrap.innerHTML = '<div class="no-debug-message">' + (window.i18n ? window.i18n.t('debug.loading') : '加载中…') + '</div>';
-        const payload = {
+        const payload: { scope: string; path: unknown; cacheKey: unknown; start: number; varObjectName?: string; expression?: string; count?: number } = {
             scope,
             path,
             cacheKey: nodeKey,
@@ -569,7 +590,7 @@ class DebugPanel {
         this._ipcSend('debug-expand-variable', expandTarget, payload);
     }
 
-    _handleRemoveWatchClick(button, ev) {
+    _handleRemoveWatchClick(button: HTMLElement | null | undefined, ev: MouseEvent | undefined) {
         if (!button) return;
         if (ev) {
             ev.preventDefault();
@@ -608,12 +629,12 @@ class DebugPanel {
         try { item.remove(); } catch (_) { }
     }
 
-    _applyForceToggleStyles(button) {
+    _applyForceToggleStyles(button: HTMLElement | null | undefined) {
         if (!button) return;
         button.classList.add('force-visible');
     }
 
-    _updateToggleButton(button, expanded) {
+    _updateToggleButton(button: HTMLElement | null | undefined, expanded: boolean) {
         if (!button) return;
         const forceVisible = button.classList.contains('force-visible');
         const withLabel = button.classList.contains('with-label');
@@ -629,11 +650,11 @@ class DebugPanel {
         button.setAttribute('aria-label', expanded ? (window.i18n ? window.i18n.t('debug.collapseVar') : '折叠变量') : (window.i18n ? window.i18n.t('debug.expandVar') : '展开变量'));
     }
 
-    _shouldForceToggle(scope, data, elementCount) {
+    _shouldForceToggle(scope: unknown, data: OicppVarData | null | undefined, elementCount: unknown): boolean {
         if (this._normalizeScope(scope) !== 'watch') return false;
         if (!data) return false;
         if (data.isArray || data.isContainer) return true;
-        if (Number.isFinite(elementCount) && elementCount > 0) return true;
+        if (Number.isFinite(elementCount as number) && (elementCount as number) > 0) return true;
         const hint = `${data.type || ''} ${data.value || ''}`.toLowerCase();
         if (/std::/.test(hint)) return true;
         const rawVal = String(data.value || '').trim();
@@ -641,17 +662,17 @@ class DebugPanel {
         return false;
     }
 
-    _shouldEmphasizeToggle(data) {
+    _shouldEmphasizeToggle(data: OicppVarData | null | undefined): boolean {
         if (!data) return false;
         if (data.isArray || data.isContainer) return true;
         const hint = `${data.type || ''} ${data.value || ''}`.toLowerCase();
         return /std::/.test(hint);
     }
 
-    _isExpandableVariable(data, elementCount, hasChildren) {
+    _isExpandableVariable(data: OicppVarData | null | undefined, elementCount: unknown, hasChildren: boolean): boolean {
         if (!data) return false;
         if (hasChildren) return true;
-        if (elementCount != null && elementCount > 0) return true;
+        if (elementCount != null && (elementCount as number) > 0) return true;
         if (data.isContainer || data.isArray) return true;
         const typeStr = String(data.type || '');
         const valueStr = String(data.value || '');
@@ -663,12 +684,12 @@ class DebugPanel {
         return false;
     }
 
-    _extractChildrenData(scope, name) {
+    _extractChildrenData(scope: string, name: string): OicppVarData[] {
         const node = this._getVariableNode(scope, name, []);
         return Array.isArray(node?.children) ? node.children : [];
     }
 
-    _renderVariableChildren(container, children, rootName, scope, parentPath = [], parentData = null) {
+    _renderVariableChildren(container: HTMLElement, children: OicppVarData[] | null | undefined, rootName: string | undefined, scope: string, parentPath: unknown[] = [], parentData: OicppVarData | null | undefined = null) {
         scope = this._normalizeScope(scope);
         if (!container) return;
         container.innerHTML = '';
@@ -704,10 +725,10 @@ class DebugPanel {
                     if (this.loadingMore.has(parentKey)) return;
                     this.loadingMore.add(parentKey);
                     val.textContent = window.i18n ? window.i18n.t('debug.loading') : '加载中…';
-                    const latestParent = this._getVariableNode(scope, rootName, parentPath) || parentData || {};
+                    const latestParent = this._getVariableNode(scope, rootName, parentPath) || parentData;
                     const nextIndex = Number.isFinite(child.nextIndex) ? child.nextIndex : loadedCount;
-                    const count = Number.isFinite(child.chunkSize) && child.chunkSize > 0 ? child.chunkSize : 100;
-                    const payload = {
+                    const count = Number.isFinite(child.chunkSize) && (child.chunkSize as number) > 0 ? child.chunkSize : 100;
+                    const payload: { scope: string; path: unknown[]; start: unknown; count: unknown; append: boolean; cacheKey: string; varObjectName?: string; expression?: string } = {
                         scope,
                         path: parentPath,
                         start: nextIndex,
@@ -726,7 +747,7 @@ class DebugPanel {
                 return;
             }
 
-            const childPath = parentPath.concat(index);
+            const childPath = parentPath.concat([index]);
             const nodeEl = this._renderVariableNode({
                 scope,
                 rootName,
@@ -738,7 +759,7 @@ class DebugPanel {
         });
     }
 
-    _ipcSend(channel, ...args) {
+    _ipcSend(channel: string, ...args: unknown[]) {
         console.log(`[DebugPanel] Sending IPC: ${channel}`, args);
         try {
             const { ipcRenderer } = require('electron');
@@ -754,8 +775,9 @@ class DebugPanel {
         } catch (_) { }
     }
 
-    _renderStack(stack) {
-        const c = this.root.querySelector('#call-stack');
+    _renderStack(stack: unknown) {
+        const root = this.root as HTMLElement;
+        const c = root.querySelector('#call-stack');
         if (!c) return;
         c.innerHTML = '';
         if (!Array.isArray(stack) || stack.length === 0) { c.innerHTML = '<div class="no-debug-message">' + (window.i18n ? window.i18n.t('debug.none') : '无') + '</div>'; return; }
@@ -795,7 +817,7 @@ class DebugPanel {
         }
     }
 
-    _formatValue(data) {
+    _formatValue(data: OicppVarData | null | undefined): string {
         if (!data) return '';
         const rawValue = data.value != null ? String(data.value) : '';
         const rawType = data.type != null ? String(data.type) : '';
