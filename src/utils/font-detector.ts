@@ -1,21 +1,23 @@
 class FontDetector {
+    private testString: string = 'mmmmmmmmmmlli';
+    private testSize: string = '72px';
+    private fallbackFont: string = 'monospace';
+    private defaultFont: string = 'monospace, monospace';
+    private _warnedFonts: Set<string> = new Set();
+
     constructor() {
-        this.testString = 'mmmmmmmmmmlli';
-        this.testSize = '72px';
-        this.fallbackFont = 'monospace';
-        const platform = (typeof process!=='undefined' && process.platform)||'';
-        if(platform==='win32') {
+        const platform = (typeof process !== 'undefined' && process.platform) || '';
+        if (platform === 'win32') {
             this.defaultFont = 'Consolas';
         } else {
             this.defaultFont = 'monospace, monospace';
         }
-        this._warnedFonts = new Set();
     }
 
-    isFontAvailable(fontName) {
-    if(!fontName) return false;
-    const genericFamilies = ['monospace','serif','sans-serif'];
-    if (genericFamilies.includes(fontName.toLowerCase())) return true;
+    isFontAvailable(fontName: string): boolean {
+        if (!fontName) return false;
+        const genericFamilies = ['monospace', 'serif', 'sans-serif'];
+        if (genericFamilies.includes(fontName.toLowerCase())) return true;
         const testElement = document.createElement('span');
         testElement.style.position = 'absolute';
         testElement.style.left = '-9999px';
@@ -23,55 +25,55 @@ class FontDetector {
         testElement.style.fontSize = this.testSize;
         testElement.style.fontFamily = this.fallbackFont;
         testElement.textContent = this.testString;
-        
-        document.body.appendChild(testElement);
-        
+
+        document.body.appendChild(testElement as Node);
+
         const fallbackWidth = testElement.offsetWidth;
         const fallbackHeight = testElement.offsetHeight;
-        
+
         testElement.style.fontFamily = `"${fontName}", ${this.fallbackFont}`;
-        
+
         const testWidth = testElement.offsetWidth;
         const testHeight = testElement.offsetHeight;
-        
-        document.body.removeChild(testElement);
-        
+
+        document.body.removeChild(testElement as Node);
+
         return testWidth !== fallbackWidth || testHeight !== fallbackHeight;
     }
 
-    validateFont(fontName) {
+    validateFont(fontName: string): string {
         if (!fontName || fontName.trim() === '') {
             return this.defaultFont;
         }
 
         let cleanFontName = fontName.replace(/["']/g, '').trim();
-        const aliasMap = {
+        const aliasMap: Record<string, string> = {
             'mono': 'monospace',
             'monospaced': 'monospace',
             'code': 'monospace'
         };
         const lower = cleanFontName.toLowerCase();
-        if(aliasMap[lower]) cleanFontName = aliasMap[lower];
-        
+        if (aliasMap[lower]) cleanFontName = aliasMap[lower];
+
         const firstFont = cleanFontName.split(',')[0].trim();
-        if (['monospace','serif','sans-serif'].includes(firstFont.toLowerCase())) {
+        if (['monospace', 'serif', 'sans-serif'].includes(firstFont.toLowerCase())) {
             return firstFont;
         }
-        
+
         if (this.isFontAvailable(firstFont)) {
             return firstFont;
         } else {
-            if(!this._warnedFonts.has(firstFont)) {
+            if (!this._warnedFonts.has(firstFont)) {
                 this._warnedFonts.add(firstFont);
                 logWarn(`字体 "${firstFont}" 在系统中不可用，已切换到默认字体 "${this.defaultFont}"`);
-                const platform = (typeof process!=='undefined' && process.platform)||'';
-                if(platform!=='win32') this.showFontNotAvailableMessage(firstFont);
+                const platform = (typeof process !== 'undefined' && process.platform) || '';
+                if (platform !== 'win32') this.showFontNotAvailableMessage(firstFont);
             }
             return this.defaultFont;
         }
     }
 
-    showFontNotAvailableMessage(fontName) {
+    showFontNotAvailableMessage(fontName: string) {
         const message = document.createElement('div');
         message.className = 'font-warning-message';
         message.innerHTML = `
@@ -84,7 +86,7 @@ class FontDetector {
                 <button class="font-warning-close" onclick="this.parentElement.parentElement.remove()">×</button>
             </div>
         `;
-        const detail = message.querySelector('.font-warning-detail');
+        const detail = message.querySelector('.font-warning-detail') as HTMLElement | null;
         if (detail) {
             detail.textContent = `系统中未找到字体 "${fontName}"，已自动切换到 "${this.defaultFont}"`;
         }
@@ -104,34 +106,35 @@ class FontDetector {
             animation: slideInRight 0.3s ease-out;
         `;
         
-        const content = message.querySelector('.font-warning-content');
+        const content = message.querySelector('.font-warning-content') as HTMLElement;
         content.style.cssText = `
             display: flex;
             align-items: flex-start;
             padding: 12px 16px;
             gap: 12px;
         `;
-        
-        const icon = message.querySelector('.font-warning-icon');
+
+        const icon = message.querySelector('.font-warning-icon') as HTMLElement;
         icon.style.cssText = `
             font-size: 20px;
             flex-shrink: 0;
             margin-top: 2px;
         `;
 
-        if (window.uiIcons && typeof window.uiIcons.hydrate === 'function') {
-            window.uiIcons.hydrate(message);
+        const uiIcons = window.uiIcons;
+        if (uiIcons && typeof uiIcons.hydrate === 'function') {
+            uiIcons.hydrate(message as HTMLElement);
         }
         
-        const text = message.querySelector('.font-warning-text');
+        const text = message.querySelector('.font-warning-text') as HTMLElement;
         text.style.cssText = `
             flex: 1;
             color: #856404;
             font-size: 13px;
             line-height: 1.4;
         `;
-        
-        const closeBtn = message.querySelector('.font-warning-close');
+
+        const closeBtn = message.querySelector('.font-warning-close') as HTMLElement;
         closeBtn.style.cssText = `
             background: none;
             border: none;
@@ -147,11 +150,11 @@ class FontDetector {
             border-radius: 3px;
             transition: background-color 0.2s;
         `;
-        
+
         closeBtn.addEventListener('mouseenter', () => {
             closeBtn.style.backgroundColor = 'rgba(133, 100, 4, 0.1)';
         });
-        
+
         closeBtn.addEventListener('mouseleave', () => {
             closeBtn.style.backgroundColor = 'transparent';
         });
@@ -169,9 +172,9 @@ class FontDetector {
                 }
             }
         `;
-        document.head.appendChild(style);
+        document.head.appendChild(style as Node);
         
-        document.body.appendChild(message);
+        document.body.appendChild(message as Node);
         
         setTimeout(() => {
             if (message.parentElement) {
@@ -276,7 +279,7 @@ class FontDetector {
             'sans-serif'
         ];
         
-        const allFonts = [...new Set([...systemFonts, ...commonFonts])];
+        const allFonts = [...new Set([...systemFonts, ...commonFonts])] as string[];
         
         const availableFonts = allFonts.filter(font => {
             if (['monospace', 'serif', 'sans-serif'].includes(font)) {
@@ -366,11 +369,9 @@ class FontDetector {
     }
 }
 
-if (typeof module !== 'undefined' && module.exports) {
-    module.exports = FontDetector;
-}
+export default FontDetector;
 
 if (typeof window !== 'undefined') {
-    window.FontDetector = FontDetector;
-    window.fontDetector = new FontDetector();
+    (window as { FontDetector?: typeof FontDetector }).FontDetector = FontDetector;
+    (window as unknown as { fontDetector?: FontDetector }).fontDetector = new FontDetector();
 }
