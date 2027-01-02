@@ -1,36 +1,40 @@
-class Token {
-    constructor(start, end, type) {
+export default class Token {
+    start: number;
+    end: number;
+    type: number;
+    hasRepeatedChar: boolean;
+    static Undefined = 0;
+    static OpenBrace = 1;
+    static CloseBrace = 2;
+    static Equal = 3;
+    static String = 4;
+    static Comma = 5;
+    constructor(start: number, end: number, type: number) {
         this.start = start;
         this.end = end;
         this.type = type;
         this.hasRepeatedChar = false;
     }
+    extractString(s: string): string {
+        return s.substring(this.start, this.end);
+    }
+    trim(s: string): void {
+        while (this.start < s.length && (s[this.start] === ' ' || s[this.start] === '\t' || s[this.start] === '\n')) {
+            this.start++;
+        }
+        while (this.end > 0 && (s[this.end - 1] === ' ' || s[this.end - 1] === '\t' || s[this.end - 1] === '\n')) {
+            this.end--;
+        }
+    }
 }
-Token.Undefined  = 0;
-Token.OpenBrace  = 1;
-Token.CloseBrace = 2;
-Token.Equal      = 3;
-Token.String     = 4;
-Token.Comma      = 5;
-Token.prototype.extractString = function (s) {
-    return s.substring(this.start, this.end);
-};
-Token.prototype.trim = function (s) {
-    while (this.start < s.length && (s[this.start] === ' ' || s[this.start] === '\t' || s[this.start] === '\n')) {
-        this.start++;
-    }
-    while (this.end > 0 && (s[this.end - 1] === ' ' || s[this.end - 1] === '\t' || s[this.end - 1] === '\n')) {
-        this.end--;
-    }
-};
-function skipShortenedString(str, pos) {
+function skipShortenedString(str: string, pos: number): number {
     while (pos < str.length && str[pos] === '.') {
         pos++;
     }
     return pos;
 }
 const _reRepeatedChars = /^((\\'.{1,6}\\')|('.{1,6}'))[ \t](<repeats[ \t][0-9]+[ \t]times>)/;
-function detectRepeatingSymbols(str, pos) {
+function detectRepeatingSymbols(str: string, pos: number): number {
     let newPos = -1;
     let currPos = pos;
     while (true) {
@@ -57,7 +61,7 @@ function detectRepeatingSymbols(str, pos) {
     }
     return newPos;
 }
-function getNextToken(str, pos) {
+function getNextToken(str: string, pos: number): { success: boolean; pos: number; token: Token } {
     const token = new Token(0, 0, Token.Undefined);
     token.hasRepeatedChar = false;
     while (pos < str.length && (str[pos] === ' ' || str[pos] === '\t' || str[pos] === '\n')) {
@@ -171,19 +175,19 @@ function getNextToken(str, pos) {
         return { success: true, pos, token };
     }
 }
-function isLikelyName(str) {
+function isLikelyName(str: string): boolean {
     if (!str) return false;
     if (str.startsWith('[') && str.endsWith(']')) return true;
     if (str.startsWith('"') && str.endsWith('"')) return true;
     if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(str)) return true;
     return false;
 }
-function isPointerType(typeStr) {
+function isPointerType(typeStr: string): boolean {
     if (!typeStr) return false;
     const trimmed = typeStr.trim();
     return trimmed.endsWith('*') || trimmed.endsWith('&');
 }
-function addChild(watchObj, childName, childValue) {
+function addChild(watchObj: OicppVarData, childName: string, childValue: string): OicppVarData {
     let child;
     const existing = (watchObj.children || []).find(c => c.name === childName);
     if (existing) {
@@ -195,7 +199,7 @@ function addChild(watchObj, childName, childValue) {
     }
     return child;
 }
-function parseGDBWatchValueRecursive(watchObj, value, start, length) {
+function parseGDBWatchValueRecursive(watchObj: OicppVarData, value: string, start: number, length: number): number | false {
     let position = start;
     let tokenName = new Token(0, 0, Token.Undefined);
     let tokenValue = new Token(0, 0, Token.Undefined);
@@ -366,7 +370,7 @@ function parseGDBWatchValueRecursive(watchObj, value, start, length) {
                     }
                     const child = addChild(watchObj, childName, pythonToStringValue || val);
                     const newPos = parseGDBWatchValueRecursive(child, value, tokenRealEnd, 0);
-                    position = newPos;
+                    position = newPos as number;
                     tokenName = new Token(0, 0, Token.Undefined);
                     tokenValue = new Token(0, 0, Token.Undefined);
                     skipComma = true;
@@ -416,9 +420,9 @@ function parseGDBWatchValueRecursive(watchObj, value, start, length) {
     }
     return position;
 }
-function removeWarnings(input) {
+function removeWarnings(input: string): string {
     const lines = input.split('\n');
-    const result = [];
+    const result = [] as unknown[];
     for (const line of lines) {
         if (!line.startsWith('warning:')) {
             result.push(line);
@@ -426,7 +430,7 @@ function removeWarnings(input) {
     }
     return result.join('\n');
 }
-function parseGDBWatchValue(watchObj, inputValue) {
+function parseGDBWatchValue(watchObj: OicppVarData, inputValue: string | null | undefined): boolean {
     if (!inputValue) {
         watchObj.value = inputValue || '';
         return true;
@@ -448,8 +452,8 @@ function parseGDBWatchValue(watchObj, inputValue) {
         return true;
     }
 }
-function tokenizeGDBLocals(value) {
-    const results = [];
+function tokenizeGDBLocals(value: string): Array<{ name: string; value: string }> {
+    const results = [] as Array<{ name: string; value: string }>;
     let start = 0;
     let curlyBraces = 0;
     let inString = false;
@@ -486,7 +490,7 @@ function tokenizeGDBLocals(value) {
     }
     return results;
 }
-function parseLocalLine(results, line) {
+function parseLocalLine(results: Array<{ name: string; value: string }>, line: string) {
     const trimmed = line.trim();
     if (!trimmed) return;
     const eqPos = trimmed.indexOf('=');
@@ -506,8 +510,8 @@ const reBTX = /^#(\d+)[ \t]+0x([A-Fa-f0-9]+)[ \t]+in[ \t]+([^(]+?)[ \t]*(\([^)]*
 const reBT2 = /\)[ \t]+(?:at|from)[ \t]+(.+):(\d+)/;
 const reBT3 = /\)[ \t]+(?:at|from)[ \t]+(.+)/;
 const reBT4 = /^#(\d+)[ \t]+(.+?)[ \t]+in[ \t]+(.+)/;
-function tokenizeBacktrace(output) {
-    const frames = [];
+function tokenizeBacktrace(output: string) {
+    const frames = [] as unknown[];
     const lines = output.split(/\r?\n/);
     for (const line of lines) {
         const trimmed = line.trim();
@@ -558,8 +562,8 @@ function tokenizeBacktrace(output) {
     return frames;
 }
 const reExamineMemoryLine = /[ \t]*(0x[0-9a-f]+)[ \t]<.+>:[ \t]+(.+)/;
-function parseGDBExamineMemoryLine(outputLine) {
-    const result = { addr: '', values: [] };
+function parseGDBExamineMemoryLine(outputLine: string) {
+    const result = { addr: '', values: [] as number[] };
     if (!outputLine) return result;
     if (outputLine.startsWith('Cannot access memory at address ')) return result;
     let memory;
@@ -584,7 +588,7 @@ function parseGDBExamineMemoryLine(outputLine) {
     }
     return result;
 }
-module.exports = {
+export {
     Token,
     getNextToken,
     tokenizeGDBLocals,

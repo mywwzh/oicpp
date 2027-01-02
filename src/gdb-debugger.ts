@@ -1,15 +1,16 @@
-const { spawn, spawnSync } = require('child_process');
-const path = require('path');
-const os = require('os');
-const EventEmitter = require('events');
-const fs = require('fs');
-const {
+import { spawn, spawnSync, ChildProcess } from 'child_process';
+import * as path from 'path';
+import * as os from 'os';
+import EventEmitter from 'events';
+import * as fs from 'fs';
+import {
     tokenizeGDBLocals,
     parseGDBWatchValue,
     tokenizeBacktrace
-} = require('./gdb-utils');
+} from './gdb-utils';
 const GDB_PROMPT = 'oicpp_gdb:';
 const FULL_GDB_PROMPT = '>>>>>>' + GDB_PROMPT;
+interface GDBVariable { name: string; value: string; type: string; children: GDBVariable[]; [key: string]: unknown; }
 const reThreadSwitch = /^\[Switching to thread .*\]#0[ \t]+(0x[A-Fa-f0-9]+) in (.*) from (.*)/;
 const reThreadSwitch2 = /^\[Switching to thread .*\]#0[ \t]+(0x[A-Fa-f0-9]+) in (.*) from (.*):(\d+)/;
 const reBreak = /^(.+):(\d+):\d+:[begmidl]+:(0x[0-9A-Fa-f]+)\r?$/;
@@ -27,6 +28,29 @@ const reSignalStop = /^(?:Program|Thread \d+(?: "[^"]*")?) received signal (SIG[
 const reInferiorExited = /^\[Inferior[ \t].+[ \t]exited normally\]$/;
 const reInferiorExitedWithCode = /^\[[Ii]nferior[ \t].+[ \t]exited[ \t]with[ \t]code[ \t](\d+)\]$/;
 class GDBDebugger extends EventEmitter {
+    declare isRunning: boolean;
+    declare programExited: boolean;
+    declare gdbProcess: ChildProcess | null;
+    declare _variables: { local: Record<string, unknown>; global: Record<string, unknown>; watches: Record<string, unknown> };
+    declare _callStack: { function: string; file: string; line: number; level: number; address: string }[];
+    declare _breakpoints: { number: number; file: string; line: number; address?: string; pending?: boolean }[];
+    declare _watchExpressions: Set<string>;
+    declare _inferiorRunning: boolean;
+    declare _cmdQueue: { cmd: string; resolve: (value: unknown) => void; reject: (reason?: unknown) => void; parser: ((line: string) => void) | null; isContinue: boolean }[];
+    declare _queueBusy: boolean;
+    declare _currentCmd: { cmd: string; resolve: (value: unknown) => void; reject: (reason?: unknown) => void; parser: ((line: string) => void) | null; isContinue: boolean } | null;
+    declare _cursor: { file: string; function: string; address: string; line: number; changed: boolean };
+    declare _buffer: string;
+    declare _programStopped: boolean;
+    declare _isStarted: boolean;
+    declare _manualBreakOnEntry: boolean;
+    declare privateTerminal: boolean;
+    declare _ttyProcess: ChildProcess | null;
+    declare _ttyProcessPid: number;
+    declare _ttyPath: string | null;
+    declare _linuxTTYOptions: { shell?: string | undefined; args?: string[] | undefined; inferiorTTY?: string | undefined; noNewConsole?: boolean | undefined; consoleTerminalTemplate?: string | undefined };
+    declare _ttyShellPid: number | null;
+    declare _shortPathCache: Map<string, string>;
     constructor() {
         super();
         this.isRunning = false;
@@ -52,7 +76,7 @@ class GDBDebugger extends EventEmitter {
         this._ttyShellPid = null;
         this._shortPathCache = new Map();
     }
-    _queueCommand(cmd, opts = {}) {
+    _queueCommand(cmd: string, opts: { parser?: ((line: string) => void) | null; isContinue?: boolean; highPriority?: boolean } = {}) {
         return new Promise((resolve, reject) => {
             const entry = { cmd, resolve, reject, parser: opts.parser || null, isContinue: !!opts.isContinue };
             if (opts.highPriority) this._cmdQueue.unshift(entry);
@@ -63,9 +87,9 @@ class GDBDebugger extends EventEmitter {
     _runQueue() {
         if (this._queueBusy || this._cmdQueue.length === 0 || !this._programStopped) return;
         const entry = this._cmdQueue[0];
-        if (!entry.cmd) {
+        if (!entry || !entry.cmd) {
             this._cmdQueue.shift();
-            if (entry.resolve) entry.resolve();
+            if (entry.resolve) entry.resolve(undefined);
             this._runQueue();
             return;
         }
@@ -91,9 +115,9 @@ class GDBDebugger extends EventEmitter {
             this._runQueue();
         }
     }
-    _send(cmd, opts = {}) { return this._queueCommand(cmd, opts); }
-    _sendContinue(cmd, opts = {}) { return this._queueCommand(cmd, { ...opts, isContinue: true }); }
-    async start(executablePath, sourcePath, options = {}) {
+    _send(cmd: string, opts: { parser?: ((line: string) => void) | null; isContinue?: boolean } = {}): Promise<string> { return this._queueCommand(cmd, opts) as Promise<string>; }
+    _sendContinue(cmd: string, opts: { parser?: ((line: string) => void) | null; isContinue?: boolean } = {}) { return this._queueCommand(cmd, { ...opts, isContinue: true }); }
+    async start(executablePath: string, sourcePath: string, options: { parser?: ((line: string) => void) | null; isContinue?: boolean; relaxedInit?: boolean; env?: Record<string, string>; gdbPath?: string; disableInit?: boolean; [key: string]: unknown } = {}) {
         if (this.gdbProcess) await this.stop();
         this.programExited = false;
         this._inferiorRunning = false;
@@ -104,14 +128,15 @@ class GDBDebugger extends EventEmitter {
         this._queueBusy = false;
         const relaxedInit = !!options.relaxedInit;
         const env = options.env ? { ...process.env, ...options.env } : { ...process.env };
-        const gdbExe = options.debuggerPath || options.gdbPath || 'gdb';
+        const gdbExe = (options.debuggerPath as string) || options.gdbPath || 'gdb';
         const args = ['-fullname', '-quiet'];
         if (options.disableInit) args.unshift('-nx');
-        this.gdbProcess = spawn(gdbExe, args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd: options.cwd, windowsHide: false });
-        this.gdbProcess.stdout.setEncoding('utf8');
-        this.gdbProcess.stdout.on('data', data => this._onData(data));
+        this.gdbProcess = spawn(gdbExe, args, { stdio: ['pipe', 'pipe', 'pipe'], env, cwd: options.cwd as string | undefined, windowsHide: false });
+        const proc = this.gdbProcess;
+        (proc.stdout as NonNullable<ChildProcess["stdout"]>).setEncoding('utf8');
+        (proc.stdout as NonNullable<ChildProcess["stdout"]>).on('data', (data) => this._onData(data as string));
         this.privateTerminal = !!options.privateTerminal;
-        this.gdbProcess.stderr.on('data', (d) => {
+        (proc.stderr as NonNullable<ChildProcess["stderr"]>).on('data', (d) => {
             const text = d.toString();
             if (text.includes('Failed to set controlling terminal')) return;
             if (process.platform === 'darwin' && /Mach task port|task_for_pid|not (?:properly )?code[- ]signed/i.test(text)) {
@@ -143,8 +168,8 @@ class GDBDebugger extends EventEmitter {
             try { global.logError?.('[GDB]', err.message); } catch (_) { }
             try { this.emit('error', err); } catch (_) { }
         });
-        const runInit = async (cmd) => {
-            try { await this._send(cmd); } catch (e) { if (!relaxedInit) throw e; }
+        const runInit = async (cmd: string) => {
+            try { await this._send(cmd); } catch (e: unknown) { if (!relaxedInit) throw e; }
         };
         const initWatchdog = setTimeout(() => {
             if (this.isRunning) return;
@@ -189,19 +214,12 @@ class GDBDebugger extends EventEmitter {
             clearTimeout(initWatchdog);
         }
     }
-    rejectPending(error) {
-        const pending = this._cmdQueue.splice(0);
-        this._queueBusy = false;
-        this._currentCmd = null;
-        for (const entry of pending) entry.reject(error);
-    }
-
     async stop() {
         if (!this.gdbProcess) return;
         try {
             this.rejectPending(new Error('调试会话已停止'));
             if (this._inferiorRunning) {
-                try { process.kill(this.gdbProcess.pid, 'SIGINT'); } catch (_) { }
+                try { process.kill(this.gdbProcess.pid as number, 'SIGINT'); } catch (_) { }
                 await new Promise(r => setTimeout(r, 200));
             }
             await this._quitGDB();
@@ -217,7 +235,7 @@ class GDBDebugger extends EventEmitter {
     // gdb 收到 quit 会立即退出、不会打印自定义提示符，因此不能依赖 _send('quit')
     // （它等待返回提示符，会永不完成，导致 stop() 卡死）。改为「写入 quit 后等待进程退出（带超时兜底）」。
     _quitGDB() {
-        return new Promise((resolve) => {
+        return new Promise<void>((resolve) => {
             const p = this.gdbProcess;
             if (!p) { resolve(); return; }
             if (p.exitCode !== null || p.signalCode !== null) { resolve(); return; }
@@ -232,10 +250,16 @@ class GDBDebugger extends EventEmitter {
             const onExit = () => finish();
             const timer = setTimeout(finish, 1500);
             p.once('exit', onExit);
-            try { p.stdin.write('quit\n'); } catch (_) { finish(); }
+            try { (p.stdin as NodeJS.WriteStream).write('quit\n'); } catch (_) { finish(); }
         });
     }
-    async run() {
+    rejectPending(error: Error) {
+        const pending = this._cmdQueue.splice(0);
+        this._queueBusy = false;
+        this._currentCmd = null;
+        for (const entry of pending) entry.reject(error);
+    }
+    async run(): Promise<void> {
         if (this.programExited) throw new Error('Program has exited');
         if (this._inferiorRunning) throw new Error('The program is already running');
         if (this._isStarted && !this.programExited) return this.continue();
@@ -243,7 +267,7 @@ class GDBDebugger extends EventEmitter {
             try {
                 const tty = await this._ensureLinuxTTY();
                 if (tty && tty.ttyPath) await this._send(`set inferior-tty ${tty.ttyPath}`);
-            } catch (e) { global.logWarn?.('[GDB] TTY 失败', e); }
+            } catch (e: unknown) { global.logWarn?.('[GDB] TTY 失败', e); }
         }
         this._isStarted = true;
         this._sendContinue('run').catch(e => global.logWarn?.('[GDB] run 失败:', e?.message || e));
@@ -251,7 +275,7 @@ class GDBDebugger extends EventEmitter {
             this.emit('inferior-started', { pid: 0, ttyPath: this._ttyPath });
         }
     }
-    async continue() {
+    async continue(): Promise<void> {
         if (this.programExited) throw new Error('Program has exited');
         if (this._inferiorRunning) throw new Error('The program is already running');
         if (!this._isStarted) return this.run();
@@ -276,8 +300,8 @@ class GDBDebugger extends EventEmitter {
         this._manualBreakOnEntry = false;
         this._sendContinue('finish').catch(e => global.logWarn?.('[GDB] finish 失败:', e?.message || e));
     }
-    async setBreakpoint(file, line) {
-        const lineNum = Number.parseInt(line, 10);
+    async setBreakpoint(file: string, line: string | number) {
+        const lineNum = Number.parseInt(line as string, 10);
         if (!Number.isInteger(lineNum) || lineNum <= 0) {
             throw new Error('无效的断点行号');
         }
@@ -285,7 +309,7 @@ class GDBDebugger extends EventEmitter {
             throw new Error('无效的断点文件路径');
         }
         const loc = `${this._escapePath(file)}:${lineNum}`;
-        const output = await this._send(`break "${loc}"`);
+        const output = (await this._send(`break "${loc}"`)) as string;
         const m = /Breakpoint (\d+) at (0x[0-9A-Fa-f]+)/.exec(output || '');
         if (m) {
             const bp = { number: parseInt(m[1], 10), file: this._normalizePath(file), line: lineNum, address: m[2] };
@@ -302,7 +326,7 @@ class GDBDebugger extends EventEmitter {
         }
         throw new Error(output || 'Failed to set breakpoint');
     }
-    async removeBreakpoint(number) {
+    async removeBreakpoint(number: number) {
         await this._send(`delete breakpoints ${number}`);
         this._breakpoints = this._breakpoints.filter(b => b.number !== number);
         this.emit('breakpoint-removed', { number });
@@ -310,8 +334,8 @@ class GDBDebugger extends EventEmitter {
     getBreakpoints() {
         return this._breakpoints.map(b => ({ ...b }));
     }
-    async addWatchVariable(expr) { this._watchExpressions.add(expr); await this.updateVariables(); }
-    async removeWatchVariable(expr) { this._watchExpressions.delete(expr); delete this._variables.watches[expr]; this.emit('variables-updated', this._variables); }
+    async addWatchVariable(expr: string) { this._watchExpressions.add(expr); await this.updateVariables(); }
+    async removeWatchVariable(expr: string) { this._watchExpressions.delete(expr); delete this._variables.watches[expr]; this.emit('variables-updated', this._variables); }
     async updateVariables() {
         if (!this.isRunning || this._inferiorRunning || this.programExited) return;
         let needsRetry = false;
@@ -320,31 +344,31 @@ class GDBDebugger extends EventEmitter {
             if (out && out !== 'No locals.') {
                 const parsed = tokenizeGDBLocals(out);
                 this._variables.local = {};
-                for (const item of parsed) {
+                for (const item of parsed as { name: string; value: string }[]) {
                     const e = { name: item.name, value: item.value, type: '', children: [] };
                     parseGDBWatchValue(e, item.value);
                     this._variables.local[item.name] = e;
                 }
             }
-        } catch (e) { global.logWarn?.('[GDB] 局部变量失败', e); needsRetry = true; }
+        } catch (e: unknown) { global.logWarn?.('[GDB] 局部变量失败', e); needsRetry = true; }
         if (!this.isRunning || this._inferiorRunning || this.programExited) return;
         try {
             const out = await this._send('info args');
             if (out && out !== 'No arguments.') {
-                for (const item of tokenizeGDBLocals(out)) {
+                for (const item of tokenizeGDBLocals(out) as { name: string; value: string }[]) {
                     const e = { name: item.name, value: item.value, type: '', children: [] };
                     parseGDBWatchValue(e, item.value);
                     this._variables.local[item.name] = e;
                 }
             }
-        } catch (e) { global.logWarn?.('[GDB] 参数失败', e); needsRetry = true; }
+        } catch (e: unknown) { global.logWarn?.('[GDB] 参数失败', e); needsRetry = true; }
         if (!this.isRunning || this._inferiorRunning || this.programExited) return;
         this._variables.watches = {};
         for (const expr of this._watchExpressions) {
             try {
                 let typeStr = '';
-                try { const t = await this._send(`whatis ${expr}`); if (t && t.startsWith('type = ')) typeStr = t.substring(7).trim(); } catch (_) { }
-                const out = await this._send(`output ${expr}`);
+                try { const t = (await this._send(`whatis ${expr}`)) as string; if (t && t.startsWith('type = ')) typeStr = t.substring(7).trim(); } catch (_) { }
+                const out = (await this._send(`output ${expr}`)) as string;
                 const e = { name: expr, value: out || '', type: typeStr, children: [] };
                 parseGDBWatchValue(e, out || '');
                 this._variables.watches[expr] = e;
@@ -357,45 +381,45 @@ class GDBDebugger extends EventEmitter {
         if (!this.isRunning || this._inferiorRunning || this.programExited) return;
         try {
             const out = await this._send('bt 30');
-            this._callStack = tokenizeBacktrace(out || '').map(f => ({
-                function: f.function || '??', file: this._normalizePath(f.file),
-                line: f.line, level: f.level, address: f.address
-            }));
+            this._callStack = tokenizeBacktrace(out || '').map(f => {
+                const fr = f as { function: string; file: string; line: number; level: number; address: string };
+                return { function: fr.function || '??', file: this._normalizePath(fr.file), line: fr.line, level: fr.level, address: fr.address };
+            });
             this.emit('callstack-updated', this._callStack);
-        } catch (e) { global.logWarn?.('[GDB] 堆栈失败', e); }
+        } catch (e: unknown) { global.logWarn?.('[GDB] 堆栈失败', e); }
     }
     getVariables() { return this._variables; }
     getCallStack() { return this._callStack; }
-    async expandVariable(name, options = {}) {
-        let root = null;
+    async expandVariable(name: string, options: { parser?: ((line: string) => void) | null; isContinue?: boolean; [key: string]: unknown } = {}) {
+        let root: GDBVariable | null = null;
         const scope = options.scope || 'local';
-        if (scope === 'watch' && this._variables.watches[name]) root = this._variables.watches[name];
-        else if (scope === 'local' && this._variables.local[name]) root = this._variables.local[name];
-        else if (scope === 'global' && this._variables.global[name]) root = this._variables.global[name];
+        if (scope === 'watch' && this._variables.watches[name]) root = this._variables.watches[name] as GDBVariable;
+        else if (scope === 'local' && this._variables.local[name]) root = this._variables.local[name] as GDBVariable;
+        else if (scope === 'global' && this._variables.global[name]) root = this._variables.global[name] as GDBVariable;
         if (!root) {
-            if (this._variables.watches[name]) root = this._variables.watches[name];
-            else if (this._variables.local[name]) root = this._variables.local[name];
-            else if (this._variables.global[name]) root = this._variables.global[name];
+            if (this._variables.watches[name]) root = this._variables.watches[name] as GDBVariable;
+            else if (this._variables.local[name]) root = this._variables.local[name] as GDBVariable;
+            else if (this._variables.global[name]) root = this._variables.global[name] as GDBVariable;
         }
         if (!root) throw new Error(`Variable ${name} not found`);
-        if ((!options.path || options.path.length === 0) && (!root.children || root.children.length === 0)) {
-            try { const out = await this._send(`output ${name}`); parseGDBWatchValue(root, out || ''); } catch (e) { global.logWarn?.(`[GDB] 无法获取 ${name} 子项`, e); }
+        const path = (options.path || []) as string[];
+        if ((!path || path.length === 0) && (!root.children || root.children.length === 0)) {
+            try { const out = await this._send(`output ${name}`); parseGDBWatchValue(root, out || ''); } catch (e: unknown) { global.logWarn?.(`[GDB] 无法获取 ${name} 子项`, e); }
         }
         let current = root;
-        if (options.path) for (const p of options.path) { const idx = Number(p); if (current.children && current.children[idx]) current = current.children[idx]; else break; }
+        if (path) for (const p of path) { const idx = Number(p); if (current.children && current.children[idx]) current = current.children[idx]; else break; }
         return { name, scope, path: options.path, data: current };
     }
     async collapseVariable() { return {}; }
     interrupt() {
         if (this._inferiorRunning && this.gdbProcess?.pid) process.kill(this.gdbProcess.pid, 'SIGINT');
     }
-
-    async sendInput(input) {
+    async sendInput(input: unknown) {
         if (!this.gdbProcess || !this.gdbProcess.stdin || !this._inferiorRunning) return false;
         try { const t = String(input ?? '').replace(/\r/g, '\n'); if (t) { this.gdbProcess.stdin.write(t); return true; } } catch (_) { }
         return false;
     }
-    _onData(chunk) { this._buffer += chunk; this._parseBuffer(); }
+    _onData(chunk: string) { this._buffer += chunk; this._parseBuffer(); }
     _parseBuffer() {
         // 关键：仅当缓冲区末尾出现「完整且其后无内容」的提示符时，才认定为真正的 GDB 提示符。
         // 这样可避免被调试程序自身输出中恰好包含 oicpp_gdb: / >>>>oicpp_gdb: 的文本干扰。
@@ -444,7 +468,7 @@ class GDBDebugger extends EventEmitter {
         return safeEnd;
     }
     // 判断某一行是否属于「必须交给 _parseOutput 处理」的 GDB 控制消息。
-    _isCriticalControlLine(line) {
+    _isCriticalControlLine(line: string): boolean {
         if (!line) return false;
         if (line.charCodeAt(0) === 0x1A) return true; // -fullname 的源文件行标记
         const t = line.trim();
@@ -459,7 +483,7 @@ class GDBDebugger extends EventEmitter {
         if (/^\[Switching to thread /.test(t)) return true;
         return false;
     }
-    _parseOutput(output) {
+    _parseOutput(output: string) {
         this._queueBusy = false;
         const cmd = this._currentCmd;
         const wasContinueCmd = !!(cmd && cmd.isContinue);
@@ -472,8 +496,8 @@ class GDBDebugger extends EventEmitter {
         try { global.logInfo?.('[GDB>>]', output.substring(0, 500)); } catch (_) { }
         this._detectChildPid(output);
         const lines = output.split('\n');
-        const targetLines = [];
-        let stoppedSignal;
+        const targetLines = [] as unknown[];
+        let stoppedSignal: string | undefined;
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
             if (line.startsWith('>>>>>>') || line === GDB_PROMPT) continue;
@@ -523,7 +547,7 @@ class GDBDebugger extends EventEmitter {
         } else if (this._programStopped) { this._inferiorRunning = false; }
         if (this._programStopped) this._runQueue();
     }
-    _detectChildPid(output) {
+    _detectChildPid(output: string) {
         if (process.platform === 'win32') {
             const m = reChildPid2.exec(output);
             if (m) { const p = parseInt(m[0].substring(m[0].lastIndexOf(' ') + 1).split('.')[0], 10); if (p > 0) { this.emit('child-pid', p); } }
@@ -541,7 +565,7 @@ class GDBDebugger extends EventEmitter {
             }
         }
     }
-    _handleMainBreakpoint(line) {
+    _handleMainBreakpoint(line: string): void {
         const m = reBreak.exec(line.replace(/^\x1a+/, ''));
         if (m) {
             this._manualBreakOnEntry = false;
@@ -549,7 +573,7 @@ class GDBDebugger extends EventEmitter {
             this._cursor.line = parseInt(m[2], 10); this._cursor.address = m[3]; this._cursor.changed = true;
         } else { this._cursor.changed = true; }
     }
-    _handleOtherBreakInfo(line) {
+    _handleOtherBreakInfo(line: string): boolean {
         let m;
         if ((m = reBreak2.exec(line)) || (m = reThreadSwitch.exec(line))) {
             this._cursor.address = m[1]; this._cursor.function = m[2]; this._cursor.file = m[3]; this._cursor.line = -1; this._cursor.changed = true; return true;
@@ -562,12 +586,12 @@ class GDBDebugger extends EventEmitter {
         if ((m = reCatchThrowNoFile.exec(line))) { this._cursor.address = m[2]; this._cursor.function = m[3]; this._cursor.file = ''; this._cursor.line = -1; this._cursor.changed = true; return true; }
         return false;
     }
-    _handlePendingBreakpoint(line, lines, idx) {
+    _handlePendingBreakpoint(line: string, lines: string[], idx: number): void {
         const rePF = process.platform === 'win32' ? rePendingFoundWin : rePendingFoundUnix;
         const m = rePF.exec(line); if (!m) return;
         let nbp = ''; for (let j = idx + 1; j < lines.length; j++) { if (!lines[j].startsWith('[')) { nbp = lines[j]; break; } }
         if (nbp && rePendingFound1.test(nbp)) {
-            const nm = rePendingFound1.exec(nbp); const ni = parseInt(nm[1], 10);
+            const nm = rePendingFound1.exec(nbp); const ni = parseInt((nm as RegExpExecArray)[1], 10);
             let f, ls;
             if (process.platform === 'win32') { f = m[1] + m[2]; ls = m[3]; } else { f = m[1]; ls = m[2]; }
             const nl = parseInt(ls, 10);
@@ -575,19 +599,19 @@ class GDBDebugger extends EventEmitter {
             if (bp) { bp.number = ni; bp.pending = false; this.emit('breakpoint-resolved', bp); }
         }
     }
-    _emitTargetOutput(text) { const c = String(text || '').replace(/^>+/, '').trim(); if (c) this.emit('target-output', c); }
-    _escapePath(p) {
+    _emitTargetOutput(text: unknown) { const c = String(text || '').replace(/^>+/, '').trim(); if (c) this.emit('target-output', c); }
+    _escapePath(p: string): string {
         const t = this._toDebuggerPath(p);
         const escaped = os.platform() === 'win32' ? t.replace(/\\/g, '/') : t;
         // 路径会放进 GDB 的双引号参数里，必须转义引号与换行。
         return String(escaped).replace(/"/g, '\\"').replace(/[\r\n]/g, '');
     }
-    _normalizePath(p) {
+    _normalizePath(p: string): string {
         if (!p) return p || '';
         if (os.platform() === 'win32') { try { const r = fs.realpathSync.native ? fs.realpathSync.native(p) : fs.realpathSync(p); if (r) return r; } catch (_) { } return path.normalize(p); }
         return p;
     }
-    _toDebuggerPath(p) {
+    _toDebuggerPath(p: string | null | undefined): string {
         if (!p || typeof p !== 'string') return p || '';
         if (os.platform() !== 'win32') return p;
         const n = path.normalize(p);
@@ -595,8 +619,8 @@ class GDBDebugger extends EventEmitter {
         try { const s = this._getShortPath(n); if (s && s !== n) return s; } catch (_) { }
         return n;
     }
-    _getShortPath(p) {
-        if (this._shortPathCache.has(p)) return this._shortPathCache.get(p);
+    _getShortPath(p: string): string {
+        if (this._shortPathCache.has(p)) return this._shortPathCache.get(p) as string;
         let sp = p;
         try {
             const cmd = process.env.ComSpec || 'cmd.exe';
@@ -626,7 +650,7 @@ class GDBDebugger extends EventEmitter {
         try {
             this._ttyProcess = spawn('/bin/sh', ['-c', cmd], { detached: true, stdio: 'ignore', env: { ...process.env } });
             this._ttyProcessPid = this._ttyProcess.pid || 0; this._ttyProcess.unref();
-        } catch (e) { return null; }
+        } catch (e: unknown) { return null; }
         for (let i = 0; i < 100; i++) {
             await new Promise(r => setTimeout(r, 200));
             let po = '';
@@ -649,7 +673,7 @@ class GDBDebugger extends EventEmitter {
         return null;
     }
 
-    _isGDBInternalNoise(line) {
+    _isGDBInternalNoise(line: string): boolean {
         const s = line.trim();
         if (!s) return true;
         if (s.startsWith('Type "show configuration"')) return true;
@@ -675,4 +699,5 @@ class GDBDebugger extends EventEmitter {
         return false;
     }
 }
-module.exports = GDBDebugger;
+// 保持 base 的 CommonJS 导出契约：上游 tests/debugger.test.js 直接 require('../src/gdb-debugger') 构造实例。
+export = GDBDebugger;

@@ -1,3 +1,7 @@
+export {};
+declare const require: (id: string) => any;
+type OpenPtyFn = (cols: number, rows: number) => { master: number; slave: number; pty: string };
+type ResizePtyFn = (fd: number, cols: number, rows: number) => void;
 const fs = require('node:fs');
 const { ReadStream } = require('node:tty');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -8,9 +12,9 @@ const MAX_BUFFERED_INPUT = 1024 * 1024;
 
 // Keep stdin and stdout on a PTY with no shell reading from its slave. This
 // also keeps typed input out of the debugger's command stream while paused.
-function openDebuggerTerminal(openPty, onOutput, onError, resizePty) {
+function openDebuggerTerminal(openPty: OpenPtyFn, onOutput: (text: string) => void, onError: (error: unknown) => void, resizePty?: ResizePtyFn) {
     const { master, slave, pty } = openPty(100, 32);
-    let reader;
+    let reader: import('node:tty').ReadStream;
     try {
         reader = new ReadStream(master);
     } catch (error) {
@@ -27,11 +31,11 @@ function openDebuggerTerminal(openPty, onOutput, onError, resizePty) {
 
     return {
         path: pty,
-        resize(cols, rows) {
+        resize(cols: number, rows: number) {
             if (!closed && resizePty && Number.isInteger(cols) && cols >= 20 && cols <= 1024
                 && Number.isInteger(rows) && rows >= 6 && rows <= 1024) resizePty(master, cols, rows);
         },
-        write(input) {
+        write(input: string): Promise<boolean> {
             if (closed) return Promise.resolve(false);
             const buffer = Buffer.from(String(input), 'utf8');
             if (buffered + buffer.length > MAX_BUFFERED_INPUT) {
@@ -47,14 +51,14 @@ function openDebuggerTerminal(openPty, onOutput, onError, resizePty) {
                         if (!bytesWritten) await delay(10);
                     } catch (error) {
                         if (closed) return false;
-                        if (!['EAGAIN', 'EINTR'].includes(error.code)) throw error;
+                        if (!['EAGAIN', 'EINTR'].includes((error as NodeJS.ErrnoException).code as string)) throw error;
                         await delay(10);
                     }
                 }
                 return offset === buffer.length && !closed;
             }).finally(() => { buffered -= buffer.length; });
-            writes = task.catch(() => {});
-            return task;
+            writes = task.catch(() => {}) as Promise<void>;
+            return task as Promise<boolean>;
         },
         close() {
             if (closed) return;

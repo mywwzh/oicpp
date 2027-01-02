@@ -1,36 +1,49 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell, webContents } = require('electron');
-const http = require('http');
-const https = require('https');
-const crypto = require('crypto');
-const { URL } = require('url');
-const path = require('path');
-const fs = require('fs');
-const os = require('os');
-const { spawn, spawnSync } = require('child_process');
-const StreamZip = require('node-stream-zip');
-const extractZip = require('extract-zip');
-let sevenBinPath = null;
+import { app, BrowserWindow, Menu, dialog, shell as electronShell, clipboard as electronClipboard, webContents, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+// 与 base 一致：ipcMain 通过 require 解构（上游 tests/file-move.test.js 按裸 `ipcMain.on(` 切片加载主进程代码）。
+const { ipcMain } = require('electron') as typeof import('electron');
+import type { MenuItemConstructorOptions, BaseWindow } from 'electron';
+import * as http from 'http';
+import * as https from 'https';
+import * as crypto from 'crypto';
+import { URL } from 'url';
+import * as path from 'path';
+import * as fs from 'fs';
+import * as os from 'os';
+import { spawn, spawnSync, execSync, type ChildProcess } from 'child_process';
+import StreamZip from 'node-stream-zip';
+import extractZip from 'extract-zip';
+import logger from './utils/logger';
+import CONSOLE_PAUSER_SOURCE from './utils/consolepauser-source';
+import IntegratedTerminalManager from './terminal-manager';
+// 保持 base 的 CommonJS 导出形态：发射 `const GDBDebugger = require('./gdb-debugger');`，兼容上游 tests/debugger.test.js 的 require 构造。
+import GDBDebugger = require('./gdb-debugger');
+const LLDBDebugger = require('./lldb-debugger') as new () => GDBDebugger;
+const { resolveDebugger } = require('./debugger-launch') as {
+    resolveDebugger: (opts: { debuggerPath?: string; compilerPath?: string }) => Promise<{ kind: string; command: string; version: string; env: Record<string, string> }>;
+};
+const { breakpointKey, breakpointSnapshot, synchronizeBreakpoints } = require('./debug-breakpoints') as {
+    breakpointKey: (file: string, line: number | string) => string;
+    breakpointSnapshot: (points: unknown, currentFile?: string | null) => Array<{ file: string; line: number }>;
+    synchronizeBreakpoints: (session: GDBDebugger, desired: Array<{ file: string; line: number }>) => Promise<string[]>;
+};
+import MultiThreadDownloader from './utils/multi-thread-downloader';
+
+declare function require(id: string): unknown;
+declare function decodeBufferAuto(buffer: Buffer): string;
+
+let sevenBinPath: string | null = null;
 try {
-    sevenBinPath = require('7zip-bin').path7za;
+    sevenBinPath = (require('7zip-bin') as { path7za: string }).path7za;
 } catch (_) {
     sevenBinPath = null;
 }
-const logger = require('./utils/logger');
-const CONSOLE_PAUSER_SOURCE = require('./utils/consolepauser-source');
-const IntegratedTerminalManager = require('./terminal-manager');
-
-const GDBDebugger = require('./gdb-debugger');
-const LLDBDebugger = require('./lldb-debugger');
-const { resolveDebugger } = require('./debugger-launch');
-const { breakpointKey, breakpointSnapshot, synchronizeBreakpoints } = require('./debug-breakpoints');
-const MultiThreadDownloader = require('./utils/multi-thread-downloader');
 
 // 版本号必须跟随 package.json（发版时只改 package.json / version.txt）。
 // 曾经硬编码为 '1.6.2-beta1' 而没有随发版同步，导致 beta2 的安装包仍把自己
 // 当成 beta1，于是每次检查更新都认为有新版本，退出时反复提示安装（issue #547）。
 function resolveAppVersion() {
     try {
-        const pkg = require('../package.json');
+        const pkg = require('../package.json') as { version?: string };
         if (pkg && pkg.version) return String(pkg.version).trim();
     } catch (_) { }
     try {
@@ -50,15 +63,15 @@ function resolveAppVersion() {
 const APP_VERSION = resolveAppVersion();
 const SAVE_ALL_TIMEOUT = 4000;
 const EXTERNAL_OPEN_DEDUP_WINDOW_MS = 800;
-const recentExternalOpens = new Map();
+const recentExternalOpens = new Map<string, number>();
 // Compiler probing starts child processes and filesystem scans. Results depend
 // on the compiler installation, so reuse them for this application session.
-const compilerInfoCache = new Map();
-const compilerIncludeCache = new Map();
+const compilerInfoCache = new Map<string, { includePaths: string[]; target: string }>();
+const compilerIncludeCache = new Map<string, { probedStdCxxIncludeDir?: string; stdCxxIncludeDirs?: string[]; searchedStdCxxIncludeDirs?: string[] }>();
 
 // 终止进程树。Windows 上 child.kill() 只结束直接子进程（g++ 的 cc1plus 会残留），
 // POSIX 上若 spawn 时设置了 detached，则可以用负 PID 结束整个进程组。
-function killProcessTree(child, signal = 'SIGKILL') {
+function killProcessTree(child: { pid?: number | undefined; kill: (signal?: NodeJS.Signals | number) => boolean | void }, signal: NodeJS.Signals | number = 'SIGKILL') {
     if (!child) return;
     const pid = child.pid;
     if (!pid) {
@@ -83,8 +96,8 @@ function killProcessTree(child, signal = 'SIGKILL') {
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
 
 // 经用户文件对话框/另存为选中的路径，允许写入工作区外的位置。
-const approvedWritePaths = new Set();
-function registerApprovedPath(targetPath) {
+const approvedWritePaths = new Set<string>();
+function registerApprovedPath(targetPath: string) {
     if (!targetPath || typeof targetPath !== 'string') return;
     try {
         approvedWritePaths.add(path.resolve(targetPath));
@@ -96,13 +109,13 @@ function registerApprovedPath(targetPath) {
             }
         } catch (_) { }
         if (approvedWritePaths.size > 200) {
-            const first = approvedWritePaths.values().next().value;
+            const first = approvedWritePaths.values().next().value as string;
             approvedWritePaths.delete(first);
         }
     } catch (_) { }
 }
 
-function isSameOrWithin(childPath, rootPath) {
+function isSameOrWithin(childPath: string, rootPath: string) {
     try {
         const child = path.resolve(childPath);
         const root = path.resolve(rootPath);
@@ -119,13 +132,13 @@ function getWorkspaceRoot() {
         : null;
 }
 
-function isPathInWorkspace(targetPath) {
+function isPathInWorkspace(targetPath: string) {
     const root = getWorkspaceRoot();
     if (!root) return false;
     return isSameOrWithin(targetPath, root);
 }
 
-function assertPathInWorkspace(targetPath, action = '操作') {
+function assertPathInWorkspace(targetPath: string, action = '操作') {
     if (!targetPath || typeof targetPath !== 'string') {
         throw new Error(`无效的路径（${action}）`);
     }
@@ -134,7 +147,7 @@ function assertPathInWorkspace(targetPath, action = '操作') {
     }
 }
 
-function assertWriteAllowed(targetPath) {
+function assertWriteAllowed(targetPath: string) {
     if (!targetPath || typeof targetPath !== 'string') {
         throw new Error('无效的文件路径');
     }
@@ -149,10 +162,11 @@ function assertWriteAllowed(targetPath) {
 }
 
 function getPublicSettingsSnapshot() {
-    const clone = { ...(settings || {}) };
-    if (settings && settings.account) {
-        clone.account = { ...settings.account };
-        clone.account.loggedIn = !!settings.account.loginToken;
+    const settingsObj = (settings || {}) as Record<string, unknown>;
+    const clone = { ...settingsObj } as { account?: { loginToken?: string; loggedIn?: boolean; [key: string]: unknown } };
+    if (settingsObj && (settingsObj as { account?: unknown }).account) {
+        clone.account = { ...((settingsObj as { account?: { loginToken?: string } }).account as { loginToken?: string } | undefined) };
+        clone.account.loggedIn = !!(settingsObj as { account?: { loginToken?: string } }).account?.loginToken;
         delete clone.account.loginToken;
     }
     return clone;
@@ -169,9 +183,9 @@ const SETTINGS_ALLOWED_KEYS = new Set([
     'autoOpenLastWorkspace', 'language', 'autoBackupSettings', 'receiveBetaUpdates', 'runAllSamples'
 ]);
 
-function sanitizeIncomingSettings(payload) {
-    const result = {};
-    const rejected = [];
+function sanitizeIncomingSettings(payload: Record<string, unknown>) {
+    const result: Record<string, unknown> = {};
+    const rejected: string[] = [];
     for (const key of Object.keys(payload || {})) {
         if (SETTINGS_ALLOWED_KEYS.has(key)) {
             result[key] = payload[key];
@@ -185,7 +199,7 @@ function sanitizeIncomingSettings(payload) {
     return result;
 }
 
-function assertExecutableAllowed(targetPath) {
+function assertExecutableAllowed(targetPath: string) {
     if (!targetPath || typeof targetPath !== 'string') {
         throw new Error('无效的可执行文件路径');
     }
@@ -213,7 +227,7 @@ function getTempRoots() {
     ];
 }
 
-function resolveTempPath(targetPath) {
+function resolveTempPath(targetPath: string) {
     const value = String(targetPath || '');
     if (!value) return null;
     for (const root of getTempRoots()) {
@@ -225,7 +239,7 @@ function resolveTempPath(targetPath) {
     return null;
 }
 
-function normalizeExternalOpenUrl(url) {
+function normalizeExternalOpenUrl(url: string) {
     const value = String(url || '').trim();
     if (!value) {
         return '';
@@ -238,7 +252,7 @@ function normalizeExternalOpenUrl(url) {
     }
 }
 
-async function openExternalOnce(url) {
+async function openExternalOnce(url: string) {
     const targetUrl = normalizeExternalOpenUrl(url);
     if (!targetUrl) {
         return false;
@@ -267,7 +281,7 @@ async function openExternalOnce(url) {
         }
     }
 
-    await shell.openExternal(targetUrl);
+    await electronShell.openExternal(targetUrl);
     return true;
 }
 
@@ -289,8 +303,8 @@ function getClangdExecutableName() {
     return process.platform === 'win32' ? 'clangd.exe' : 'clangd';
 }
 
-let cachedWindowsAnsiCodePage = null;
-let cachedWindowsAnsiEncoding = undefined;
+let cachedWindowsAnsiCodePage: number | null = null;
+let cachedWindowsAnsiEncoding: string | null | undefined = undefined;
 
 function getWindowsAnsiEncodingName() {
     if (process.platform !== 'win32') {
@@ -364,7 +378,7 @@ function getWindowsAnsiEncodingName() {
     return cachedWindowsAnsiEncoding;
 }
 
-function shouldUseAsciiTempCompileFile(inputFile) {
+function shouldUseAsciiTempCompileFile(inputFile: string) {
     if (process.platform !== 'win32' || typeof inputFile !== 'string' || !inputFile) {
         return false;
     }
@@ -378,7 +392,7 @@ function shouldUseAsciiTempCompileFile(inputFile) {
     }
 
     try {
-        const iconv = require('iconv-lite');
+        const iconv = require('iconv-lite') as { encode: (s: string, encoding: string) => Buffer; decode: (buffer: Buffer, encoding: string) => string };
         const encoded = iconv.encode(inputFile, encoding);
         return iconv.decode(encoded, encoding) !== inputFile;
     } catch (_) {
@@ -401,14 +415,14 @@ function getUserClangdRoot() {
     return path.join(os.homedir(), '.oicpp', 'LSP');
 }
 
-function resolveClangdExecutable(rootDir) {
+function resolveClangdExecutable(rootDir: string) {
     if (!rootDir) return null;
     const exeName = getClangdExecutableName();
     const candidate = path.join(rootDir, 'bin', exeName);
     return fs.existsSync(candidate) ? candidate : null;
 }
 
-function addSystemIncludeDir(flags, includeDir) {
+function addSystemIncludeDir(flags: string[], includeDir: string) {
     if (!Array.isArray(flags) || !includeDir) {
         return false;
     }
@@ -434,7 +448,7 @@ function addSystemIncludeDir(flags, includeDir) {
     return true;
 }
 
-function addStdCxxIncludeBundle(flags, includeDir) {
+function addStdCxxIncludeBundle(flags: string[], includeDir: string) {
     if (!addSystemIncludeDir(flags, includeDir)) {
         return false;
     }
@@ -460,8 +474,8 @@ function addStdCxxIncludeBundle(flags, includeDir) {
     return true;
 }
 
-function collectStdCxxIncludeDirs(compilerPath) {
-    const candidateRoots = [];
+function collectStdCxxIncludeDirs(compilerPath: string) {
+    const candidateRoots: string[] = [];
 
     if (compilerPath && fs.existsSync(compilerPath)) {
         const compilerDir = path.dirname(compilerPath);
@@ -475,10 +489,10 @@ function collectStdCxxIncludeDirs(compilerPath) {
         );
     }
 
-    const result = []; 
-    const seen = new Set();
+    const result: string[] = [];
+    const seen = new Set<string>();
 
-    const pushIfValid = (dir) => {
+    const pushIfValid = (dir: string) => {
         if (!dir) return;
         const headerPath = path.join(dir, 'bits', 'stdc++.h');
         if (!fs.existsSync(headerPath)) {
@@ -492,11 +506,11 @@ function collectStdCxxIncludeDirs(compilerPath) {
         result.push(normalized);
     };
 
-    const scanDirTree = (rootDir, maxDepth) => {
+    const scanDirTree = (rootDir: string, maxDepth: number) => {
         if (!rootDir || !fs.existsSync(rootDir)) {
             return;
         }
-        const queue = [{ dir: rootDir, depth: 0 }];
+        const queue: { dir: string; depth: number }[] = [{ dir: rootDir, depth: 0 }];
         while (queue.length > 0) {
             const current = queue.shift();
             if (!current) continue;
@@ -504,7 +518,7 @@ function collectStdCxxIncludeDirs(compilerPath) {
             if (current.depth >= maxDepth) {
                 continue;
             }
-            let entries = [];
+            let entries: fs.Dirent[] = [];
             try {
                 entries = fs.readdirSync(current.dir, { withFileTypes: true });
             } catch (_) {
@@ -533,8 +547,8 @@ function collectStdCxxIncludeDirs(compilerPath) {
     return result;
 }
 
-function queryCompilerHeaderIncludeDir(compilerPath, headerName = 'bits/stdc++.h') {
-    return new Promise((resolve) => {
+function queryCompilerHeaderIncludeDir(compilerPath: string, headerName = 'bits/stdc++.h') {
+    return new Promise<string>((resolve) => {
         if (!compilerPath || !fs.existsSync(compilerPath)) {
             resolve('');
             return;
@@ -594,9 +608,9 @@ function queryCompilerHeaderIncludeDir(compilerPath, headerName = 'bits/stdc++.h
     });
 }
 
-function searchCompilerTreeForStdCxxIncludeDir(compilerPath, headerName = 'bits/stdc++.h') {
-    const result = [];
-    const seen = new Set();
+function searchCompilerTreeForStdCxxIncludeDir(compilerPath: string, headerName = 'bits/stdc++.h') {
+    const result: string[] = [];
+    const seen = new Set<string>();
 
     if (!compilerPath || !fs.existsSync(compilerPath)) {
         return result;
@@ -606,7 +620,7 @@ function searchCompilerTreeForStdCxxIncludeDir(compilerPath, headerName = 'bits/
     const compilerRoot = path.dirname(compilerDir);
     const searchRoots = [compilerRoot, compilerDir].filter((root, index, array) => root && array.indexOf(root) === index);
 
-    const pushIfValid = (dir) => {
+    const pushIfValid = (dir: string) => {
         if (!dir) return;
         const headerPath = path.join(dir, headerName);
         if (!fs.existsSync(headerPath)) {
@@ -620,12 +634,12 @@ function searchCompilerTreeForStdCxxIncludeDir(compilerPath, headerName = 'bits/
         result.push(normalized);
     };
 
-    const scanDirTree = (rootDir, maxDepth) => {
+    const scanDirTree = (rootDir: string, maxDepth: number) => {
         if (!rootDir || !fs.existsSync(rootDir)) {
             return;
         }
 
-        const queue = [{ dir: rootDir, depth: 0 }];
+        const queue: { dir: string; depth: number }[] = [{ dir: rootDir, depth: 0 }];
         while (queue.length > 0) {
             const current = queue.shift();
             if (!current) continue;
@@ -634,7 +648,7 @@ function searchCompilerTreeForStdCxxIncludeDir(compilerPath, headerName = 'bits/
                 continue;
             }
 
-            let entries = [];
+            let entries: fs.Dirent[] = [];
             try {
                 entries = fs.readdirSync(current.dir, { withFileTypes: true });
             } catch (_) {
@@ -681,9 +695,9 @@ function ensureClangdUserBundle() {
         const copiedExe = resolveClangdExecutable(userRoot);
         logInfo('[LSP] clangd 已复制到用户目录:', copiedExe || userRoot);
         return { ok: true, root: userRoot };
-    } catch (error) {
-        logWarn('[LSP] 无法复制 clangd 到用户目录:', error?.message || error);
-        return { ok: false, error: error?.message || String(error) };
+    } catch (error: unknown) {
+        logWarn('[LSP] 无法复制 clangd 到用户目录:', (error as { message?: string } | null | undefined)?.message || error);
+        return { ok: false, error: (error as { message?: string } | null | undefined)?.message || String(error) };
     }
 }
 
@@ -694,9 +708,9 @@ function ensureClangdUserBundle() {
  * @param {string[]} extraArgs - 额外的编译参数（如 -std=c++14）
  * @returns {Promise<{includePaths: string[], target: string}>}
  */
-function queryCompilerInfo(compilerPath, extraArgs = []) {
-    return new Promise((resolve) => {
-        const result = { includePaths: [], target: '' };
+function queryCompilerInfo(compilerPath: string, extraArgs: string[] = []) {
+    return new Promise<{ includePaths: string[]; target: string }>((resolve) => {
+        const result = { includePaths: [] as string[], target: '' };
 
         if (!compilerPath || !fs.existsSync(compilerPath)) {
             resolve(result);
@@ -795,7 +809,7 @@ function queryCompilerInfo(compilerPath, extraArgs = []) {
 
         proc.on('error', (err) => {
             clearTimeout(timer);
-            logWarn('[LSP] 查询编译器信息失败:', err?.message || err);
+            logWarn('[LSP] 查询编译器信息失败:', (err as { message?: string } | null | undefined)?.message || err);
             resolve(result);
         });
 
@@ -806,6 +820,11 @@ function queryCompilerInfo(compilerPath, extraArgs = []) {
 }
 
 class ClangdLspManager {
+    proc: ChildProcess | null;
+    buffer: Buffer;
+    pending: Map<number, { resolve: (value: unknown) => void; reject: (reason?: unknown) => void; method?: string }>;
+    nextId: number;
+    procGeneration: number;
     constructor() {
         this.proc = null;
         this.buffer = Buffer.alloc(0);
@@ -818,7 +837,7 @@ class ClangdLspManager {
         return !!this.proc;
     }
 
-    async start(options = {}) {
+    async start(options: { [key: string]: unknown } = {}) {
         if (this.proc) {
             logInfo('[LSP] clangd 已在运行中，复用了现有进程');
             return { ok: true, alreadyRunning: true };
@@ -844,7 +863,7 @@ class ClangdLspManager {
             '--header-insertion=iwyu',
             '--pch-storage=memory'
         ];
-        const compilerPath = options.compilerPath || '';
+        const compilerPath = (options.compilerPath as string) || '';
         if (compilerPath && typeof compilerPath === 'string' && fs.existsSync(compilerPath)) {
             const normalized = compilerPath.replace(/\\/g, '/');
             const dir = path.dirname(normalized);
@@ -900,7 +919,7 @@ class ClangdLspManager {
                     compilerIncludeCache.set(compilerCacheKey, compilerIncludes);
                 }
 
-                const { probedStdCxxIncludeDir, stdCxxIncludeDirs, searchedStdCxxIncludeDirs } = compilerIncludes;
+                const { probedStdCxxIncludeDir, stdCxxIncludeDirs, searchedStdCxxIncludeDirs } = compilerIncludes as { probedStdCxxIncludeDir?: string | null; stdCxxIncludeDirs: string[]; searchedStdCxxIncludeDirs: string[] };
                 if (probedStdCxxIncludeDir) {
                     addStdCxxIncludeBundle(fallbackFlags, probedStdCxxIncludeDir);
                     logInfo('[LSP] 通过编译器直接探测到标准 C++ 头文件路径:', probedStdCxxIncludeDir);
@@ -924,7 +943,7 @@ class ClangdLspManager {
                     }
                 }
             } catch (err) {
-                logWarn('[LSP] 查询编译器信息时出错:', err?.message || err);
+                logWarn('[LSP] 查询编译器信息时出错:', (err as { message?: string } | null | undefined)?.message || err);
             }
         }
 
@@ -959,7 +978,7 @@ class ClangdLspManager {
             this.pending.clear();
         });
         proc.on('error', (err) => {
-            logError('[LSP] clangd 进程启动失败:', err?.message || err);
+            logError('[LSP] clangd 进程启动失败:', (err as { message?: string } | null | undefined)?.message || err);
         });
         logInfo('[LSP] clangd 已启动, PID:', proc.pid);
         return { ok: true, clangdPath, args, fallbackFlags };
@@ -979,7 +998,7 @@ class ClangdLspManager {
         });
         this.pending.clear();
 
-        await new Promise((resolve) => {
+        await new Promise<void>((resolve) => {
             let settled = false;
             const finish = () => {
                 if (settled) return;
@@ -1007,7 +1026,7 @@ class ClangdLspManager {
         return { ok: true };
     }
 
-    request(method, params) {
+    request(method: string, params: Record<string, unknown>) {
         if (!this.proc) {
             return Promise.reject(new Error('clangd not running'));
         }
@@ -1019,7 +1038,7 @@ class ClangdLspManager {
         });
     }
 
-    notify(method, params) {
+    notify(method: string, params: Record<string, unknown>) {
         if (!this.proc) {
             return { ok: false, error: 'clangd not running' };
         }
@@ -1028,14 +1047,14 @@ class ClangdLspManager {
         return { ok: true };
     }
 
-    _send(payload) {
+    _send(payload: Record<string, unknown>) {
         if (!this.proc || !this.proc.stdin) return;
         const json = JSON.stringify(payload);
         const header = `Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n`;
         this.proc.stdin.write(header + json, 'utf8');
     }
 
-    _handleData(chunk) {
+    _handleData(chunk: Buffer) {
         this.buffer = Buffer.concat([this.buffer, chunk]);
         while (true) {
             const headerEnd = this.buffer.indexOf('\r\n\r\n');
@@ -1054,21 +1073,21 @@ class ClangdLspManager {
             }
             const body = this.buffer.slice(messageStart, messageEnd).toString('utf8');
             this.buffer = this.buffer.slice(messageEnd);
-            let payload = null;
+            let payload: Record<string, unknown> | null = null;
             try { payload = JSON.parse(body); } catch (_) { continue; }
-            this._dispatchMessage(payload);
+            if (payload) this._dispatchMessage(payload);
         }
     }
 
-    _dispatchMessage(message) {
+    _dispatchMessage(message: Record<string, unknown>) {
         if (!message) return;
         if (Object.prototype.hasOwnProperty.call(message, 'id')) {
-            const entry = this.pending.get(message.id);
+            const entry = this.pending.get(message.id as number);
             if (!entry) return;
-            this.pending.delete(message.id);
+            this.pending.delete(message.id as number);
             if (message.error) {
-                logWarn('[LSP] 请求失败, id=' + message.id + ', 方法=' + (entry.method || '?'), message.error?.message || JSON.stringify(message.error));
-                entry.reject(new Error(message.error.message || 'clangd error'));
+                logWarn('[LSP] 请求失败, id=' + message.id + ', 方法=' + (entry.method || '?'), (message.error as { message?: string } | null | undefined)?.message || JSON.stringify(message.error));
+                entry.reject(new Error((message.error as { message?: string } | null | undefined)?.message || 'clangd error'));
             } else {
                 entry.resolve(message.result);
             }
@@ -1076,14 +1095,14 @@ class ClangdLspManager {
         }
         if (message.method) {
             if (message.method === 'textDocument/publishDiagnostics') {
-                const diagCount = message.params?.diagnostics?.length || 0;
+                const diagCount = (message.params as { diagnostics?: unknown[] } | undefined)?.diagnostics?.length || 0;
                 if (diagCount > 0) {
-                    const uri = (message.params?.uri || '').replace(/^file:\/\//, '').split('/').pop();
+                    const uri = ((message.params as { uri?: string } | undefined)?.uri || '').replace(/^file:\/\//, '').split('/').pop();
                     logInfo('[LSP] 收到诊断: ' + diagCount + ' 条, 文件: ' + uri);
                 }
             }
-            if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('lsp-notification', {
+            if (mainWindow && !mainWindow?.isDestroyed()) {
+                mainWindow?.webContents.send('lsp-notification', {
                     method: message.method,
                     params: message.params || null
                 });
@@ -1094,16 +1113,16 @@ class ClangdLspManager {
 
 const clangdLspManager = new ClangdLspManager();
 
-let mainWindow;
-let sampleTesterServer = null; // HTTP 服务实例
-let competitiveCompanionServer = null; // Competitive Companion
+let mainWindow: BrowserWindow | null = null;
+let sampleTesterServer: http.Server | null = null; // HTTP 服务实例
+let competitiveCompanionServer: http.Server | null = null; // Competitive Companion
 const terminalManager = new IntegratedTerminalManager({
     sendToRenderer: (channel, payload) => {
-        if (!mainWindow || mainWindow.isDestroyed()) {
+        if (!mainWindow || mainWindow?.isDestroyed()) {
             return;
         }
         try {
-            mainWindow.webContents.send(channel, payload);
+            mainWindow?.webContents.send(channel, payload);
         } catch (_) { }
     }
 });
@@ -1114,14 +1133,14 @@ const AUTH_VERIFY_PATH = '/api/verify_token';
 const AUTH_SERVICE = 'oicpp-ide';
 const IDE_LOGIN_TIMEOUT_MS = 5 * 60 * 1000;
 
-let ideLoginServer = null;
-let ideLoginState = null;
-let ideLoginTimeout = null;
+let ideLoginServer: http.Server | null = null;
+let ideLoginState: string | null = null;
+let ideLoginTimeout: NodeJS.Timeout | null = null;
 
 let allowMainWindowClose = false;
-let allowMainWindowCloseTimer = null;
+let allowMainWindowCloseTimer: NodeJS.Timeout | null = null;
 let closeRequestInProgress = false;
-let closeRequestInProgressTimer = null;
+let closeRequestInProgressTimer: NodeJS.Timeout | null = null;
 
 function armAllowMainWindowClose(timeoutMs = 15000) {
     allowMainWindowClose = true;
@@ -1148,7 +1167,7 @@ function resetCloseGuards() {
 }
 
 function requestRendererCloseConfirmation(context = '关闭窗口') {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow || mainWindow?.isDestroyed()) return;
     if (closeRequestInProgress) return;
     closeRequestInProgress = true;
     if (closeRequestInProgressTimer) {
@@ -1160,14 +1179,14 @@ function requestRendererCloseConfirmation(context = '关闭窗口') {
     }, 10000);
 
     try {
-        mainWindow.webContents.send('app-close-requested', { context });
-    } catch (e) {
-        try { logWarn(`[${context}] 无法通知渲染进程弹出关闭确认:`, e?.message || String(e)); } catch (_) { }
+        mainWindow?.webContents.send('app-close-requested', { context });
+    } catch (e: unknown) {
+        try { logWarn(`[${context}] 无法通知渲染进程弹出关闭确认:`, (e as { message?: string } | null | undefined)?.message || String(e)); } catch (_) { }
         closeRequestInProgress = false;
     }
 }
 
-function isLocalAddress(address) {
+function isLocalAddress(address: string) {
     const addr = String(address || '');
     return addr === '127.0.0.1' || addr === '::1' || addr.startsWith('::ffff:127.0.0.1');
 }
@@ -1184,20 +1203,20 @@ function clearIdeLoginServer() {
     ideLoginState = null;
 }
 
-function broadcastIdeLoginState(payload) {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        try { mainWindow.webContents.send('ide-login-updated', payload); } catch (_) { }
+function broadcastIdeLoginState(payload: Record<string, unknown>) {
+    if (mainWindow && !mainWindow?.isDestroyed()) {
+        try { mainWindow?.webContents.send('ide-login-updated', payload); } catch (_) { }
     }
 }
 
-function broadcastIdeLoginError(message) {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        try { mainWindow.webContents.send('ide-login-error', { message }); } catch (_) { }
+function broadcastIdeLoginError(message: string) {
+    if (mainWindow && !mainWindow?.isDestroyed()) {
+        try { mainWindow?.webContents.send('ide-login-error', { message }); } catch (_) { }
     }
 }
 
-function sendLoginHtml(res, title, message, statusCode = 200) {
-    const escapeHtml = (input) => String(input || '')
+function sendLoginHtml(res: { writeHead: (code: number, headers: Record<string, string>) => void; end: (data: string) => void }, title: string, message: string, statusCode = 200) {
+    const escapeHtml = (input: string) => String(input || '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
@@ -1210,11 +1229,11 @@ function sendLoginHtml(res, title, message, statusCode = 200) {
         res.writeHead(statusCode, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(html);
     } catch (_) {
-        try { res.end(); } catch (_) { }
+        try { res.end(''); } catch (_) { }
     }
 }
 
-function verifyIdeLoginToken(payload) {
+function verifyIdeLoginToken(payload: Record<string, unknown>) {
     return new Promise((resolve, reject) => {
         const body = JSON.stringify(payload || {});
         const req = https.request(`${AUTH_BASE}${AUTH_VERIFY_PATH}`, {
@@ -1226,7 +1245,7 @@ function verifyIdeLoginToken(payload) {
             timeout: 10000
         }, (res) => {
             let data = '';
-            res.on('data', chunk => { data += chunk; });
+            res.on('data', (chunk: Buffer) => { data += chunk; });
             res.on('end', () => {
                 try {
                     const json = JSON.parse(data || '{}');
@@ -1245,10 +1264,10 @@ function verifyIdeLoginToken(payload) {
     });
 }
 
-async function handleIdeLoginCallback(req, res) {
+async function handleIdeLoginCallback(req: http.IncomingMessage, res: http.ServerResponse) {
     if (!req || !res) return;
 
-    if (!isLocalAddress(req.socket?.remoteAddress)) {
+    if (!isLocalAddress(req.socket?.remoteAddress || '')) {
         logWarn('[登录] 回调来源非法:', { remoteAddress: req.socket?.remoteAddress || '' });
         sendLoginHtml(res, '登录失败', '非法回调来源。', 403);
         clearIdeLoginServer();
@@ -1294,7 +1313,7 @@ async function handleIdeLoginCallback(req, res) {
     }
 
     try {
-        const verifyResult = await verifyIdeLoginToken({ uid, username, timestamp, token, service });
+        const verifyResult = (await verifyIdeLoginToken({ uid, username, timestamp, token, service })) as { success?: boolean; user?: { username?: string }; code?: string; error?: string; message?: string; access_token?: string; login_token?: string; token?: string } | null;
         if (!verifyResult || verifyResult.success !== true || !verifyResult.user) {
             logWarn('[登录] 验证失败:', {
                 success: verifyResult?.success,
@@ -1325,14 +1344,14 @@ async function handleIdeLoginCallback(req, res) {
             return;
         }
 
-        settings.account = {
+        (settings as Record<string, unknown>).account = {
             user: verifyResult.user,
             loginToken: resolvedToken,
             loggedInAt: Date.now()
         };
         saveSettings();
         try {
-            logInfo('[登录] 登录信息已保存:', settings?.account?.user?.username || 'unknown');
+            logInfo('[登录] 登录信息已保存:', ((settings as Record<string, unknown>)?.account as { user?: { username?: string } } | undefined)?.user?.username || 'unknown');
         } catch (_) { }
 
         try {
@@ -1342,8 +1361,8 @@ async function handleIdeLoginCallback(req, res) {
         sendLoginHtml(res, '登录成功', '已完成登录。');
         broadcastIdeLoginState({ loggedIn: true, user: verifyResult.user, message: '登录成功' });
         clearIdeLoginServer();
-    } catch (err) {
-        logError('[登录] 验证请求失败:', err?.message || err);
+    } catch (err: unknown) {
+        logError('[登录] 验证请求失败:', (err as { message?: string } | null | undefined)?.message || err);
         sendLoginHtml(res, '登录失败', '验证请求失败。');
         broadcastIdeLoginError('验证请求失败');
         clearIdeLoginServer();
@@ -1364,24 +1383,24 @@ function startIdeLoginFlow() {
         });
 
         ideLoginServer.on('error', (err) => {
-            logError('[登录] 本地回调服务失败:', err?.message || err);
+            logError('[登录] 本地回调服务失败:', (err as { message?: string } | null | undefined)?.message || err);
             broadcastIdeLoginError('本地回调服务启动失败');
             clearIdeLoginServer();
         });
 
-        ideLoginServer.listen(0, '127.0.0.1', async () => {
+        (ideLoginServer as http.Server).listen(0, '127.0.0.1', async () => {
             try {
-                const port = ideLoginServer.address().port;
+                const port = ((ideLoginServer as http.Server).address() as { port: number }).port;
                 const redirect = `http://127.0.0.1:${port}/callback`;
                 const loginUrl = `${AUTH_BASE}${AUTH_LOGIN_PATH}?redirect=${encodeURIComponent(redirect)}&service=${encodeURIComponent(AUTH_SERVICE)}&state=${encodeURIComponent(state)}`;
-                await shell.openExternal(loginUrl);
+                await electronShell.openExternal(loginUrl);
                 ideLoginTimeout = setTimeout(() => {
                     broadcastIdeLoginError('登录超时，请重试');
                     clearIdeLoginServer();
                 }, IDE_LOGIN_TIMEOUT_MS);
                 resolve({ ok: true });
-            } catch (err) {
-                logError('[登录] 打开浏览器失败:', err?.message || err);
+            } catch (err: unknown) {
+                logError('[登录] 打开浏览器失败:', (err as { message?: string } | null | undefined)?.message || err);
                 broadcastIdeLoginError('打开浏览器失败');
                 clearIdeLoginServer();
                 resolve({ ok: false, message: '打开浏览器失败' });
@@ -1400,13 +1419,13 @@ process.on('unhandledRejection', (reason, p) => {
     try { logger.logerror('[unhandledRejection]', { reason, promise: String(p) }); } catch (_) { }
 });
 
-global.logInfo = (...args) => { try { logger.logInfo(...args); } catch (_) { } };
-global.logwarn = (...args) => { try { logger.logwarn(...args); } catch (_) { } };
-global.logerror = (...args) => { try { logger.logerror(...args); } catch (_) { } };
-global.logWarn = global.logwarn;
-global.logError = global.logerror;
+(global as unknown as Record<string, (...args: unknown[]) => void>).logInfo = (...args: unknown[]) => { try { logger.logInfo(...args); } catch (_) { } };
+(global as unknown as Record<string, (...args: unknown[]) => void>).logwarn = (...args: unknown[]) => { try { logger.logwarn(...args); } catch (_) { } };
+(global as unknown as Record<string, (...args: unknown[]) => void>).logerror = (...args: unknown[]) => { try { logger.logerror(...args); } catch (_) { } };
+(global as unknown as Record<string, (...args: unknown[]) => void>).logWarn = (global as unknown as Record<string, (...args: unknown[]) => void>).logwarn;
+(global as unknown as Record<string, (...args: unknown[]) => void>).logError = (global as unknown as Record<string, (...args: unknown[]) => void>).logerror;
 
-function validateFileName(name) {
+function validateFileName(name: string) {
     if (!name || typeof name !== 'string') {
         return { valid: false, error: '名称不能为空' };
     }
@@ -1441,14 +1460,28 @@ function validateFileName(name) {
     return { valid: true, error: null };
 }
 
-const fileWatchRegistry = new Map();
+interface FileWatchEntry {
+    key: string;
+    resolvedPath: string;
+    watcher: fs.FSWatcher;
+    subscribers: Map<string, { count: number }>;
+    lastLocalSave: number;
+    lastEventSignature: string | null;
+    lastObservedMtime: number | null;
+    lastKnownExists: boolean;
+    lastKnownFingerprint: string | null;
+    pendingEventType: string | null;
+    eventTimer: NodeJS.Timeout | null;
+}
+
+const fileWatchRegistry = new Map<string, FileWatchEntry>();
 // A watcher is cheap in isolation, but a bulk rename can generate several events
 // for every open file.  Do not let that burst monopolize Electron's main process:
 // it also delivers save and child-process stdout IPC messages.
 const FILE_WATCH_EVENT_DEBOUNCE_MS = 120;
 const MAX_ACTIVE_FILE_WATCHERS = 512;
 
-function normalizeWatchKey(filePath) {
+function normalizeWatchKey(filePath: string) {
     if (!filePath || typeof filePath !== 'string') {
         return null;
     }
@@ -1456,20 +1489,20 @@ function normalizeWatchKey(filePath) {
         const resolved = path.resolve(filePath);
         const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
         return { key, resolved };
-    } catch (error) {
-        try { logger.logwarn('[FileWatch] 规范化路径失败', { filePath, error: error?.message || String(error) }); } catch (_) { }
+    } catch (error: unknown) {
+        try { logger.logwarn('[FileWatch] 规范化路径失败', { filePath, error: (error as { message?: string } | null | undefined)?.message || String(error) }); } catch (_) { }
         return null;
     }
 }
 
-function buildContentFingerprint(content) {
+function buildContentFingerprint(content: unknown) {
     const text = typeof content === 'string' ? content : String(content ?? '');
     const size = Buffer.byteLength(text, 'utf8');
     const hash = crypto.createHash('sha1').update(text, 'utf8').digest('hex');
     return `${size}:${hash}`;
 }
 
-function readFileContentFingerprint(filePath) {
+function readFileContentFingerprint(filePath: string) {
     try {
         const content = fs.readFileSync(filePath, 'utf8');
         return buildContentFingerprint(content);
@@ -1478,10 +1511,10 @@ function readFileContentFingerprint(filePath) {
     }
 }
 
-function writeUtf8FileIfChanged(filePath, content) {
+function writeUtf8FileIfChanged(filePath: string, content: unknown) {
     const nextContent = typeof content === 'string' ? content : String(content ?? '');
     const nextFingerprint = buildContentFingerprint(nextContent);
-    let currentFingerprint = null;
+    let currentFingerprint: string | null = null;
 
     if (fs.existsSync(filePath)) {
         currentFingerprint = readFileContentFingerprint(filePath);
@@ -1496,7 +1529,7 @@ function writeUtf8FileIfChanged(filePath, content) {
     }
 
     fs.writeFileSync(filePath, nextContent, 'utf8');
-    let mtimeMs = null;
+    let mtimeMs: number | null = null;
     try {
         mtimeMs = fs.statSync(filePath).mtimeMs;
     } catch (_) { }
@@ -1508,7 +1541,7 @@ function writeUtf8FileIfChanged(filePath, content) {
     };
 }
 
-function getSubscriberCount(entry) {
+function getSubscriberCount(entry: { subscribers?: Map<string, { count: number }> }) {
     if (!entry || !entry.subscribers) return 0;
     let total = 0;
     for (const info of entry.subscribers.values()) {
@@ -1519,7 +1552,7 @@ function getSubscriberCount(entry) {
     return total;
 }
 
-function disposeWatcher(entry, key) {
+function disposeWatcher(entry: { eventTimer?: NodeJS.Timeout | null; watcher?: { close: () => void } }, key: string) {
     if (!entry) return;
     if (entry.eventTimer) {
         try { clearTimeout(entry.eventTimer); } catch (_) { }
@@ -1531,24 +1564,24 @@ function disposeWatcher(entry, key) {
     }
 }
 
-function broadcastExternalChange(entry, payload) {
+function broadcastExternalChange(entry: { subscribers?: Map<string, { count: number }> }, payload: unknown) {
     if (!entry || !entry.subscribers) return;
     for (const [contentsId, info] of entry.subscribers.entries()) {
         if (!info || info.count <= 0) continue;
         try {
-            const target = webContents.fromId(contentsId);
+            const target = webContents.fromId(Number(contentsId));
             if (target && !target.isDestroyed()) {
                 target.send('external-file-changed', payload);
             } else {
                 entry.subscribers.delete(contentsId);
             }
-        } catch (error) {
-            try { logger.logwarn('[FileWatch] 推送变更失败', { contentsId, error: error?.message || String(error) }); } catch (_) { }
+        } catch (error: unknown) {
+            try { logger.logwarn('[FileWatch] 推送变更失败', { contentsId, error: (error as { message?: string } | null | undefined)?.message || String(error) }); } catch (_) { }
         }
     }
 }
 
-async function handleWatcherEvent(key, eventType) {
+async function handleWatcherEvent(key: string, eventType: string) {
     const entry = fileWatchRegistry.get(key);
     if (!entry) return;
 
@@ -1558,8 +1591,8 @@ async function handleWatcherEvent(key, eventType) {
     }
 
     let exists = false;
-    let mtimeMs = null;
-    let fingerprint = null;
+    let mtimeMs: number | null = null;
+    let fingerprint: string | null = null;
     try {
         const stat = await fs.promises.stat(entry.resolvedPath);
         exists = true;
@@ -1620,11 +1653,11 @@ async function handleWatcherEvent(key, eventType) {
     broadcastExternalChange(entry, payload);
 
     if (getSubscriberCount(entry) === 0) {
-        disposeWatcher(entry, key);
+        disposeWatcher(entry as { eventTimer?: NodeJS.Timeout; watcher?: { close: () => void } }, key);
     }
 }
 
-function markLocalSave(filePath, state = {}) {
+function markLocalSave(filePath: string, state: Record<string, unknown> = {}) {
     const normalized = normalizeWatchKey(filePath);
     if (!normalized) return;
     const entry = fileWatchRegistry.get(normalized.key);
@@ -1640,12 +1673,12 @@ function markLocalSave(filePath, state = {}) {
     }
 }
 
-function markLocalDeletion(filePath) {
+function markLocalDeletion(filePath: string) {
     const normalized = normalizeWatchKey(filePath);
     if (!normalized) return [];
 
     const now = Date.now();
-    const previousStates = [];
+    const previousStates = [] as unknown[];
     for (const entry of fileWatchRegistry.values()) {
         if (!entry?.resolvedPath) continue;
 
@@ -1673,18 +1706,19 @@ function markLocalDeletion(filePath) {
     return previousStates;
 }
 
-function restoreFileWatchStates(previousStates) {
+function restoreFileWatchStates(previousStates: unknown[] | undefined) {
     for (const state of previousStates || []) {
-        if (!state?.entry) continue;
-        state.entry.lastLocalSave = state.lastLocalSave;
-        state.entry.lastEventSignature = state.lastEventSignature;
-        state.entry.lastKnownExists = state.lastKnownExists;
-        state.entry.lastKnownFingerprint = state.lastKnownFingerprint;
-        state.entry.lastObservedMtime = state.lastObservedMtime;
+        const s = state as { entry?: { lastLocalSave?: number | undefined; lastEventSignature?: string | null | undefined; lastKnownExists?: boolean | undefined; lastKnownFingerprint?: string | null | undefined; lastObservedMtime?: number | null | undefined } | null; lastLocalSave?: number | undefined; lastEventSignature?: string | null | undefined; lastKnownExists?: boolean | undefined; lastKnownFingerprint?: string | null | undefined; lastObservedMtime?: number | null | undefined } | null | undefined;
+        if (!s?.entry) continue;
+        s.entry.lastLocalSave = s.lastLocalSave;
+        s.entry.lastEventSignature = s.lastEventSignature;
+        s.entry.lastKnownExists = s.lastKnownExists;
+        s.entry.lastKnownFingerprint = s.lastKnownFingerprint;
+        s.entry.lastObservedMtime = s.lastObservedMtime;
     }
 }
 
-function scheduleWatcherEvent(key, eventType) {
+function scheduleWatcherEvent(key: string, eventType: string) {
     const entry = fileWatchRegistry.get(key);
     if (!entry) return;
 
@@ -1698,40 +1732,40 @@ function scheduleWatcherEvent(key, eventType) {
         const pendingEventType = current.pendingEventType || 'change';
         current.pendingEventType = null;
         current.eventTimer = null;
-        handleWatcherEvent(key, pendingEventType).catch((error) => {
-            try { logger.logwarn('[FileWatch] 异步事件处理失败', { filePath: current.resolvedPath, error: error?.message || String(error) }); } catch (_) { }
+        handleWatcherEvent(key, pendingEventType).catch((error: unknown) => {
+            try { logger.logwarn('[FileWatch] 异步事件处理失败', { filePath: current.resolvedPath, error: (error as { message?: string } | null | undefined)?.message || String(error) }); } catch (_) { }
         });
     }, FILE_WATCH_EVENT_DEBOUNCE_MS);
 }
 
-function removeRendererWatchers(contentsId) {
+function removeRendererWatchers(contentsId: number) {
     if (!contentsId) return;
     for (const [key, entry] of Array.from(fileWatchRegistry.entries())) {
-        if (!entry?.subscribers || !entry.subscribers.has(contentsId)) continue;
-        entry.subscribers.delete(contentsId);
+        if (!entry?.subscribers || !entry.subscribers.has(String(contentsId))) continue;
+        entry.subscribers.delete(String(contentsId));
         if (getSubscriberCount(entry) === 0) {
-            disposeWatcher(entry, key);
+            disposeWatcher(entry as { eventTimer?: NodeJS.Timeout; watcher?: { close: () => void } }, key);
         }
     }
 }
 
 function disposeAllFileWatchers() {
     for (const [key, entry] of Array.from(fileWatchRegistry.entries())) {
-        disposeWatcher(entry, key);
+        disposeWatcher(entry as { eventTimer?: NodeJS.Timeout; watcher?: { close: () => void } }, key);
     }
 }
 
-const EXTERNAL_OPEN_SUPPORTED_EXTENSIONS = new Set(['.cpp', '.c', '.cc', '.cxx', '.h', '.hpp']);
-const pendingExternalOpenQueue = [];
-const pendingExternalFolderQueue = [];
+const EXTERNAL_OPEN_SUPPORTED_EXTENSIONS = new Set<string>(['.cpp', '.c', '.cc', '.cxx', '.h', '.hpp']);
+const pendingExternalOpenQueue: string[] = [];
+const pendingExternalFolderQueue: string[] = [];
 let rendererReadyForExternalOpens = false;
 let processingExternalOpenQueue = false;
 let skipAutoOpenWorkspace = false;
-let pendingStartupWorkspaceToOpen = null;
+let pendingStartupWorkspaceToOpen: string | null = null;
 // Tracks the currently open workspace (folder) as reported by the renderer.
 // Used to avoid forcibly changing the workspace when an external file is opened
 // while a workspace is already open (e.g. double-clicking a .cpp file in Explorer).
-let currentExternalWorkspacePath = null;
+let currentExternalWorkspacePath: string | null = null;
 
 function getDefaultSettings() {
     let compilerArgs = '-std=c++14 -O2 -static';
@@ -1779,13 +1813,13 @@ function getDefaultSettings() {
         receiveBetaUpdates: false,
         markdownMode: 'split',
         lastUpdateCheck: '1970-01-01',
-        pendingUpdate: null, // 待安装的更新信息
-        postInstallNotice: null, // 待展示的更新完成提示
+        pendingUpdate: null as Record<string, unknown> | null, // 待安装的更新信息
+        postInstallNotice: null as Record<string, unknown> | null, // 待展示的更新完成提示
         lastOpen: '', // 最后打开的工作区路径
         autoOpenLastWorkspace: true,
-        recentFiles: [], // 最近使用的文件列表
-        fileHistory: [], // 最近打开的文件历史（按打开时间排序）
-        lastOpenTabs: [], // 上次会话打开的标签页列表（用于自动恢复）
+        recentFiles: [] as { path: string; name: string; lastAccessed: string }[], // 最近使用的文件列表
+        fileHistory: [] as { path: string; name: string; lastOpened: string }[], // 最近打开的文件历史（按打开时间排序）
+        lastOpenTabs: [] as { filePath: string }[], // 上次会话打开的标签页列表（用于自动恢复）
         codeSnippets: [],
         windowOpacity: 1.0,
         glassEffectEnabled: false,
@@ -1838,18 +1872,18 @@ function getDefaultClangFormatStyle() {
     };
 }
 
-function normalizeClangFormatStyle(raw = null) {
+function normalizeClangFormatStyle(raw: Record<string, unknown> | null = null) {
     const defaults = getDefaultClangFormatStyle();
-    const normalized = { ...defaults };
+    const normalized: Record<string, unknown> = { ...defaults };
     if (!raw || typeof raw !== 'object') {
         return normalized;
     }
 
-    const toInt = (value, fallback) => {
-        const parsed = parseInt(value, 10);
+    const toInt = (value: unknown, fallback: number) => {
+        const parsed = parseInt(value as string, 10);
         return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
     };
-    const toBool = (value, fallback) => {
+    const toBool = (value: unknown, fallback: boolean) => {
         if (typeof value === 'boolean') return value;
         if (typeof value === 'string') {
             const lowered = value.trim().toLowerCase();
@@ -1858,7 +1892,7 @@ function normalizeClangFormatStyle(raw = null) {
         }
         return fallback;
     };
-    const toEnum = (value, allowed, fallback) => {
+    const toEnum = (value: unknown, allowed: string[], fallback: string) => {
         const rawValue = String(value || '').trim();
         if (!rawValue) return fallback;
         const matched = allowed.find((item) => item.toLowerCase() === rawValue.toLowerCase());
@@ -1867,7 +1901,7 @@ function normalizeClangFormatStyle(raw = null) {
 
     normalized.BasedOnStyle = toEnum(raw.BasedOnStyle, ['LLVM', 'Google', 'Mozilla', 'Chromium', 'Microsoft', 'WebKit'], defaults.BasedOnStyle);
     normalized.IndentWidth = toInt(raw.IndentWidth, defaults.IndentWidth);
-    normalized.TabWidth = toInt(raw.TabWidth, normalized.IndentWidth);
+    normalized.TabWidth = toInt(raw.TabWidth, Number(normalized.IndentWidth));
     normalized.UseTab = toEnum(raw.UseTab, ['Never', 'ForIndentation', 'ForContinuationAndIndentation', 'Always'], defaults.UseTab);
     normalized.ColumnLimit = toInt(raw.ColumnLimit, defaults.ColumnLimit);
     normalized.BreakBeforeBraces = toEnum(raw.BreakBeforeBraces, ['Attach', 'LLVM', 'Stroustrup', 'Allman', 'GNU', 'Mozilla', 'WebKit', 'Custom'], defaults.BreakBeforeBraces);
@@ -1892,11 +1926,11 @@ function normalizeClangFormatStyle(raw = null) {
     return normalized;
 }
 
-function normalizeSettingsRuntimeShape(nextSettings) {
+function normalizeSettingsRuntimeShape(nextSettings: Record<string, unknown>) {
     if (!nextSettings || typeof nextSettings !== 'object') {
         return nextSettings;
     }
-    const style = normalizeClangFormatStyle(nextSettings.clangFormatStyle || nextSettings.clangFormat || null);
+    const style = normalizeClangFormatStyle((nextSettings.clangFormatStyle as Record<string, unknown> | null) || (nextSettings.clangFormat as Record<string, unknown> | null) || null);
     nextSettings.clangFormatStyle = style;
     if (typeof nextSettings.clangFormatRaw !== 'string' || !nextSettings.clangFormatRaw.trim()) {
         nextSettings.clangFormatRaw = [
@@ -1922,13 +1956,13 @@ function normalizeSettingsRuntimeShape(nextSettings) {
     return nextSettings;
 }
 
-let settings = getDefaultSettings();
+let settings: ReturnType<typeof getDefaultSettings> & { gdbPath?: string } = getDefaultSettings();
 
 let isUpdateDownloading = false; // 是否正在下载更新
-let currentDownloadingVersion = null; // 正在下载的版本
+let currentDownloadingVersion: string | null = null; // 正在下载的版本
 let currentUpdateDownloadProgress = 0; // 更新下载进度(0-100)
 let isAutoUpdateCheckInProgress = false; // 启动自动检查更新是否进行中
-let pendingInstallerLaunch = null; // 退出后待启动的安装程序
+let pendingInstallerLaunch: { installerPath: string; installerArgs: string[]; requestedAt: number } | null = null; // 退出后待启动的安装程序
 let pendingInstallerLaunchArmed = false;
 let pendingUpdateQuitPromptInProgress = false;
 let allowQuitForPendingUpdateInstall = false;
@@ -1936,7 +1970,7 @@ let quitAbortedForUpdatePrompt = false;
 let installerLaunchOnQuitHooked = false;
 
 function hasPendingUpdateToInstall() {
-    const pending = settings?.pendingUpdate;
+    const pending = (settings as { pendingUpdate?: { installerPath?: string } | null })?.pendingUpdate;
     if (!pending || !pending.installerPath) {
         return false;
     }
@@ -1957,16 +1991,16 @@ function buildWindowsSilentInstallArgs() {
 // 安装包文件名里带版本号（OICPP-1.6.2-Setup.exe / OICPP-1.6.2-beta2-Setup.exe）。
 // 服务器 filelist 与 checkUpdate 的版本字段曾经出现过不一致，结果把 beta 包当成
 // 正式版下发（用户升到 1.6.2 后实际装的仍是 1.6.2-beta1）。
-function extractVersionFromInstallerName(fileName) {
+function extractVersionFromInstallerName(fileName: string) {
     const match = String(fileName || '').match(/^OICPP-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-Setup\.[A-Za-z0-9]+$/i);
     return match ? match[1] : '';
 }
 
-function normalizeVersionText(version) {
+function normalizeVersionText(version: string) {
     return String(version || '').trim().replace(/^v/i, '').toLowerCase();
 }
 
-function versionsEqual(a, b) {
+function versionsEqual(a: string, b: string) {
     const na = normalizeVersionText(a);
     const nb = normalizeVersionText(b);
     return !!na && na === nb;
@@ -1975,13 +2009,13 @@ function versionsEqual(a, b) {
 // 根据用户所在通道挑选要比较的版本：
 // - 正式通道只能接受稳定版，绝不能用 latestVersion（服务器可能返回 beta）
 // - Beta 通道在稳定版与预览版中取更高的那个，避免永远停在旧 beta
-function pickUpdateTargetVersion(updateInfo) {
+function pickUpdateTargetVersion(updateInfo: Record<string, unknown>) {
     if (!updateInfo || typeof updateInfo !== 'object') return '';
 
     const stable = String(updateInfo.latestStableVersion || '').trim();
     const preview = String(updateInfo.latestPreviewVersion || '').trim();
     const generic = String(updateInfo.latestVersion || '').trim();
-    const isPreRelease = (version) => /-[0-9A-Za-z]/.test(String(version || '').trim());
+    const isPreRelease = (version: string) => /-[0-9A-Za-z]/.test(String(version || '').trim());
 
     const candidates = settings?.receiveBetaUpdates === true
         ? [stable, preview, generic]
@@ -1997,9 +2031,10 @@ function pickUpdateTargetVersion(updateInfo) {
     return best;
 }
 
-function isValidPendingUpdate(pending) {
+function isValidPendingUpdate(pending: unknown) {
     if (!pending || typeof pending !== 'object') return false;
-    const installerPath = pending.installerPath;
+    const p = pending as Record<string, unknown>;
+    const installerPath = p.installerPath;
     if (!installerPath || typeof installerPath !== 'string') return false;
     const installerDir = path.join(os.homedir(), '.oicpp');
     const base = path.basename(installerPath);
@@ -2009,7 +2044,7 @@ function isValidPendingUpdate(pending) {
     // 文件名里的版本必须与记录的待安装版本一致，否则拒绝安装：
     // 旧记录可能把 OICPP-1.6.2-beta1-Setup.exe 记成“1.6.2”，导致降级/回滚。
     const fileVersion = extractVersionFromInstallerName(base);
-    if (fileVersion && pending.version && !versionsEqual(fileVersion, pending.version)) {
+    if (fileVersion && p.version && !versionsEqual(fileVersion, String(p.version))) {
         return false;
     }
     return true;
@@ -2017,11 +2052,11 @@ function isValidPendingUpdate(pending) {
 
 function armPendingUpdateSilentInstallOnQuit(reason = '退出应用') {
     if (process.platform !== 'win32') return;
-    const pending = settings?.pendingUpdate;
+    const pending = (settings as { pendingUpdate?: { installerPath?: string; autoInstallOnQuit?: boolean; installAttempts?: unknown; version?: string; description?: string } | null })?.pendingUpdate;
     if (!pending || !pending.installerPath || !pending.autoInstallOnQuit) return;
     if (!isValidPendingUpdate(pending)) {
         logWarn('[更新] 忽略非法安装包路径:', pending.installerPath);
-        delete settings.pendingUpdate;
+        delete (settings as { pendingUpdate?: Record<string, unknown> | null }).pendingUpdate;
         saveSettings();
         return;
     }
@@ -2039,7 +2074,7 @@ function armPendingUpdateSilentInstallOnQuit(reason = '退出应用') {
     };
     saveSettings();
 
-    armInstallerLaunchOnQuit(pending.installerPath, buildWindowsSilentInstallArgs());
+    armInstallerLaunchOnQuit(String(pending.installerPath), buildWindowsSilentInstallArgs());
 }
 
 function showPostInstallNoticeIfNeeded() {
@@ -2056,12 +2091,12 @@ function showPostInstallNoticeIfNeeded() {
             const attempts = Number(settings.pendingUpdate?.installAttempts) || 0;
             logWarn('[更新] 静默安装未生效:', { currentVersion: APP_VERSION, targetVersion, attempts });
             if (attempts >= 2) {
-                if (settings.pendingUpdate && versionsEqual(settings.pendingUpdate.version, targetVersion)) {
-                    delete settings.pendingUpdate;
+                if (settings.pendingUpdate && versionsEqual(String((settings.pendingUpdate as Record<string, unknown>).version), targetVersion)) {
+                    delete (settings as { pendingUpdate?: Record<string, unknown> | null }).pendingUpdate;
                 }
                 setTimeout(() => {
                     try {
-                        dialog.showMessageBox(mainWindow, {
+                        dialog.showMessageBox(mainWindow as BrowserWindow, {
                             type: 'warning',
                             title: '更新未完成',
                             message: `更新到 ${targetVersion} 未成功`,
@@ -2074,7 +2109,7 @@ function showPostInstallNoticeIfNeeded() {
                 notifyUser('更新未完成', `仍为 ${APP_VERSION}，新版本 ${targetVersion} 未能安装，将在下次退出时重试。`, 'error');
             }
         }
-        delete settings.postInstallNotice;
+        delete (settings as { postInstallNotice?: Record<string, unknown> | null }).postInstallNotice;
         saveSettings();
         return;
     }
@@ -2083,7 +2118,7 @@ function showPostInstallNoticeIfNeeded() {
     const detail = desc || '本次更新未提供额外更新说明。';
     setTimeout(() => {
         try {
-            dialog.showMessageBox(mainWindow, {
+            dialog.showMessageBox(mainWindow as BrowserWindow, {
                 type: 'info',
                 title: '更新完成',
                 message: `OICPP IDE 已更新到 ${APP_VERSION}`,
@@ -2096,9 +2131,9 @@ function showPostInstallNoticeIfNeeded() {
     // 启动阶段可能已注册的旧安装包启动任务，避免下次退出时再次尝试运行它。
     pendingInstallerLaunch = null;
     pendingInstallerLaunchArmed = false;
-    delete settings.postInstallNotice;
-    if (settings.pendingUpdate && versionsEqual(settings.pendingUpdate.version, APP_VERSION)) {
-        delete settings.pendingUpdate;
+    delete (settings as { postInstallNotice?: Record<string, unknown> | null }).postInstallNotice;
+    if (settings.pendingUpdate && versionsEqual(String((settings.pendingUpdate as Record<string, unknown>).version), APP_VERSION)) {
+        delete (settings as { pendingUpdate?: Record<string, unknown> | null }).pendingUpdate;
     }
     saveSettings();
     broadcastUpdateDownloadState();
@@ -2113,8 +2148,8 @@ function promptForPendingUpdateInstallQuit() {
     }
 
     pendingUpdateQuitPromptInProgress = true;
-    const ownerWindow = (mainWindow && !mainWindow.isDestroyed()) ? mainWindow : undefined;
-    dialog.showMessageBox(ownerWindow, {
+    const ownerWindow = (mainWindow && !mainWindow?.isDestroyed()) ? mainWindow : undefined;
+    dialog.showMessageBox(ownerWindow as BrowserWindow, {
         type: 'info',
         title: '即将安装更新',
         message: 'OICPP 将在退出后自动安装更新',
@@ -2123,7 +2158,7 @@ function promptForPendingUpdateInstallQuit() {
         defaultId: 0,
         cancelId: 1,
         noLink: true
-    }).then((result) => {
+    }).then((result: { response: number }) => {
         pendingUpdateQuitPromptInProgress = false;
         if (result.response !== 0) {
             handleCancelledUpdateQuitPrompt();
@@ -2142,11 +2177,11 @@ function promptForPendingUpdateInstallQuit() {
 function handleCancelledUpdateQuitPrompt() {
     allowQuitForPendingUpdateInstall = false;
 
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow && !mainWindow?.isDestroyed()) {
         try {
             if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.show();
-            mainWindow.focus();
+            mainWindow?.show();
+            mainWindow?.focus();
         } catch (_) { }
         return;
     }
@@ -2165,7 +2200,7 @@ function quitForPendingUpdateInstall(reason = '更新安装') {
     allowQuitForPendingUpdateInstall = true;
     pendingUpdateQuitPromptInProgress = false;
 
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow && !mainWindow?.isDestroyed()) {
         armAllowMainWindowClose(SAVE_ALL_TIMEOUT + 10000);
         requestSaveAllAndClose(reason);
     } else {
@@ -2181,12 +2216,12 @@ function quitForPendingUpdateInstall(reason = '更新安装') {
     }, SAVE_ALL_TIMEOUT + 15000);
 }
 
-function notifyUser(title, body, level = 'info') {
+function notifyUser(title: string, body: string, level = 'info') {
     const safeTitle = String(title || 'OICPP IDE');
     const safeBody = String(body || '');
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow && !mainWindow?.isDestroyed()) {
         try {
-            mainWindow.webContents.send('app-toast', {
+            mainWindow?.webContents.send('app-toast', {
                 type: level,
                 message: safeBody ? `${safeTitle}: ${safeBody}` : safeTitle
             });
@@ -2234,14 +2269,14 @@ function refreshNativeUpdateMenuState() {
         item.label = buildUpdateMenuLabel(state);
         item.enabled = !state.downloading && !state.autoChecking && !state.pendingInstall;
     } catch (error) {
-        try { logWarn('[更新] 刷新原生菜单状态失败:', error?.message || error); } catch (_) { }
+        try { logWarn('[更新] 刷新原生菜单状态失败:', (error as { message?: string } | null | undefined)?.message || error); } catch (_) { }
     }
 }
 
 function broadcastUpdateDownloadState(extra = {}) {
     const state = { ...getUpdateDownloadState(), ...extra };
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        try { mainWindow.webContents.send('update-download-status', state); } catch (_) { }
+    if (mainWindow && !mainWindow?.isDestroyed()) {
+        try { mainWindow?.webContents.send('update-download-status', state); } catch (_) { }
     }
     refreshNativeUpdateMenuState();
 }
@@ -2258,7 +2293,7 @@ function setAutoUpdateCheckInProgress(inProgress = false) {
     broadcastUpdateDownloadState();
 }
 
-function normalizeCompilerArgsForPlatform(inputArgs, platform = process.platform) {
+function normalizeCompilerArgsForPlatform(inputArgs: unknown, platform = process.platform) {
     const raw = typeof inputArgs === 'string' ? inputArgs : String(inputArgs || '');
     if (platform !== 'darwin') {
         return raw;
@@ -2266,7 +2301,7 @@ function normalizeCompilerArgsForPlatform(inputArgs, platform = process.platform
     return raw.replace(/\s-static\b/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function normalizeRunModeForPlatform(inputRunMode, platform = process.platform) {
+function normalizeRunModeForPlatform(inputRunMode: unknown, platform = process.platform) {
     if (platform === 'darwin' || platform === 'linux') {
         return 'integrated-terminal';
     }
@@ -2282,8 +2317,8 @@ function resolveLinuxConsoleTerminalTemplate() {
     }
 
     const settingsTemplate = String(
-        settings?.consoleTerminalTemplate
-        || settings?.debugConsoleTerminal
+        (settings as { consoleTerminalTemplate?: string }).consoleTerminalTemplate
+        || (settings as { debugConsoleTerminal?: string }).debugConsoleTerminal
         || ''
     ).trim();
     if (settingsTemplate) {
@@ -2293,13 +2328,13 @@ function resolveLinuxConsoleTerminalTemplate() {
     return 'xterm -T $TITLE -e';
 }
 
-let debugProcess = null;
-let debugSession = null;
-let breakpoints = new Map();
-let currentOpenFile = null;
+let debugProcess: ChildProcess | null = null;
+let debugSession: unknown | null = null;
+let breakpoints = new Map<string, unknown>();
+let currentOpenFile: string | null = null;
 let isDebugging = false;
-let debugSessionRootDir = null;
-let lastDebugCommand = null;
+let debugSessionRootDir: string | null = null;
+let lastDebugCommand: string | null = null;
 let autoSkipInternalCounter = 0;
 let _debugShellPid = 0;
 let _debugInferiorPid = 0;
@@ -2327,7 +2362,7 @@ if (!singleInstanceLock) {
                 processExternalOpenQueue();
             }
         } catch (err) {
-            logWarn('处理 second-instance 参数失败:', err?.message || err);
+            logWarn('处理 second-instance 参数失败:', (err as { message?: string } | null | undefined)?.message || err);
         }
 
         if (mainWindow) {
@@ -2339,10 +2374,10 @@ if (!singleInstanceLock) {
     });
 }
 
-function broadcastCurrentVariablesSnapshot(targetEvent = null) {
-    if (!gdbDebugger || !gdbDebugger.isRunning) return;
+function broadcastCurrentVariablesSnapshot(targetEvent: { reply?: (channel: string, ...args: unknown[]) => void } | null = null) {
+    if (!gdbDebugger || !gdbDebugger?.isRunning) return;
     try {
-        const snapshot = gdbDebugger.getVariables ? gdbDebugger.getVariables() : null;
+        const snapshot = gdbDebugger && gdbDebugger.getVariables ? gdbDebugger.getVariables() : null;
         if (!snapshot) return;
         const payload = {
             local: snapshot.local || {},
@@ -2352,23 +2387,23 @@ function broadcastCurrentVariablesSnapshot(targetEvent = null) {
         if (targetEvent && typeof targetEvent.reply === 'function') {
             try { targetEvent.reply('debug-variables-updated', payload); } catch (_) { }
         }
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            try { mainWindow.webContents.send('debug-variables-updated', payload); } catch (_) { }
+        if (mainWindow && !mainWindow?.isDestroyed()) {
+            try { mainWindow?.webContents.send('debug-variables-updated', payload); } catch (_) { }
         }
     } catch (err) {
-        try { logWarn('[主进程] 广播变量快照失败:', err?.message || err); } catch (_) { }
+        try { logWarn('[主进程] 广播变量快照失败:', (err as { message?: string } | null | undefined)?.message || err); } catch (_) { }
     }
 }
 
-function normalizePathLowerCase(p) {
+function normalizePathLowerCase(p: string | null) {
     try {
-        return path.resolve(p).replace(/\\/g, '/').toLowerCase();
+        return path.resolve(p as string).replace(/\\/g, '/').toLowerCase();
     } catch (_) {
         return String(p || '').replace(/\\/g, '/').toLowerCase();
     }
 }
 
-function isFrameOutsideUserCode(frameFile) {
+function isFrameOutsideUserCode(frameFile: string) {
     const raw = String(frameFile || '').trim();
     if (!raw || raw === '??' || raw.startsWith('<') || raw.startsWith('[')) {
         return true;
@@ -2399,7 +2434,7 @@ function getConsolePauserTargetPath() {
     return path.join(os.homedir(), '.oicpp', 'consolepauser.exe');
 }
 
-function getCompilerRuntimeBinPaths(compilerPath) {
+function getCompilerRuntimeBinPaths(compilerPath: string) {
     if (!compilerPath || !fs.existsSync(compilerPath)) {
         return [];
     }
@@ -2413,7 +2448,7 @@ function getCompilerRuntimeBinPaths(compilerPath) {
     ].filter(p => fs.existsSync(p));
 }
 
-async function ensureConsolePauserExecutable(compilerPath) {
+async function ensureConsolePauserExecutable(compilerPath: string) {
     if (process.platform !== 'win32') {
         return null;
     }
@@ -2432,25 +2467,25 @@ async function ensureConsolePauserExecutable(compilerPath) {
 
     const sourcePath = path.join(oicppDir, 'consolepauser.cpp');
 
-    const { spawn } = require('child_process');
 
-    const decodeBufferAuto = (buffer) => {
+
+    const decodeBufferAuto = (buffer: Buffer) => {
         if (!buffer || buffer.length === 0) return '';
         try {
             const encoding = detectEncoding(buffer);
             if (encoding === 'utf8') return buffer.toString('utf8');
         } catch (_) { }
         try {
-            const iconv = require('iconv-lite');
+            const iconv = require('iconv-lite') as { encode: (s: string, encoding: string) => Buffer; decode: (buffer: Buffer, encoding: string) => string };
             return iconv.decode(buffer, 'gbk');
         } catch (_) {
             return buffer.toString('utf8');
         }
     };
 
-    const writeSource = (mode) => {
+    const writeSource = (mode: string) => {
         if (mode === 'gbk') {
-            const iconv = require('iconv-lite');
+            const iconv = require('iconv-lite') as { encode: (s: string, encoding: string) => Buffer; decode: (buffer: Buffer, encoding: string) => string };
             const gbkBuffer = iconv.encode(CONSOLE_PAUSER_SOURCE, 'gbk');
             fs.writeFileSync(sourcePath, gbkBuffer);
             return;
@@ -2458,7 +2493,7 @@ async function ensureConsolePauserExecutable(compilerPath) {
         fs.writeFileSync(sourcePath, CONSOLE_PAUSER_SOURCE, 'utf8');
     };
 
-    const compileOnce = async (extraArgs = []) => {
+    const compileOnce = async (extraArgs: string[] = []): Promise<{ code: number; stdout: string; stderr: string }> => {
         const baseArgs = ['-O2', '-o', consolePauserPath, sourcePath];
         const args = [...extraArgs, ...baseArgs];
         const env = {
@@ -2474,30 +2509,30 @@ async function ensureConsolePauserExecutable(compilerPath) {
                 shell: false
             });
 
-            const stdoutChunks = [];
-            const stderrChunks = [];
+            const stdoutChunks: Buffer[] = [];
+            const stderrChunks: Buffer[] = [];
 
-            child.stdout.on('data', (data) => {
+            child.stdout.on('data', (data: Buffer) => {
                 stdoutChunks.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
             });
 
-            child.stderr.on('data', (data) => {
+            child.stderr.on('data', (data: Buffer) => {
                 stderrChunks.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
             });
 
-            child.on('close', (code) => {
+            child.on('close', (code: number | null) => {
                 resolve({
-                    code,
+                    code: code as number,
                     stdout: decodeBufferAuto(Buffer.concat(stdoutChunks)),
                     stderr: decodeBufferAuto(Buffer.concat(stderrChunks))
                 });
             });
 
-            child.on('error', (error) => {
+            child.on('error', (error: Error) => {
                 resolve({
                     code: -1,
                     stdout: '',
-                    stderr: String(error?.message || error || '')
+                    stderr: String((error as { message?: string } | null | undefined)?.message || error || '')
                 });
             });
         });
@@ -2516,7 +2551,7 @@ async function ensureConsolePauserExecutable(compilerPath) {
         { name: 'gbk-default', sourceMode: 'gbk', args: [] }
     ];
 
-    const failures = [];
+    const failures = [] as unknown[];
     for (const strategy of strategies) {
         if (strategy.sourceMode === 'gbk' && !iconvAvailable) {
             continue;
@@ -2534,7 +2569,7 @@ async function ensureConsolePauserExecutable(compilerPath) {
     throw new Error(`自动构建consolepauser.exe失败。${failures.join(' | ')}`);
 }
 
-function findCompilerExecutable(baseDir) {
+function findCompilerExecutable(baseDir: string) {
     logInfo('[查找编译器] 开始在目录中查找:', baseDir);
 
     const commonPaths = [
@@ -2580,9 +2615,9 @@ function findCompilerExecutable(baseDir) {
     return null;
 }
 
-function walkDir(dir) {
-    const files = [];
-    function walk(currentDir) {
+function walkDir(dir: string) {
+    const files: string[] = [];
+    function walk(currentDir: string) {
         try {
             const items = fs.readdirSync(currentDir);
             for (const item of items) {
@@ -2595,12 +2630,12 @@ function walkDir(dir) {
                     } else {
                         files.push(fullPath);
                     }
-                } catch (error) {
-                    logInfo('[查找编译器] 跳过无法访问的文件:', fullPath, error.message);
+                } catch (error: unknown) {
+                    logInfo('[查找编译器] 跳过无法访问的文件:', fullPath, (error as Error).message);
                 }
             }
-        } catch (error) {
-            logInfo('[查找编译器] 无法读取目录:', currentDir, error.message);
+        } catch (error: unknown) {
+            logInfo('[查找编译器] 无法读取目录:', currentDir, (error as Error).message);
         }
     }
     walk(dir);
@@ -2627,7 +2662,7 @@ ipcMain.handle('get-build-info', () => {
 });
 
 function requestSaveAllAndClose(context = '关闭窗口') {
-    if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!mainWindow || mainWindow?.isDestroyed()) {
         return;
     }
     
@@ -2635,7 +2670,7 @@ function requestSaveAllAndClose(context = '关闭窗口') {
         const onComplete = () => {
             clearTimeout(timeout);
             cleanup();
-            if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow && !mainWindow?.isDestroyed()) {
                 mainWindow.close();
             }
         };
@@ -2655,38 +2690,39 @@ function requestSaveAllAndClose(context = '关闭窗口') {
             try { logWarn(`[${context}] 等待保存完成超时，窗口保持打开`); } catch (_) { }
         }, SAVE_ALL_TIMEOUT);
 
-        mainWindow.webContents.send('request-save-all');
+        mainWindow?.webContents.send('request-save-all');
         ipcMain.once('save-all-complete', onComplete);
         ipcMain.once('save-all-failed', onFailed);
-    } catch (e) {
-        try { logWarn(`[${context}] 发送保存请求失败，直接关闭:`, e?.message || String(e)); } catch (_) { }
-        if (mainWindow && !mainWindow.isDestroyed()) {
+    } catch (e: unknown) {
+        try { logWarn(`[${context}] 发送保存请求失败，直接关闭:`, (e as { message?: string } | null | undefined)?.message || String(e)); } catch (_) { }
+        if (mainWindow && !mainWindow?.isDestroyed()) {
             mainWindow.close();
         }
     }
 }
 
 function requestCloseWithoutSave(context = '关闭窗口') {
-    if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!mainWindow || mainWindow?.isDestroyed()) {
         return;
     }
     try {
         armAllowMainWindowClose();
         mainWindow.close();
-    } catch (e) {
-        try { logWarn(`[${context}] 丢弃保存关闭失败:`, e?.message || String(e)); } catch (_) { }
+    } catch (e: unknown) {
+        try { logWarn(`[${context}] 丢弃保存关闭失败:`, (e as { message?: string } | null | undefined)?.message || String(e)); } catch (_) { }
     }
 }
 
-function applyMacWindowButtonPosition(targetWindow) {
+function applyMacWindowButtonPosition(targetWindow: BrowserWindow) {
     if (process.platform !== 'darwin' || !targetWindow || targetWindow.isDestroyed()) {
         return;
     }
 
-    const setButtonPosition = typeof targetWindow.setWindowButtonPosition === 'function'
-        ? targetWindow.setWindowButtonPosition.bind(targetWindow)
-        : (typeof targetWindow.setTrafficLightPosition === 'function'
-            ? targetWindow.setTrafficLightPosition.bind(targetWindow)
+    const win = targetWindow as { setWindowButtonPosition?: (position: { x: number; y: number }) => void; setTrafficLightPosition?: (position: { x: number; y: number }) => void };
+    const setButtonPosition = typeof win.setWindowButtonPosition === 'function'
+        ? win.setWindowButtonPosition.bind(targetWindow)
+        : (typeof win.setTrafficLightPosition === 'function'
+            ? win.setTrafficLightPosition.bind(targetWindow)
             : null);
 
     if (!setButtonPosition) {
@@ -2724,15 +2760,16 @@ function createWindow() {
         icon: getUserIconPath(),
         frame: false,
         titleBarStyle: 'hidden',
-        trafficLightPosition: isMacPlatform ? { x: 1124, y: 8 } : undefined,
+        trafficLightPosition: isMacPlatform ? { x: 1124, y: 8 } : undefined as { x: number; y: number } | undefined,
         opacity: settings.windowOpacity || 1.0,
         show: false
-    });
+    } as ConstructorParameters<typeof BrowserWindow>[0]);
 
-    if (isMacPlatform) {
-        applyMacWindowButtonPosition(mainWindow);
-        mainWindow.on('resize', () => {
-            applyMacWindowButtonPosition(mainWindow);
+    if (isMacPlatform && mainWindow) {
+        const mw = mainWindow;
+        applyMacWindowButtonPosition(mw);
+        mw.on('resize', () => {
+            applyMacWindowButtonPosition(mw);
         });
     }
 
@@ -2783,7 +2820,7 @@ function createWindow() {
     mainWindow.loadFile('src/renderer/index.html');
 
     // 阻止主窗口被导航到远程页面：preload 桥接在新页面中仍然生效，后果等同 RCE。
-    const isAllowedAppUrl = (targetUrl) => {
+    const isAllowedAppUrl = (targetUrl: string) => {
         try {
             const parsed = new URL(targetUrl);
             if (parsed.protocol !== 'file:') return false;
@@ -2825,16 +2862,16 @@ function createWindow() {
     }
 
     mainWindow.once('ready-to-show', () => {
-        mainWindow.show();
+        mainWindow?.show();
 
-        mainWindow.webContents.send('settings-loaded', getPublicSettingsSnapshot());
+        mainWindow?.webContents.send('settings-loaded', getPublicSettingsSnapshot());
 
         (function autoOpenWorkspace() {
             if (skipAutoOpenWorkspace) {
                 logInfo('[启动] 检测到外部文件打开请求，跳过自动恢复工作区');
                 return;
             }
-            let target = null;
+            let target: string | null = null;
             if (settings.autoOpenLastWorkspace === false) {
                 logInfo('[启动] 已关闭自动恢复工作区');
                 return;
@@ -2843,7 +2880,7 @@ function createWindow() {
                 target = settings.lastOpen;
             } else if (Array.isArray(settings.recentFiles) && settings.recentFiles.length > 0) {
                 for (const rf of settings.recentFiles) {
-                    const p = typeof rf === 'string' ? rf : rf.path;
+                    const p = typeof rf === 'string' ? rf : (rf as { path?: string }).path;
                     if (p && fs.existsSync(p)) { target = p; break; }
                 }
             }
@@ -2861,7 +2898,7 @@ function createWindow() {
 
         setAutoUpdateCheckInProgress(true);
         checkDailyUpdate()
-            .catch(err => logError('启动时检查更新失败:', err))
+            .catch((err: unknown) => logError('启动时检查更新失败:', err))
             .finally(() => {
                 setAutoUpdateCheckInProgress(false);
             });
@@ -2870,8 +2907,8 @@ function createWindow() {
         setTimeout(async () => {
             try {
                 // 如果有待处理的更新，保留其安装包
-                const keepFile = settings.pendingUpdate?.installerPath || null;
-                await cleanupOldInstallers(keepFile);
+                const keepFile: string | null = (settings as { pendingUpdate?: { installerPath?: string } | null })?.pendingUpdate?.installerPath || null;
+                await cleanupOldInstallers(keepFile as string | null | undefined);
             } catch (err) {
                 logWarn('[启动] 清理旧安装包失败:', err);
             }
@@ -2880,7 +2917,7 @@ function createWindow() {
         try { restoreSettingsBackupLinux(); ensureUserIconForLinux(); } catch (_) { }
     });
 
-    mainWindow.on('close', (e) => {
+    mainWindow?.on('close', (e) => {
         try {
             if (allowMainWindowClose) {
                 return;
@@ -2900,12 +2937,12 @@ function createWindow() {
 
             requestRendererCloseConfirmation('关闭窗口');
         } catch (err) {
-            try { logWarn('[关闭窗口] close 事件拦截失败，已阻止关闭:', err?.message || String(err)); } catch (_) { }
+            try { logWarn('[关闭窗口] close 事件拦截失败，已阻止关闭:', (err as { message?: string } | null | undefined)?.message || String(err)); } catch (_) { }
             try { e.preventDefault(); } catch (_) { }
         }
     });
 
-    mainWindow.on('closed', () => {
+    mainWindow?.on('closed', () => {
         mainWindow = null;
         resetCloseGuards();
     });
@@ -2917,15 +2954,15 @@ function createWindow() {
     setupIPC();
 
 
-    ipcMain.handle('open-external', async (_event, url) => {
+    ipcMain.handle('open-external', async (_event, url: string) => {
         try {
             if (!url || typeof url !== 'string') {
                 throw new Error('Invalid URL');
             }
             await openExternalOnce(url);
             return { ok: true };
-        } catch (err) {
-            logError('open-external 失败:', err?.message || err);
+        } catch (err: unknown) {
+            logError('open-external 失败:', (err as { message?: string } | null | undefined)?.message || err);
             throw err;
         }
     });
@@ -2986,12 +3023,12 @@ function createWindow() {
 
 
 function createMenuBar() {
-    const defaultKeybindings = getDefaultSettings().keybindings || {};
+    const defaultKeybindings = (getDefaultSettings().keybindings || {}) as Record<string, string>;
     const activeKeybindings = (settings && settings.keybindings && typeof settings.keybindings === 'object')
         ? settings.keybindings
         : {};
-    const resolveRunMenuAccelerator = (key, fallback) => {
-        const candidate = activeKeybindings[key];
+    const resolveRunMenuAccelerator = (key: string, fallback: string) => {
+        const candidate = (activeKeybindings as Record<string, unknown>)[key];
         if (typeof candidate === 'string' && candidate.trim()) {
             return candidate.trim();
         }
@@ -3000,7 +3037,7 @@ function createMenuBar() {
         }
         return fallback;
     };
-    const normalizeAcceleratorForMenu = (value, fallback) => {
+    const normalizeAcceleratorForMenu = (value: unknown, fallback: string) => {
         const source = typeof value === 'string' && value.trim() ? value.trim() : fallback;
         if (!source) {
             return fallback;
@@ -3013,7 +3050,7 @@ function createMenuBar() {
     // 检测是否有另一个快捷键使用 Ctrl/Cmd/Alt+裸 Fn 键（如 runAllSamples 用 Ctrl+F11
     // 而 compileAndRun 用 F11），避免 Electron 同时触发两个动作。
     // 仅检查 Ctrl/Cmd/Meta/Alt 修饰符，排除 Shift（Shift+F8 不会误触 F8）。
-    const hasConflictingModifiedKey = (bareAccelerator) => {
+    const hasConflictingModifiedKey = (bareAccelerator: string) => {
         if (!bareAccelerator) return false;
         const bareMatch = /^(F\d{1,2})$/i.exec(bareAccelerator.trim());
         if (!bareMatch) return false;
@@ -3037,7 +3074,7 @@ function createMenuBar() {
     // 移除与带修饰符快捷键冲突的裸 Fn 菜单加速器，
     // 避免 Electron 同时触发两个动作（如 Ctrl+F11 触发 F11）
     const compileRunAcceleratorFinal = hasConflictingModifiedKey(compileRunAccelerator) ? undefined : compileRunAccelerator;
-    const menuTemplate = [
+    const menuTemplate: MenuItemConstructorOptions[] = [
         {
             label: '文件',
             submenu: [
@@ -3045,14 +3082,14 @@ function createMenuBar() {
                     label: '新建文件',
                     accelerator: 'CmdOrCtrl+N',
                     click: () => {
-                        mainWindow.webContents.send('menu-new-cpp-file');
+                        mainWindow?.webContents.send('menu-new-cpp-file');
                     }
                 },
                 {
                     label: '新建临时文件',
                     accelerator: 'CmdOrCtrl+Shift+N',
                     click: () => {
-                        mainWindow.webContents.send('menu-new-temp-file');
+                        mainWindow?.webContents.send('menu-new-temp-file');
                     }
                 },
                 {
@@ -3074,7 +3111,7 @@ function createMenuBar() {
                     label: '保存',
                     accelerator: 'CmdOrCtrl+S',
                     click: () => {
-                        mainWindow.webContents.send('menu-save-file');
+                        mainWindow?.webContents.send('menu-save-file');
                     }
                 },
                 {
@@ -3088,7 +3125,7 @@ function createMenuBar() {
                 {
                     label: '历史...',
                     click: () => {
-                        mainWindow.webContents.send('menu-open-file-history');
+                        mainWindow?.webContents.send('menu-open-file-history');
                     }
                 },
                 { type: 'separator' },
@@ -3096,7 +3133,7 @@ function createMenuBar() {
                     label: '设置',
                     accelerator: 'CmdOrCtrl+,',
                     click: () => {
-                        mainWindow.webContents.send('menu-open-settings');
+                        mainWindow?.webContents.send('menu-open-settings');
                     }
                 },
                 {
@@ -3128,8 +3165,8 @@ function createMenuBar() {
                     label: '调试',
                     accelerator: debugAccelerator,
                     click: () => {
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            mainWindow.webContents.send('menu-debug');
+                        if (mainWindow && !mainWindow?.isDestroyed()) {
+                            mainWindow?.webContents.send('menu-debug');
                         }
                     }
                 },
@@ -3137,21 +3174,21 @@ function createMenuBar() {
                     label: '编译',
                     accelerator: compileAccelerator,
                     click: () => {
-                        mainWindow.webContents.send('menu-compile');
+                        mainWindow?.webContents.send('menu-compile');
                     }
                 },
                 {
                     label: '运行',
                     accelerator: runAccelerator,
                     click: () => {
-                        mainWindow.webContents.send('menu-run');
+                        mainWindow?.webContents.send('menu-run');
                     }
                 },
                 {
                     label: '编译运行',
-                    accelerator: compileRunAcceleratorFinal,
+                    accelerator: compileRunAcceleratorFinal as string,
                     click: () => {
-                        mainWindow.webContents.send('menu-compile-run');
+                        mainWindow?.webContents.send('menu-compile-run');
                     }
                 }
             ]
@@ -3163,8 +3200,8 @@ function createMenuBar() {
                     label: '打开内置终端',
                     accelerator: openTerminalAccelerator,
                     click: () => {
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            mainWindow.webContents.send('menu-open-terminal');
+                        if (mainWindow && !mainWindow?.isDestroyed()) {
+                            mainWindow?.webContents.send('menu-open-terminal');
                         }
                     }
                 },
@@ -3172,8 +3209,8 @@ function createMenuBar() {
                     label: '打开内置浏览器',
                     accelerator: 'CmdOrCtrl+Shift+I',
                     click: () => {
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            mainWindow.webContents.send('menu-open-browser');
+                        if (mainWindow && !mainWindow?.isDestroyed()) {
+                            mainWindow?.webContents.send('menu-open-browser');
                         }
                     }
                 },
@@ -3181,8 +3218,8 @@ function createMenuBar() {
                     label: '新建浏览器标签页',
                     accelerator: 'CmdOrCtrl+Shift+B',
                     click: () => {
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            mainWindow.webContents.send('menu-new-browser-tab');
+                        if (mainWindow && !mainWindow?.isDestroyed()) {
+                            mainWindow?.webContents.send('menu-new-browser-tab');
                         }
                     }
                 }
@@ -3210,7 +3247,7 @@ function createMenuBar() {
     refreshNativeUpdateMenuState();
 }
 
-function writeJson(res, statusCode, payload) {
+function writeJson(res: http.ServerResponse, statusCode: number, payload: unknown) {
     res.writeHead(statusCode, {
         'Content-Type': 'application/json',
         'Access-Control-Allow-Origin': '*',
@@ -3220,7 +3257,7 @@ function writeJson(res, statusCode, payload) {
     res.end(JSON.stringify(payload));
 }
 
-function getRequestPath(req) {
+function getRequestPath(req: http.IncomingMessage) {
     try {
         const url = new URL(req.url || '/', 'http://127.0.0.1');
         let pathname = url.pathname || '/';
@@ -3233,9 +3270,9 @@ function getRequestPath(req) {
     }
 }
 
-function readJsonBody(req, res, callback) {
+function readJsonBody(req: http.IncomingMessage, res: http.ServerResponse, callback: (data: unknown) => void) {
     const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2MB 限制（按字节计算）
-    const chunks = [];
+    const chunks: Buffer[] = [];
     let receivedBytes = 0;
     let settled = false;
 
@@ -3247,7 +3284,7 @@ function readJsonBody(req, res, callback) {
         try { res.once('finish', () => { try { req.destroy(); } catch (_) { } }); } catch (_) { }
     };
 
-    req.on('data', chunk => {
+    req.on('data', (chunk: Buffer | string) => {
         if (settled) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         receivedBytes += buf.length;
@@ -3262,7 +3299,7 @@ function readJsonBody(req, res, callback) {
         if (settled) return;
         settled = true;
         const body = Buffer.concat(chunks).toString('utf8');
-        let data = null;
+        let data: unknown = null;
         try { data = JSON.parse(body || '{}'); } catch (_) { }
         if (!data || typeof data !== 'object') {
             return writeJson(res, 400, { code: 400, message: 'Invalid JSON body' });
@@ -3275,12 +3312,12 @@ function readJsonBody(req, res, callback) {
 // Competitive Companion 会把这段说明当作样例内容抓取下来。这里识别这类附件引用占位样例。
 const PLACEHOLDER_SAMPLE_PATTERN = /(?:见|参见|参阅)\s*附\s*件|附\s*件\s*中|see\s+(?:the\s+)?attach|refer(?:s|red)?\s+to\s+(?:the\s+)?attach/i;
 
-function isPlaceholderCompanionSample(input, output) {
+function isPlaceholderCompanionSample(input: string, output: string) {
     const text = `${input || ''}\n${output || ''}`;
     return PLACEHOLDER_SAMPLE_PATTERN.test(text);
 }
 
-function normalizeCompetitiveCompanionPayload(data) {
+function normalizeCompetitiveCompanionPayload(data: Record<string, unknown>) {
     if (!data || typeof data !== 'object') {
         return { ok: false, message: 'body must be JSON object', invalidField: 'body' };
     }
@@ -3300,6 +3337,7 @@ function normalizeCompetitiveCompanionPayload(data) {
     if (!Array.isArray(data.tests) || data.tests.length === 0) {
         return { ok: false, message: 'tests must not be empty', invalidField: 'tests' };
     }
+    const tests = data.tests as { input?: string; output?: string }[];
 
     let ojName = 'Competitive Companion';
     if (typeof data.group === 'string' && data.group.trim()) {
@@ -3313,12 +3351,12 @@ function normalizeCompetitiveCompanionPayload(data) {
         } catch (_) { }
     }
 
-    let timeLimitMs;
+    let timeLimitMs: number | undefined;
     if (typeof data.timeLimit === 'number' && Number.isFinite(data.timeLimit) && data.timeLimit > 0) {
         timeLimitMs = data.timeLimit <= 50 ? Math.round(data.timeLimit * 1000) : Math.round(data.timeLimit);
     }
 
-    const rawSamples = data.tests.map((t) => ({
+    const rawSamples = tests.map((t) => ({
         input: typeof t?.input === 'string' ? t.input : '',
         output: typeof t?.output === 'string' ? t.output : '',
         timeLimit: timeLimitMs
@@ -3348,7 +3386,7 @@ function normalizeCompetitiveCompanionPayload(data) {
     return { ok: true, payload };
 }
 
-function createCompetitiveCompanionServer(port, tagLabel) {
+function createCompetitiveCompanionServer(port: number, tagLabel: string) {
     const label = tagLabel || 'CompetitiveCompanion';
     const server = http.createServer(async (req, res) => {
         const requestPath = getRequestPath(req);
@@ -3358,24 +3396,25 @@ function createCompetitiveCompanionServer(port, tagLabel) {
         }
         if (req.method === 'POST' && acceptPaths.has(requestPath)) {
             readJsonBody(req, res, (data) => {
-                const normalized = normalizeCompetitiveCompanionPayload(data);
+                const normalized = normalizeCompetitiveCompanionPayload(data as Record<string, unknown>);
                 if (!normalized.ok) {
                     const resp = { code: 400, message: 'Invalid parameters: ' + normalized.message, invalidField: normalized.invalidField };
                     return writeJson(res, 400, resp);
                 }
 
-                const result = validateSampleTesterPayload(normalized.payload);
+                const result = validateSampleTesterPayload(normalized.payload as Record<string, unknown>);
                 if (!result.valid) {
                     const resp = { code: 400, message: 'Invalid parameters: ' + result.message, invalidField: result.invalidField };
                     return writeJson(res, 400, resp);
                 }
 
                 try {
-                    logger.logInfo(`[${label}] 收到题目:`, normalized.payload.problemName, '样例数:', normalized.payload.samples?.length || 0);
-                    if (mainWindow && !mainWindow.isDestroyed()) {
-                        mainWindow.webContents.send('sample-tester-create-problem', normalized.payload);
+                    const payload = normalized.payload as { problemName: string; samples: { input: string; output: string; timeLimit?: number }[] };
+                    logger.logInfo(`[${label}] 收到题目:`, payload.problemName, '样例数:', payload.samples?.length || 0);
+                    if (mainWindow && !mainWindow?.isDestroyed()) {
+                        mainWindow?.webContents.send('sample-tester-create-problem', payload);
                     }
-                } catch (e) { logger.logerror(`发送 ${label} 样例创建事件失败`, e); }
+                } catch (e: unknown) { logger.logerror(`发送 ${label} 样例创建事件失败`, e); }
 
                 return writeJson(res, 200, { code: 200, message: 'Problem created successfully' });
             });
@@ -3392,7 +3431,8 @@ function createCompetitiveCompanionServer(port, tagLabel) {
     });
 
     server.on('error', (err) => {
-        if (err && err.code === 'EADDRINUSE') {
+        const errnoErr = err as { code?: string };
+        if (errnoErr && errnoErr.code === 'EADDRINUSE') {
             try { logWarn(`[${label}] 端口 ${port} 被占用，可能被其他工具占用（如 cph）。可在 Competitive Companion 中添加 http://127.0.0.1:${port}/ 作为自定义端口。`); } catch (_) { }
             return;
         }
@@ -3417,17 +3457,18 @@ function startSampleTesterServer() {
             }
             if (req.method === 'POST' && requestPath === '/createNewProblem') {
                 readJsonBody(req, res, (data) => {
-                    const result = validateSampleTesterPayload(data);
+                    const result = validateSampleTesterPayload(data as Record<string, unknown>);
                     if (!result.valid) {
                         const resp = { code: 400, message: 'Invalid parameters: ' + result.message, invalidField: result.invalidField };
                         return writeJson(res, 400, resp);
                     }
                     try {
-                        logger.logInfo('[SampleTesterAPI] 收到题目:', data.problemName, '样例数:', data.samples?.length || 0);
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            mainWindow.webContents.send('sample-tester-create-problem', data);
+                        const reqData = data as { problemName: string; samples: { input: string; output: string; timeLimit?: number }[] };
+                        logger.logInfo('[SampleTesterAPI] 收到题目:', reqData.problemName, '样例数:', reqData.samples?.length || 0);
+                        if (mainWindow && !mainWindow?.isDestroyed()) {
+                            mainWindow?.webContents.send('sample-tester-create-problem', reqData);
                         }
-                    } catch (e) { logger.logerror('发送样例创建事件失败', e); }
+                    } catch (e: unknown) { logger.logerror('发送样例创建事件失败', e); }
                     return writeJson(res, 200, { code: 200, message: 'Problem created successfully' });
                 });
                 return;
@@ -3470,7 +3511,7 @@ function startCompetitiveCompanionServer() {
     }
 }
 
-function validateSampleTesterPayload(data) {
+function validateSampleTesterPayload(data: Record<string, unknown> | null | undefined) {
     if (!data || typeof data !== 'object') return { valid: false, message: 'body must be JSON object', invalidField: 'body' };
     if (!data.problemName || typeof data.problemName !== 'string') return { valid: false, message: 'problemName missing.', invalidField: 'problemName' };
     if (!Array.isArray(data.samples) || data.samples.length === 0) return { valid: false, message: 'samples must not be empty.', invalidField: 'samples' };
@@ -3581,12 +3622,12 @@ function setupWindowControls() {
     });
 
     if (mainWindow) {
-        mainWindow.on('maximize', () => {
-            mainWindow.webContents.send('window-maximized');
+        mainWindow?.on('maximize', () => {
+            mainWindow?.webContents.send('window-maximized');
         });
 
-        mainWindow.on('unmaximize', () => {
-            mainWindow.webContents.send('window-unmaximized');
+        mainWindow?.on('unmaximize', () => {
+            mainWindow?.webContents.send('window-unmaximized');
         });
     }
 }
@@ -3608,9 +3649,9 @@ function setupIPC() {
     });
 
     ipcMain.on('settings-preview', (event, previewSettings) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow && !mainWindow?.isDestroyed()) {
             logInfo('接收到预览设置并转发给主窗口:', previewSettings);
-            mainWindow.webContents.send('apply-settings-preview', previewSettings);
+            mainWindow?.webContents.send('apply-settings-preview', previewSettings);
         }
     });
 
@@ -3650,7 +3691,7 @@ function setupIPC() {
                 else if (level === 'warn') logger.logwarn(...args);
                 else logger.logInfo(...args);
             }
-        } catch (e) {
+        } catch (e: unknown) {
         }
     });
 
@@ -3668,7 +3709,7 @@ function setupIPC() {
             const previousSettings = settings;
             settings = { ...settings, ...incomingSettings };
             
-            if (mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow && !mainWindow?.isDestroyed()) {
                 if (typeof incomingSettings.windowOpacity === 'number') {
                     mainWindow.setOpacity(incomingSettings.windowOpacity);
                 }
@@ -3682,14 +3723,14 @@ function setupIPC() {
             if (incomingSettings && Object.prototype.hasOwnProperty.call(incomingSettings, 'keybindings')) {
                 createMenuBar();
             }
-            if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('settings-applied', getPublicSettingsSnapshot());
+            if (mainWindow && !mainWindow?.isDestroyed()) {
+                mainWindow?.webContents.send('settings-applied', getPublicSettingsSnapshot());
             }
 
             return { success: true };
         } catch (error) {
             logError('保存设置失败:', error);
-            return { success: false, error: error.message };
+            return { success: false, error: (error as Error).message };
         }
     });
 
@@ -3721,7 +3762,7 @@ function setupIPC() {
                 return JSON.parse(fs.readFileSync(langPath, 'utf8'));
             }
             return null;
-        } catch (e) {
+        } catch (e: unknown) {
             logError('[语言] 加载语言文件失败:', e);
             return null;
         }
@@ -3730,7 +3771,7 @@ function setupIPC() {
     ipcMain.handle('get-available-languages', () => {
         try {
             const langDir = path.join(__dirname, 'lang');
-            const languages = [];
+            const languages = [] as unknown[];
             if (fs.existsSync(langDir)) {
                 const files = fs.readdirSync(langDir);
                 for (const file of files) {
@@ -3748,7 +3789,7 @@ function setupIPC() {
                 }
             }
             return languages;
-        } catch (e) {
+        } catch (e: unknown) {
             logError('[语言] 获取可用语言列表失败:', e);
             return [];
         }
@@ -3758,7 +3799,7 @@ function setupIPC() {
         return terminalManager.getStatus();
     });
 
-    ipcMain.handle('terminal-create', (_event, options = {}) => {
+    ipcMain.handle('terminal-create', (_event, options: { [key: string]: unknown } = {}) => {
         try {
             const terminal = terminalManager.createSession(options || {});
             return {
@@ -3766,10 +3807,10 @@ function setupIPC() {
                 ...terminal
             };
         } catch (error) {
-            logWarn('[终端] 创建失败:', error?.message || error);
+            logWarn('[终端] 创建失败:', (error as { message?: string } | null | undefined)?.message || error);
             return {
                 ok: false,
-                error: error?.message || String(error)
+                error: (error as { message?: string } | null | undefined)?.message || String(error)
             };
         }
     });
@@ -3781,12 +3822,14 @@ function setupIPC() {
 
     ipcMain.handle('terminal-resize', (_event, terminalId, cols, rows) => {
         const ok = terminalManager.resize(terminalId, cols, rows);
-        if (ok && gdbDebugger?.terminalId === terminalId) gdbDebugger.debugTerminal?.resize(cols, rows);
+        if (ok && (gdbDebugger as { terminalId?: string; debugTerminal?: { resize: (c: number, r: number) => void } } | null)?.terminalId === terminalId) {
+            (gdbDebugger as { debugTerminal?: { resize: (c: number, r: number) => void } } | null)?.debugTerminal?.resize(cols, rows);
+        }
         return { ok };
     });
 
     ipcMain.handle('terminal-kill', async (_event, terminalId) => {
-        if (terminalId && gdbDebugger?.terminalId === terminalId) {
+        if (terminalId && (gdbDebugger as { terminalId?: string } | null)?.terminalId === terminalId) {
             await stopDebugSession();
             mainWindow?.webContents.send('debug-stopped', { success: true });
         }
@@ -3806,16 +3849,16 @@ function setupIPC() {
                 tty: tty || null
             };
         } catch (error) {
-            logWarn('[终端] 获取 TTY 失败:', error?.message || error);
+            logWarn('[终端] 获取 TTY 失败:', (error as { message?: string } | null | undefined)?.message || error);
             return {
                 ok: false,
                 tty: null,
-                error: error?.message || String(error)
+                error: (error as { message?: string } | null | undefined)?.message || String(error)
             };
         }
     });
 
-    ipcMain.handle('lsp-start', async (_event, options = {}) => {
+    ipcMain.handle('lsp-start', async (_event, options: { [key: string]: unknown } = {}) => {
         logInfo('[LSP] 渲染进程请求启动 LSP, options:', JSON.stringify(options));
         const result = await clangdLspManager.start(options || {});
         if (result.ok) {
@@ -3831,7 +3874,7 @@ function setupIPC() {
         return clangdLspManager.stop();
     });
 
-    ipcMain.handle('lsp-restart', async (_event, options = {}) => {
+    ipcMain.handle('lsp-restart', async (_event, options: { [key: string]: unknown } = {}) => {
         logInfo('[LSP] 渲染进程请求重启 LSP, options:', JSON.stringify(options));
         const stopResult = await clangdLspManager.stop();
         if (!stopResult || stopResult.ok !== true) {
@@ -3850,9 +3893,9 @@ function setupIPC() {
     ipcMain.handle('lsp-request', async (_event, method, params) => {
         logInfo('[LSP] 请求: ' + method);
         try {
-            const result = await clangdLspManager.request(method, params || {});
+            const result = await clangdLspManager.request(method, params || {}) as { capabilities?: unknown; serverInfo?: { version?: string; name?: string } } | null;
             if (method === 'initialize') {
-                const caps = result?.capabilities;
+                const caps = result?.capabilities as { semanticTokensProvider?: { legend?: { tokenTypes?: unknown[]; tokenModifiers?: unknown[] } } } | undefined;
                 const version = result?.serverInfo?.version || '?';
                 logInfo('[LSP] 初始化完成, 服务器:', result?.serverInfo?.name || 'clangd', '版本:', version);
                 if (caps?.semanticTokensProvider) {
@@ -3862,7 +3905,7 @@ function setupIPC() {
             }
             return result;
         } catch (err) {
-            logError('[LSP] 请求 ' + method + ' 失败:', err?.message || err);
+            logError('[LSP] 请求 ' + method + ' 失败:', (err as { message?: string } | null | undefined)?.message || err);
             throw err;
         }
     });
@@ -3876,10 +3919,10 @@ function setupIPC() {
         return startIdeLoginFlow();
     });
 
-    ipcMain.handle('ide-login-status', (event) => {
+    ipcMain.handle('ide-login-status', (event: IpcMainInvokeEvent) => {
         const user = getLoggedInUser();
         const loginToken = getLoginToken();
-        const isMainWindow = !!(mainWindow && !mainWindow.isDestroyed() && event?.sender === mainWindow.webContents);
+        const isMainWindow = !!(mainWindow && !mainWindow?.isDestroyed() && event?.sender === mainWindow.webContents);
         return { loggedIn: !!user && !!loginToken, user, loginToken: isMainWindow ? loginToken : undefined };
     });
 
@@ -3934,7 +3977,7 @@ function setupIPC() {
         let systemVersion = '';
         let distro = '';
         try {
-            const { execSync } = require('child_process');
+
             if (process.platform === 'win32') {
                 try {
                     const prodNameRaw = execSync('reg query "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion" /v ProductName', { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 });
@@ -3971,7 +4014,7 @@ function setupIPC() {
                 if (!distro) distro = 'Unknown';
                 if (!systemVersion) systemVersion = base.osRelease || '';
             }
-        } catch (e) {
+        } catch (e: unknown) {
         }
         return { ...base, systemVersion, distro };
     });
@@ -3979,48 +4022,48 @@ function setupIPC() {
     ipcMain.handle('show-open-dialog', async (event, options) => {
         try {
             const bw = BrowserWindow.fromWebContents(event.sender) || mainWindow;
-            const result = await dialog.showOpenDialog(bw, options);
+            const result = await dialog.showOpenDialog(bw as unknown as BaseWindow, options);
             if (result && !result.canceled) {
                 (result.filePaths || []).forEach(registerApprovedPath);
             }
             return result;
-        } catch (e) {
+        } catch (e: unknown) {
             logError('show-open-dialog 失败:', e);
-            return { canceled: true, filePaths: [], error: e.message };
+            return { canceled: true, filePaths: [], error: (e as Error).message };
         }
     });
 
     ipcMain.handle('show-save-dialog', async (event, options) => {
         try {
             const bw = BrowserWindow.fromWebContents(event.sender) || mainWindow;
-            const result = await dialog.showSaveDialog(bw, options);
+            const result = await dialog.showSaveDialog(bw as unknown as BaseWindow, options);
             if (result && !result.canceled) {
                 registerApprovedPath(result.filePath);
             }
             return result;
-        } catch (e) {
+        } catch (e: unknown) {
             logError('show-save-dialog 失败:', e);
-            return { canceled: true, filePath: undefined, error: e.message };
+            return { canceled: true, filePath: undefined, error: (e as Error).message };
         }
     });
 
     ipcMain.handle('show-message-box', async (event, options) => {
         try {
             const bw = BrowserWindow.fromWebContents(event.sender) || mainWindow;
-            return await dialog.showMessageBox(bw, options);
-        } catch (e) {
+            return await dialog.showMessageBox(bw as BrowserWindow, options);
+        } catch (e: unknown) {
             logError('show-message-box 失败:', e);
-            return { response: -1, checkboxChecked: false, error: e.message };
+            return { response: -1, checkboxChecked: false, error: (e as Error).message };
         }
     });
 
-    ipcMain.handle('open-path', async (_event, targetPath, options = {}) => {
+    ipcMain.handle('open-path', async (_event, targetPath, options: { [key: string]: unknown } = {}) => {
         try {
             if (!targetPath || typeof targetPath !== 'string') {
                 throw new Error('无效的路径');
             }
             const normalized = path.normalize(targetPath);
-            let stat = null;
+            let stat: fs.Stats | null = null;
             try {
                 stat = fs.existsSync(normalized) ? fs.statSync(normalized) : null;
             } catch (_) {
@@ -4028,34 +4071,34 @@ function setupIPC() {
             }
 
             if (stat && stat.isFile() && (options?.reveal || options?.highlight)) {
-                shell.showItemInFolder(normalized);
+                electronShell.showItemInFolder(normalized);
                 return { success: true, action: 'reveal' };
             }
 
             if (stat && stat.isFile()) {
-                shell.showItemInFolder(normalized);
+                electronShell.showItemInFolder(normalized);
                 return { success: true, action: 'reveal' };
             }
 
-            const result = await shell.openPath(normalized);
+            const result = await electronShell.openPath(normalized);
             if (result) {
                 throw new Error(result);
             }
             return { success: true, action: 'open' };
         } catch (error) {
-            logWarn('open-path 失败:', error?.message || error);
-            return { success: false, error: error?.message || String(error) };
+            logWarn('open-path 失败:', (error as { message?: string } | null | undefined)?.message || error);
+            return { success: false, error: (error as { message?: string } | null | undefined)?.message || String(error) };
         }
     });
 
-    ipcMain.handle('start-debug', (event, filePath, options) => {
+    ipcMain.handle('start-debug', (event: IpcMainInvokeEvent, filePath: string, options: { [key: string]: unknown }) => {
         if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
             throw new Error('请在 IDE 主窗口启动调试。');
         }
         return startDebugSession(filePath, options);
     });
 
-    ipcMain.handle('debug-sync-breakpoints', (event, points) => {
+    ipcMain.handle('debug-sync-breakpoints', (event: IpcMainInvokeEvent, points: unknown) => {
         if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
             throw new Error('请在 IDE 主窗口管理断点。');
         }
@@ -4066,62 +4109,62 @@ function setupIPC() {
         });
     });
 
-    ipcMain.on('stop-debug', (event) => {
-        stopDebugSession().then(result => {
+    ipcMain.on('stop-debug', (event: IpcMainEvent) => {
+        stopDebugSession().then((result: unknown) => {
             event.reply('debug-stopped', result);
-        }).catch(error => {
-            event.reply('debug-error', error.message);
+        }).catch((error: unknown) => {
+            event.reply('debug-error', (error as { message: string }).message);
         });
     });
 
-    ipcMain.on('debug-step-over', (event) => {
-        sendDebugCommand('step').then(result => {
+    ipcMain.on('debug-step-over', (event: IpcMainEvent) => {
+        sendDebugCommand('step').then((result: unknown) => {
             event.reply('debug-output', { message: '步过执行', type: 'debug' });
-        }).catch(error => {
-            event.reply('debug-error', error.message);
+        }).catch((error: unknown) => {
+            event.reply('debug-error', (error as { message: string }).message);
         });
     });
 
-    ipcMain.on('debug-step-into', (event) => {
-        sendDebugCommand('stepi').then(result => {
+    ipcMain.on('debug-step-into', (event: IpcMainEvent) => {
+        sendDebugCommand('stepi').then((result: unknown) => {
             event.reply('debug-output', { message: '步入执行', type: 'debug' });
-        }).catch(error => {
-            event.reply('debug-error', error.message);
+        }).catch((error: unknown) => {
+            event.reply('debug-error', (error as { message: string }).message);
         });
     });
 
-    ipcMain.on('debug-step-out', (event) => {
-        sendDebugCommand('finish').then(result => {
+    ipcMain.on('debug-step-out', (event: IpcMainEvent) => {
+        sendDebugCommand('finish').then((result: unknown) => {
             event.reply('debug-output', { message: '步出执行', type: 'debug' });
-        }).catch(error => {
-            event.reply('debug-error', error.message);
+        }).catch((error: unknown) => {
+            event.reply('debug-error', (error as { message: string }).message);
         });
     });
 
-    ipcMain.on('debug-continue', (event) => {
+    ipcMain.on('debug-continue', (event: IpcMainEvent) => {
         logInfo('[主进程] 收到继续执行命令');
-        sendDebugCommand('continue').then(result => {
+        sendDebugCommand('continue').then((result: unknown) => {
             logInfo('[主进程] 继续执行命令发送成功');
             event.reply('debug-output', { message: '继续执行', type: 'debug' });
-        }).catch(error => {
+        }).catch((error: unknown) => {
             logError('[主进程] 继续执行命令失败:', error);
-            event.reply('debug-error', error.message);
+            event.reply('debug-error', (error as { message: string }).message);
         });
     });
 
-    ipcMain.on('debug-run', (event) => {
+    ipcMain.on('debug-run', (event: IpcMainEvent) => {
         logInfo('[主进程] 收到手动启动程序命令');
-        if (gdbDebugger && gdbDebugger.isRunning) {
-            gdbDebugger.run().then(() => {
+        if (gdbDebugger && gdbDebugger?.isRunning) {
+            gdbDebugger?.run().then(() => {
                 logInfo('[主进程] 程序手动启动成功');
                 event.reply('debug-output', { message: '程序已启动', type: 'debug' });
 
                 if (mainWindow) {
-                    mainWindow.webContents.send('debug-running');
+                    mainWindow?.webContents.send('debug-running');
                 }
-            }).catch(error => {
+            }).catch((error: unknown) => {
                 logError('[主进程] 手动启动程序失败:', error);
-                event.reply('debug-error', error.message);
+                event.reply('debug-error', (error as { message: string }).message);
             });
         } else {
             event.reply('debug-error', '调试器未运行');
@@ -4129,16 +4172,16 @@ function setupIPC() {
     });
 
     ipcMain.on('debug-send-input', (event, input) => {
-        sendDebugInput(input).then(result => {
+        sendDebugInput(input).then((result: unknown) => {
             void result;
-        }).catch(error => {
-            event.reply('debug-error', error.message);
+        }).catch((error: unknown) => {
+            event.reply('debug-error', (error as { message: string }).message);
         });
     });
 
     ipcMain.on('debug-add-breakpoint', (event, breakpoint) => {
         logInfo('[主进程] 收到添加断点请求:', breakpoint);
-        addBreakpoint(breakpoint).then(result => {
+        addBreakpoint(breakpoint).then((result: unknown) => {
             logInfo('[主进程] 断点添加成功:', result);
             event.reply('debug-output', { message: `断点已设置: ${breakpoint.file}:${breakpoint.line}`, type: 'info' });
             event.reply('debug-breakpoint-set', {
@@ -4146,21 +4189,21 @@ function setupIPC() {
                 line: breakpoint.line,
                 success: true
             });
-        }).catch(error => {
+        }).catch((error: unknown) => {
             logError('[主进程] 断点添加失败:', error);
-            event.reply('debug-error', error.message);
+            event.reply('debug-error', (error as { message: string }).message);
             event.reply('debug-breakpoint-set', {
                 file: breakpoint.file,
                 line: breakpoint.line,
                 success: false,
-                error: error.message
+                error: (error as Error).message
             });
         });
     });
 
     ipcMain.on('debug-remove-breakpoint', (event, breakpoint) => {
         logInfo('[主进程] 收到移除断点请求:', breakpoint);
-        removeBreakpoint(breakpoint).then(result => {
+        removeBreakpoint(breakpoint).then((result: unknown) => {
             logInfo('[主进程] 断点移除成功:', result);
             event.reply('debug-output', { message: `断点已移除: ${breakpoint.file}:${breakpoint.line}`, type: 'info' });
             event.reply('debug-breakpoint-removed', {
@@ -4168,37 +4211,37 @@ function setupIPC() {
                 line: breakpoint.line,
                 success: true
             });
-        }).catch(error => {
+        }).catch((error: unknown) => {
             logError('[主进程] 断点移除失败:', error);
-            event.reply('debug-error', error.message);
+            event.reply('debug-error', (error as { message: string }).message);
             event.reply('debug-breakpoint-removed', {
                 file: breakpoint.file,
                 line: breakpoint.line,
                 success: false,
-                error: error.message
+                error: (error as Error).message
             });
         });
     });
 
-    ipcMain.on('debug-request-variables', (event) => {
+    ipcMain.on('debug-request-variables', (event: IpcMainEvent) => {
         getDebugVariables().then(variables => {
             event.reply('debug-variables-updated', variables);
-        }).catch(error => {
-            event.reply('debug-error', error.message);
+        }).catch((error: unknown) => {
+            event.reply('debug-error', (error as { message: string }).message);
         });
     });
 
-    ipcMain.on('debug-request-callstack', (event) => {
+    ipcMain.on('debug-request-callstack', (event: IpcMainEvent) => {
         getDebugCallStack().then(callStack => {
             event.reply('debug-callstack-updated', callStack);
-        }).catch(error => {
-            event.reply('debug-error', error.message);
+        }).catch((error: unknown) => {
+            event.reply('debug-error', (error as { message: string }).message);
         });
     });
 
     ipcMain.on('debug-goto-frame', (event, frame) => {
         if (mainWindow) {
-            mainWindow.webContents.send('goto-source-location', frame);
+            mainWindow?.webContents.send('goto-source-location', frame);
         }
     });
 
@@ -4211,20 +4254,20 @@ function setupIPC() {
 
         try { pendingWatchExprs.add(expr); } catch (_) { }
 
-        if (gdbDebugger && gdbDebugger.isRunning) {
-            gdbDebugger.addWatchVariable(expr).then(() => {
+        if (gdbDebugger && gdbDebugger?.isRunning) {
+            gdbDebugger?.addWatchVariable(expr).then(() => {
                 event.reply('debug-output', { message: `已添加监视变量: ${expr}`, type: 'info' });
                 try {
-                    const isInferiorRunning = !!gdbDebugger._inferiorRunning;
+                    const isInferiorRunning = !!gdbDebugger?._inferiorRunning;
                     if (isInferiorRunning) {
-                        broadcastPendingWatchSnapshot(event, '(运行中，等待暂停)');
+                        broadcastPendingWatchSnapshot(event as { reply?: (channel: string, ...args: unknown[]) => void }, '(运行中，等待暂停)');
                         return;
                     }
 
-                    gdbDebugger.updateVariables().then(() => {
-                        const vars = gdbDebugger.getVariables();
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            mainWindow.webContents.send('debug-variables-updated', {
+                    gdbDebugger?.updateVariables().then(() => {
+                        const vars = (gdbDebugger as GDBDebugger).getVariables();
+                        if (mainWindow && !mainWindow?.isDestroyed()) {
+                            mainWindow?.webContents.send('debug-variables-updated', {
                                 local: vars.local || {},
                                 global: vars.global || {},
                                 watches: vars.watches || {}
@@ -4238,12 +4281,12 @@ function setupIPC() {
                         }
                     }).catch(() => { });
                 } catch (_) { }
-            }).catch(error => {
+            }).catch((error: unknown) => {
                 try { pendingWatchExprs.delete(expr); } catch (_) { }
-                event.reply('debug-error', error.message);
+                event.reply('debug-error', (error as { message: string }).message);
             });
         } else {
-            broadcastPendingWatchSnapshot(event);
+            broadcastPendingWatchSnapshot(event as { reply?: (channel: string, ...args: unknown[]) => void });
             event.reply('debug-output', { message: `已添加监视待处理: ${expr}`, type: 'info' });
         }
     });
@@ -4254,15 +4297,15 @@ function setupIPC() {
 
         const removeFromCache = () => { try { pendingWatchExprs.delete(expr); } catch (_) { } };
 
-        if (gdbDebugger && gdbDebugger.isRunning) {
-            gdbDebugger.removeWatchVariable(expr).then(() => {
+        if (gdbDebugger && gdbDebugger?.isRunning) {
+            gdbDebugger?.removeWatchVariable(expr).then(() => {
                 removeFromCache();
                 event.reply('debug-output', { message: `已移除监视变量: ${expr}`, type: 'info' });
                 try {
-                    gdbDebugger.updateVariables().then(() => {
-                        const vars = gdbDebugger.getVariables();
-                        if (mainWindow && !mainWindow.isDestroyed()) {
-                            mainWindow.webContents.send('debug-variables-updated', {
+                    gdbDebugger?.updateVariables().then(() => {
+                        const vars = (gdbDebugger as GDBDebugger).getVariables();
+                        if (mainWindow && !mainWindow?.isDestroyed()) {
+                            mainWindow?.webContents.send('debug-variables-updated', {
                                 local: vars.local || {},
                                 global: vars.global || {},
                                 watches: vars.watches || {}
@@ -4276,96 +4319,98 @@ function setupIPC() {
                         }
                     }).catch(() => { });
                 } catch (_) { }
-            }).catch(error => {
-                event.reply('debug-error', error.message);
+            }).catch((error: unknown) => {
+                event.reply('debug-error', (error as { message: string }).message);
             });
         } else {
             removeFromCache();
-            broadcastPendingWatchSnapshot(event);
+            broadcastPendingWatchSnapshot(event as { reply?: (channel: string, ...args: unknown[]) => void });
             event.reply('debug-output', { message: `已移除监视待处理: ${expr}`, type: 'info' });
         }
     });
 
-    ipcMain.on('debug-refresh-variables', (event) => {
-        if (gdbDebugger && gdbDebugger.isRunning) {
-            gdbDebugger.updateVariables().then(result => {
-                const variables = gdbDebugger.getVariables();
+    ipcMain.on('debug-refresh-variables', (event: IpcMainEvent) => {
+        if (gdbDebugger && gdbDebugger?.isRunning) {
+            gdbDebugger?.updateVariables().then((result: unknown) => {
+                const variables = (gdbDebugger as GDBDebugger).getVariables();
                 const payload = {
                     local: variables.local || {},
                     global: variables.global || {},
                     watches: variables.watches || {}
                 };
                 event.reply('debug-variables-updated', payload);
-                if (mainWindow && !mainWindow.isDestroyed()) {
-                    mainWindow.webContents.send('debug-variables-updated', payload);
+                if (mainWindow && !mainWindow?.isDestroyed()) {
+                    mainWindow?.webContents.send('debug-variables-updated', payload);
                 }
-            }).catch(error => {
-                event.reply('debug-error', error.message);
+            }).catch((error: unknown) => {
+                event.reply('debug-error', (error as { message: string }).message);
             });
         } else {
             event.reply('debug-error', '调试器未运行');
         }
     });
 
-    ipcMain.on('debug-expand-variable', (event, variableName, options = {}) => {
-        if (gdbDebugger && gdbDebugger.isRunning) {
-            gdbDebugger.expandVariable(variableName, options).then((result) => {
+    ipcMain.on('debug-expand-variable', (event, variableName, options: { [key: string]: unknown } = {}) => {
+        if (gdbDebugger && gdbDebugger?.isRunning) {
+            gdbDebugger?.expandVariable(variableName, options).then((result: unknown) => {
                 event.reply('debug-output', { message: `已展开变量: ${variableName}`, type: 'info' });
                 broadcastCurrentVariablesSnapshot(event);
+                const r = result as { scope?: string; path?: unknown[]; cacheKey?: string; data?: unknown } | null;
                 const payload = {
                     name: variableName,
-                    scope: result?.scope || (gdbDebugger.getVariables()?.watches?.[variableName] ? 'watch' : 'local'),
-                    path: Array.isArray(result?.path) ? result.path : (Array.isArray(options.path) ? options.path : []),
-                    cacheKey: result?.cacheKey || options.cacheKey || null,
+                    scope: r?.scope || ((gdbDebugger as GDBDebugger).getVariables()?.watches?.[variableName] ? 'watch' : 'local'),
+                    path: Array.isArray(r?.path) ? r.path : (Array.isArray(options.path) ? options.path : []),
+                    cacheKey: r?.cacheKey || options.cacheKey || null,
                     options,
-                    data: result?.data || null
+                    data: r?.data || null
                 };
                 try { event.reply('debug-variable-expanded', payload); } catch (_) { }
-                if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents !== event.sender) {
-                    try { mainWindow.webContents.send('debug-variable-expanded', payload); } catch (_) { }
+                if (mainWindow && !mainWindow?.isDestroyed() && mainWindow.webContents !== event.sender) {
+                    try { mainWindow?.webContents.send('debug-variable-expanded', payload); } catch (_) { }
                 }
-            }).catch(error => {
-                event.reply('debug-error', error.message);
+            }).catch((error: unknown) => {
+                event.reply('debug-error', (error as { message: string }).message);
             });
         } else {
             event.reply('debug-error', '调试器未运行');
         }
     });
 
-    ipcMain.on('debug-load-more-variable', (event, variableName, options = {}) => {
-        if (gdbDebugger && gdbDebugger.isRunning) {
+    ipcMain.on('debug-load-more-variable', (event, variableName, options: { [key: string]: unknown } = {}) => {
+        if (gdbDebugger && gdbDebugger?.isRunning) {
             const nextOptions = { ...options, append: true };
-            gdbDebugger.expandVariable(variableName, nextOptions).then((result) => {
+            gdbDebugger?.expandVariable(variableName, nextOptions).then((result: unknown) => {
                 event.reply('debug-output', { message: `已加载更多: ${variableName}`, type: 'info' });
                 broadcastCurrentVariablesSnapshot(event);
+                const r = result as { scope?: string; path?: unknown[]; cacheKey?: string; data?: unknown } | null;
                 const payload = {
                     name: variableName,
-                    scope: result?.scope || (gdbDebugger.getVariables()?.watches?.[variableName] ? 'watch' : 'local'),
-                    path: Array.isArray(result?.path) ? result.path : (Array.isArray(nextOptions.path) ? nextOptions.path : []),
-                    cacheKey: result?.cacheKey || nextOptions.cacheKey || null,
+                    scope: r?.scope || ((gdbDebugger as GDBDebugger).getVariables()?.watches?.[variableName] ? 'watch' : 'local'),
+                    path: Array.isArray(r?.path) ? r.path : (Array.isArray((nextOptions as { path?: unknown[] }).path) ? (nextOptions as { path?: unknown[] }).path : []),
+                    cacheKey: r?.cacheKey || (nextOptions as { cacheKey?: string }).cacheKey || null,
                     options: nextOptions,
                     append: true,
-                    data: result?.data || null
+                    data: r?.data || null
                 };
                 try { event.reply('debug-variable-expanded', payload); } catch (_) { }
-                if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents !== event.sender) {
-                    try { mainWindow.webContents.send('debug-variable-expanded', payload); } catch (_) { }
+                if (mainWindow && !mainWindow?.isDestroyed() && mainWindow.webContents !== event.sender) {
+                    try { mainWindow?.webContents.send('debug-variable-expanded', payload); } catch (_) { }
                 }
-            }).catch(error => {
-                event.reply('debug-error', error.message);
+            }).catch((error: unknown) => {
+                event.reply('debug-error', (error as { message: string }).message);
             });
         } else {
             event.reply('debug-error', '调试器未运行');
         }
     });
 
-    ipcMain.on('debug-collapse-variable', (event, variableName, options = {}) => {
-        if (gdbDebugger && gdbDebugger.isRunning) {
-            gdbDebugger.collapseVariable(variableName, options).then(result => {
+    ipcMain.on('debug-collapse-variable', (event, variableName, options: { [key: string]: unknown } = {}) => {
+        if (gdbDebugger && gdbDebugger?.isRunning) {
+            (gdbDebugger.collapseVariable as (v: unknown, o: unknown) => Promise<unknown>)(variableName, options).then(() => {
                 event.reply('debug-output', { message: `已折叠变量: ${variableName}`, type: 'info' });
                 broadcastCurrentVariablesSnapshot(event);
-            }).catch(error => {
-                event.reply('debug-error', error.message);
+            }).catch((error: unknown) => {
+                event.reply('debug-error', (error as { message: string }).message);
             });
         } else {
             event.reply('debug-error', '调试器未运行');
@@ -4405,10 +4450,10 @@ function setupIPC() {
                 logInfo('文件内容未变化，跳过写入(事件):', filePath);
             }
             try { event.reply('file-saved', filePath, null); } catch (_) { }
-            try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('file-saved', filePath); } catch (_) { }
+            try { if (mainWindow && !mainWindow?.isDestroyed()) mainWindow?.webContents.send('file-saved', filePath); } catch (_) { }
         } catch (error) {
             logError('保存文件失败(事件):', error);
-            try { event.reply('file-saved', filePath || '', error?.message || String(error)); } catch (_) { }
+            try { event.reply('file-saved', filePath || '', (error as { message?: string } | null | undefined)?.message || String(error)); } catch (_) { }
         }
     });
 
@@ -4525,7 +4570,7 @@ function setupIPC() {
             } else {
                 logInfo('文件内容未变化，跳过写入:', filePath);
             }
-            try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('file-saved', filePath); } catch (_) { }
+            try { if (mainWindow && !mainWindow?.isDestroyed()) mainWindow?.webContents.send('file-saved', filePath); } catch (_) { }
             return true;
         } catch (error) {
             logError('保存文件失败:', error);
@@ -4535,7 +4580,7 @@ function setupIPC() {
 
     ipcMain.handle('save-as-file', async (event, content) => {
         try {
-            const result = await dialog.showSaveDialog(mainWindow, {
+            const result = await dialog.showSaveDialog(mainWindow as BrowserWindow, {
                 title: '另存为',
                 defaultPath: 'untitled.cpp',
                 filters: [
@@ -4554,7 +4599,7 @@ function setupIPC() {
                 } else {
                     logInfo('文件内容未变化，另存为目标无需重写:', result.filePath);
                 }
-                try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('file-saved', result.filePath); } catch (_) { }
+                try { if (mainWindow && !mainWindow?.isDestroyed()) mainWindow?.webContents.send('file-saved', result.filePath); } catch (_) { }
                 return result.filePath;
             }
             return null;
@@ -4570,7 +4615,7 @@ function setupIPC() {
             event.reply('directory-read', dirPath, items);
         } catch (error) {
             logError('读取目录失败 (event):', error);
-            event.reply('directory-read-error', dirPath, error.message);
+            event.reply('directory-read-error', dirPath, (error as Error).message);
         }
     });
     ipcMain.handle('read-directory', async (event, dirPath) => {
@@ -4593,7 +4638,7 @@ function setupIPC() {
     });
 
     ipcMain.handle('read-zip-text-files', async (event, zipPath) => {
-        let zip = null;
+        let zip: { entries(): Promise<Record<string, unknown>>; close(): void; extract(entry: string, outPath: string, callback: (err?: unknown) => void): void; entryData(entry: string): Promise<Buffer> } | null = null;
         try {
             if (!zipPath || typeof zipPath !== 'string') {
                 return { success: false, error: '无效的压缩包路径' };
@@ -4603,9 +4648,9 @@ function setupIPC() {
             }
 
             zip = new StreamZip.async({ file: zipPath });
-            const entries = await zip.entries();
+            const entries = await zip.entries() as Record<string, { isDirectory: boolean; size: number }>;
             const allowedExts = new Set(['.in', '.out', '.ans', '.txt', '.input', '.output']);
-            const files = [];
+            const files: { path: string; entryName?: string; content: string; sizeBytes: number; isLargeEntry?: boolean }[] = [];
             // 超过 8MB 的样例不再整体读入内存（20MB 的 .in 会把 IPC 和渲染进程拖垮），
             // 但也不能像旧实现那样直接 continue：被丢掉的条目会让大样例永远配对不上
             // （issue #551：bean3.in 20MB + bean3.out，结果只识别到 2 组）。
@@ -4653,17 +4698,17 @@ function setupIPC() {
 
                 let content = '';
                 try {
-                    const buffer = await zip.entryData(entry);
+                    const buffer = await zip.entryData(entryName);
                     const encoding = detectEncoding(buffer);
                     if (encoding === 'utf8') {
                         content = buffer.toString('utf8');
                     } else {
-                        const iconv = require('iconv-lite');
+                        const iconv = require('iconv-lite') as { encode: (s: string, encoding: string) => Buffer; decode: (buffer: Buffer, encoding: string) => string };
                         content = iconv.decode(buffer, 'gbk');
                     }
                 } catch (decodeError) {
                     try {
-                        const buffer = await zip.entryData(entry);
+                        const buffer = await zip.entryData(entryName);
                         content = buffer.toString('utf8');
                     } catch (_) {
                         continue;
@@ -4680,7 +4725,7 @@ function setupIPC() {
             return { success: true, files };
         } catch (error) {
             logError('读取压缩包样例失败:', error);
-            return { success: false, error: error.message || '读取压缩包失败' };
+            return { success: false, error: (error as Error).message || '读取压缩包失败' };
         } finally {
             if (zip) {
                 try { await zip.close(); } catch (_) { }
@@ -4690,7 +4735,7 @@ function setupIPC() {
 
     // 把压缩包内的大样例条目直接解压到工作区（按字节原样写出，不做文本解码）。
     ipcMain.handle('extract-zip-entry', async (event, zipPath, entryName, targetPath) => {
-        let zip = null;
+        let zip: { entries(): Promise<Record<string, unknown>>; close(): void; extract(entry: string, outPath: string, callback: (err?: unknown) => void): void; entryData(entry: string): Promise<Buffer> } | null = null;
         try {
             if (!zipPath || typeof zipPath !== 'string' || !fs.existsSync(zipPath)) {
                 return { success: false, error: '压缩包不存在' };
@@ -4700,12 +4745,13 @@ function setupIPC() {
             }
 
             await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-            zip = new StreamZip.async({ file: zipPath });
-            await zip.extract(entryName, targetPath);
+            const zipInstance = new StreamZip.async({ file: zipPath });
+            zip = zipInstance;
+            await zipInstance.extract(entryName, targetPath);
             return { success: true, filePath: targetPath };
         } catch (error) {
             logError('解压压缩包条目失败:', error);
-            return { success: false, error: error.message || '解压失败' };
+            return { success: false, error: (error as Error).message || '解压失败' };
         } finally {
             if (zip) {
                 try { await zip.close(); } catch (_) { }
@@ -4738,13 +4784,13 @@ function setupIPC() {
                     try {
                         scheduleWatcherEvent(normalized.key, eventType);
                     } catch (error) {
-                        try { logger.logwarn('[FileWatch] 事件处理失败', { filePath: normalized.resolved, error: error?.message || String(error) }); } catch (_) { }
+                        try { logger.logwarn('[FileWatch] 事件处理失败', { filePath: normalized.resolved, error: (error as { message?: string } | null | undefined)?.message || String(error) }); } catch (_) { }
                     }
                 });
                 watcher.on('error', (error) => {
-                    try { logger.logwarn('[FileWatch] 监听出错', { filePath: normalized.resolved, error: error?.message || String(error) }); } catch (_) { }
+                    try { logger.logwarn('[FileWatch] 监听出错', { filePath: normalized.resolved, error: (error as { message?: string } | null | undefined)?.message || String(error) }); } catch (_) { }
                 });
-                let initialFingerprint = null;
+                let initialFingerprint: string | null = null;
                 try {
                     const initialContent = await fs.promises.readFile(normalized.resolved, 'utf8');
                     initialFingerprint = buildContentFingerprint(initialContent);
@@ -4758,19 +4804,21 @@ function setupIPC() {
                     lastEventSignature: null,
                     lastObservedMtime: null,
                     lastKnownExists: true,
-                    lastKnownFingerprint: initialFingerprint
+                    lastKnownFingerprint: initialFingerprint,
+                    pendingEventType: null,
+                    eventTimer: null
                 };
-                fileWatchRegistry.set(normalized.key, entry);
+                fileWatchRegistry.set(normalized.key, entry as FileWatchEntry);
                 created = true;
             } catch (error) {
-                try { logger.logwarn('[FileWatch] 创建监听失败', { filePath: normalized.resolved, error: error?.message || String(error) }); } catch (_) { }
-                return { success: false, error: error?.message || String(error) };
+                try { logger.logwarn('[FileWatch] 创建监听失败', { filePath: normalized.resolved, error: (error as { message?: string } | null | undefined)?.message || String(error) }); } catch (_) { }
+                return { success: false, error: (error as { message?: string } | null | undefined)?.message || String(error) };
             }
         } else {
             entry.resolvedPath = normalized.resolved;
         }
 
-        const contentsId = event.sender.id;
+        const contentsId = String(event.sender.id);
         const info = entry.subscribers.get(contentsId) || { count: 0 };
         info.count += 1;
         entry.subscribers.set(contentsId, info);
@@ -4789,7 +4837,7 @@ function setupIPC() {
             return { success: true };
         }
 
-        const contentsId = event.sender.id;
+        const contentsId = String(event.sender.id);
         if (entry.subscribers.has(contentsId)) {
             const info = entry.subscribers.get(contentsId);
             if (info && info.count > 1) {
@@ -4801,7 +4849,7 @@ function setupIPC() {
         }
 
         if (getSubscriberCount(entry) === 0) {
-            disposeWatcher(entry, normalized.key);
+            disposeWatcher(entry as { eventTimer?: NodeJS.Timeout; watcher?: { close: () => void } }, normalized.key);
         }
 
         return { success: true };
@@ -4832,25 +4880,25 @@ function setupIPC() {
         }
     });
 
-    ipcMain.handle('walk-directory', async (event, dirPath, options = {}) => {
+    ipcMain.handle('walk-directory', async (event, dirPath, options: { [key: string]: unknown } = {}) => {
         const {
             includeExts = ['.cpp', '.c', '.h', '.hpp', '.cc', '.cxx', '.txt', '.md', '.json', '.in', '.out', '.ans', '.py'],
             excludeGlobs = ['node_modules', '.git', '.oicpp', '.vscode', '.dsym'],
             maxFiles = 5000
-        } = options || {};
+        } = (options || {}) as { includeExts?: string[]; excludeGlobs?: string[]; maxFiles?: number };
         const effectiveMaxFiles = Math.max(1, Math.min(Number(maxFiles) || 5000, 20000));
 
-        const results = [];
+        const results = [] as unknown[];
         try {
-            const shouldExclude = (name) => {
+            const shouldExclude = (name: string) => {
                 const lower = name.toLowerCase();
                 if (lower.endsWith('.dsym')) return true; // 强制忽略 *.dSYM 目录
                 return excludeGlobs.some(g => lower.includes(g.toLowerCase()));
             };
-            const walk = (p, depth = 0) => {
+            const walk = (p: string, depth = 0) => {
                 if (results.length >= effectiveMaxFiles) return;
                 if (depth > 32) return;
-                let entries = [];
+                let entries: fs.Dirent[] = [];
                 try { entries = fs.readdirSync(p, { withFileTypes: true }); } catch { return; }
                 for (const entry of entries) {
                     if (results.length >= effectiveMaxFiles) break;
@@ -4872,12 +4920,12 @@ function setupIPC() {
             return { success: true, files: results };
         } catch (error) {
             try { logError('[walk-directory] 失败:', error); } catch (_) { }
-            return { success: false, error: error.message };
+            return { success: false, error: (error as { message?: string } | null | undefined)?.message || String(error) };
         }
     });
 
     ipcMain.on('rename-file', async (event, oldPath, newName) => {
-        let previousWatchStates = [];
+        let previousWatchStates = [] as unknown[];
         try {
             // Validate the new file name
             const validation = validateFileName(newName);
@@ -4902,12 +4950,12 @@ function setupIPC() {
         } catch (error) {
             restoreFileWatchStates(previousWatchStates);
             logError('重命名文件失败:', error);
-            event.reply('file-renamed', oldPath, null, error.message);
+            event.reply('file-renamed', oldPath, null, (error as Error).message);
         }
     });
 
     ipcMain.on('delete-file', async (event, filePath) => {
-        let previousWatchStates = [];
+        let previousWatchStates = [] as unknown[];
         try {
             assertWriteAllowed(filePath);
             const stat = fs.statSync(filePath);
@@ -4921,7 +4969,7 @@ function setupIPC() {
         } catch (error) {
             restoreFileWatchStates(previousWatchStates);
             logError('删除文件失败:', error);
-            event.reply('file-deleted', filePath, error.message);
+            event.reply('file-deleted', filePath, (error as Error).message);
         }
     });
 
@@ -4954,7 +5002,7 @@ function setupIPC() {
             logInfo('文件创建成功:', filePath);
         } catch (error) {
             logError('创建文件失败:', error);
-            event.reply('file-created', filePath, error.message);
+            event.reply('file-created', filePath, (error as Error).message);
         }
     });
 
@@ -4979,12 +5027,12 @@ function setupIPC() {
             }
             markLocalSave(finalPath);
             fs.writeFileSync(finalPath, content, 'utf8');
-            try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('file-created', finalPath, null); } catch (_) { }
+            try { if (mainWindow && !mainWindow?.isDestroyed()) mainWindow?.webContents.send('file-created', finalPath, null); } catch (_) { }
             logInfo('文件创建成功(invoke):', finalPath);
             return { success: true, filePath: finalPath };
         } catch (error) {
             logError('创建文件失败(invoke):', error);
-            return { success: false, error: error.message };
+            return { success: false, error: (error as Error).message };
         }
     });
 
@@ -5011,12 +5059,12 @@ function setupIPC() {
             logInfo('文件夹创建成功:', folderPath);
         } catch (error) {
             logError('创建文件夹失败:', error);
-            event.reply('folder-created', folderPath, error.message);
+            event.reply('folder-created', folderPath, (error as Error).message);
         }
     });
 
     ipcMain.on('paste-file', async (event, sourcePath, targetDir, operation) => {
-        let previousWatchStates = [];
+        let previousWatchStates = [] as unknown[];
         try {
             const fileName = path.basename(sourcePath);
             let targetPath = path.join(targetDir, fileName);
@@ -5045,13 +5093,13 @@ function setupIPC() {
         } catch (error) {
             restoreFileWatchStates(previousWatchStates);
             logError(`${operation === 'copy' ? '复制' : '移动'}文件失败:`, error);
-            event.reply('file-pasted', sourcePath, null, operation, error.message);
+            event.reply('file-pasted', sourcePath, null, operation, (error as Error).message);
         }
     });
 
 
     ipcMain.on('move-file', async (event, sourcePath, targetPath) => {
-        let previousWatchStates = [];
+        let previousWatchStates = [] as unknown[];
         try {
             if (!fs.existsSync(sourcePath)) {
                 throw new Error('源文件不存在');
@@ -5073,14 +5121,14 @@ function setupIPC() {
         } catch (error) {
             restoreFileWatchStates(previousWatchStates);
             logError('移动文件失败:', error);
-            event.reply('file-move-error', sourcePath, error.message);
+            event.reply('file-move-error', sourcePath, (error as Error).message);
         }
     });
 
 
     ipcMain.handle('export-settings', async () => {
         try {
-            const result = await dialog.showSaveDialog(mainWindow, {
+            const result = await dialog.showSaveDialog(mainWindow as BrowserWindow, {
                 title: '导出设置',
                 defaultPath: 'oicpp-settings.json',
                 filters: [
@@ -5097,13 +5145,13 @@ function setupIPC() {
             return { success: false, message: '用户取消操作' };
         } catch (error) {
             logError('导出设置失败:', error);
-            return { success: false, error: error.message };
+            return { success: false, error: (error as Error).message };
         }
     });
 
     ipcMain.handle('import-settings', async () => {
         try {
-            const result = await dialog.showOpenDialog(mainWindow, {
+            const result = await dialog.showOpenDialog(mainWindow as BrowserWindow, {
                 title: '导入设置',
                 filters: [
                     { name: 'JSON文件', extensions: ['json'] },
@@ -5122,7 +5170,7 @@ function setupIPC() {
                 saveSettings();
 
                 if (mainWindow) {
-                    mainWindow.webContents.send('settings-imported', getPublicSettingsSnapshot());
+                    mainWindow?.webContents.send('settings-imported', getPublicSettingsSnapshot());
                 }
 
                 return { success: true, settings: getPublicSettingsSnapshot() };
@@ -5131,7 +5179,7 @@ function setupIPC() {
             return { success: false, message: '用户取消操作' };
         } catch (error) {
             logError('导入设置失败:', error);
-            return { success: false, error: error.message };
+            return { success: false, error: (error as Error).message };
         }
     });
 
@@ -5168,7 +5216,7 @@ function setupIPC() {
     });
 
     ipcMain.handle('run-program', async (event, executablePathOrOptions, input, timeLimit, memoryLimit) => {
-        const { spawn } = require('child_process');
+
 
         let executablePath, args = [], workingDirectory = null;
         let skipPreKill = false;
@@ -5209,14 +5257,14 @@ function setupIPC() {
             }
         }
 
-        function decodeBufferAuto(buffer) {
+        function decodeBufferAuto(buffer: Buffer | null | undefined) {
             if (!buffer || buffer.length === 0) return '';
             try {
                 const encoding = detectEncoding(buffer);
                 if (encoding === 'utf8') return buffer.toString('utf8');
             } catch (_) { }
             try {
-                const iconv = require('iconv-lite');
+                const iconv = require('iconv-lite') as { encode: (s: string, encoding: string) => Buffer; decode: (buffer: Buffer, encoding: string) => string };
                 return iconv.decode(buffer, 'gbk');
             } catch (_) {
                 return buffer.toString('utf8');
@@ -5227,8 +5275,8 @@ function setupIPC() {
             if (!skipPreKill && process.platform === 'win32') {
                 const target = typeof executablePath === 'string' ? executablePath : '';
                 if (target) {
-                    await killByExePathWindows(require('path').resolve(target));
-                    await killConsolePauserForTargetWindows(require('path').resolve(target));
+                    await killByExePathWindows(path.resolve(target));
+                    await killConsolePauserForTargetWindows(path.resolve(target));
                 }
             }
         } catch (_) { }
@@ -5274,8 +5322,8 @@ function setupIPC() {
                 });
             }
 
-            const stdoutChunks = [];
-            const stderrChunks = [];
+            const stdoutChunks: Buffer[] = [];
+            const stderrChunks: Buffer[] = [];
             const OUTPUT_LIMIT_BYTES = 256 * 1024 * 1024;
             const limitLabel = `${Math.floor(OUTPUT_LIMIT_BYTES / (1024 * 1024))} MB`;
             let combinedOutputBytes = 0;
@@ -5285,10 +5333,10 @@ function setupIPC() {
             let peakMemoryBytes = 0;
             let memoryLimitExceeded = false;
             let memoryLimitTriggered = false;
-            let memoryTimer = null;
-            let memorySamplePromise = null;
+            let memoryTimer: NodeJS.Timeout | null = null;
+            let memorySamplePromise: Promise<unknown> | null = null;
             let timeout = false;
-            let startTime = null;
+            let startTime: number | null = null;
 
             const parsedMemoryLimit = Number(memoryLimit);
             const effectiveMemoryLimitMb = Number.isFinite(parsedMemoryLimit) && parsedMemoryLimit > 0
@@ -5331,7 +5379,7 @@ function setupIPC() {
                 if (memorySamplePromise) {
                     return memorySamplePromise;
                 }
-                memorySamplePromise = readMemoryBytes()
+                memorySamplePromise = (readMemoryBytes() as Promise<number>)
                     .then((bytes) => {
                         peakMemoryBytes = Math.max(peakMemoryBytes, bytes);
                         if (memoryLimitBytes > 0 && bytes > memoryLimitBytes && !memoryLimitTriggered) {
@@ -5353,8 +5401,8 @@ function setupIPC() {
                                 if (childProcess && !childProcess.killed) {
                                     killProcessTree(childProcess, 'SIGKILL');
                                 }
-                            } catch (e) {
-                                logError('[主进程-程序调试] 终止进程(内存限制)出错:', e?.message || String(e));
+                            } catch (e: unknown) {
+                                logError('[主进程-程序调试] 终止进程(内存限制)出错:', (e as { message?: string } | null | undefined)?.message || String(e));
                             }
                         }
                     })
@@ -5370,22 +5418,22 @@ function setupIPC() {
                 effectiveTimeLimit = 0;
             }
 
-            const tleTimer = useTimeouts ? setTimeout(() => {
+            const tleTimer: NodeJS.Timeout | null = useTimeouts ? setTimeout(() => {
                 timeout = true;
                 try { logWarn('[运行程序][超时触发]', { limitMs: effectiveTimeLimit }); } catch (_) { }
             }, effectiveTimeLimit) : null;
 
-            const killTimer = useTimeouts ? setTimeout(() => {
+            const killTimer: NodeJS.Timeout | null = useTimeouts ? setTimeout(() => {
                 try {
                     if (childProcess && !childProcess.killed) {
                         killProcessTree(childProcess, 'SIGKILL');
                     }
-                } catch (e) {
-                    logError('[主进程-程序调试] 尝试终止进程时出错:', e.message);
+                } catch (e: unknown) {
+                    logError('[主进程-程序调试] 尝试终止进程时出错:', (e as Error).message);
                 }
             }, Math.floor(effectiveTimeLimit * 1.1)) : null; // 110%时杀进程
 
-            const handleOutputLimit = (streamName) => {
+            const handleOutputLimit = (streamName: string) => {
                 if (outputLimitTriggered || memoryLimitExceeded) {
                     return;
                 }
@@ -5404,12 +5452,12 @@ function setupIPC() {
                     if (childProcess && !childProcess.killed) {
                         killProcessTree(childProcess, 'SIGKILL');
                     }
-                } catch (e) {
-                    logError('[主进程-程序调试] 终止进程(输出限制)出错:', e?.message || String(e));
+                } catch (e: unknown) {
+                    logError('[主进程-程序调试] 终止进程(输出限制)出错:', (e as { message?: string } | null | undefined)?.message || String(e));
                 }
             };
 
-            const pushChunkWithLimit = (chunk, target, streamName) => {
+            const pushChunkWithLimit = (chunk: Buffer | string | null | undefined, target: unknown[], streamName: string) => {
                 if (chunk == null) {
                     return;
                 }
@@ -5544,12 +5592,12 @@ function setupIPC() {
                 if (killTimer) clearTimeout(killTimer);
 
                 const errorResult = {
-                    output: error.message,
+                    output: (error as Error).message,
                     time: 0,
                     timeout: false,
                     exitCode: -1,
                     stdout: '',
-                    stderr: error.message,
+                    stderr: (error as Error).message,
                     outputLimitExceeded: false,
                     memoryLimitExceeded: false,
                     memoryLimitBytes,
@@ -5557,7 +5605,7 @@ function setupIPC() {
                     capturedOutputBytes: combinedOutputBytes,
                     observedOutputBytes
                 };
-                try { logError('[运行程序][异常]', error?.message || String(error)); } catch (_) { }
+                try { logError('[运行程序][异常]', (error as { message?: string } | null | undefined)?.message || String(error)); } catch (_) { }
 
                 resolve(errorResult);
             });
@@ -5570,11 +5618,11 @@ function setupIPC() {
         });
     });
 
-    ipcMain.handle('run-interactive', async (event, options = {}) => {
-        const { spawn } = require('child_process');
-        const contestantPath = options?.contestantExecutablePath;
-        const graderPath = options?.graderExecutablePath;
-        const inputFilePath = options?.inputFilePath;
+    ipcMain.handle('run-interactive', async (event, options: { [key: string]: unknown } = {}) => {
+
+        const contestantPath = options?.contestantExecutablePath as string | undefined;
+        const graderPath = options?.graderExecutablePath as string | undefined;
+        const inputFilePath = options?.inputFilePath as string | undefined;
         const timeLimit = Number(options?.timeLimit);
         const memoryLimit = Number(options?.memoryLimit);
         if (!contestantPath || !graderPath || !inputFilePath || !fs.existsSync(inputFilePath)) {
@@ -5597,7 +5645,7 @@ function setupIPC() {
             }
         }
 
-        const spawnChild = (target, args, cwd) => spawn(
+        const spawnChild = (target: string, args: string[], cwd: string) => spawn(
             path.resolve(target),
             Array.isArray(args) ? args : [],
             {
@@ -5616,25 +5664,25 @@ function setupIPC() {
             let grader;
             try {
                 contestant = spawnChild(
-                    contestantPath,
+                    contestantPath as string,
                     [],
-                    options?.contestantWorkingDirectory || path.dirname(path.resolve(contestantPath))
+                    options?.contestantWorkingDirectory as string || path.dirname(path.resolve(contestantPath as string))
                 );
                 grader = spawnChild(
-                    graderPath,
+                    graderPath as string,
                     [inputFilePath],
-                    options?.graderWorkingDirectory || path.dirname(path.resolve(graderPath))
+                    options?.graderWorkingDirectory as string || path.dirname(path.resolve(graderPath as string))
                 );
             } catch (error) {
                 resolve({
-                    output: error?.message || String(error),
+                    output: (error as { message?: string } | null | undefined)?.message || String(error),
                     time: 0,
                     timeout: false,
                     exitCode: -1,
                     contestantExitCode: -1,
                     graderExitCode: -1,
                     stdout: '',
-                    stderr: error?.message || String(error),
+                    stderr: (error as { message?: string } | null | undefined)?.message || String(error),
                     outputLimitExceeded: false,
                     memoryLimitExceeded: false,
                     memoryBytes: 0
@@ -5642,10 +5690,10 @@ function setupIPC() {
                 return;
             }
 
-            const contestantOut = [];
-            const contestantErr = [];
-            const graderOut = [];
-            const graderErr = [];
+            const contestantOut = [] as Buffer[];
+            const contestantErr = [] as Buffer[];
+            const graderOut = [] as Buffer[];
+            const graderErr = [] as Buffer[];
             const outputLimitBytes = 256 * 1024 * 1024;
             let capturedBytes = 0;
             let observedBytes = 0;
@@ -5655,22 +5703,22 @@ function setupIPC() {
             let timeout = false;
             let contestantClosed = false;
             let graderClosed = false;
-            let contestantExitCode = null;
-            let graderExitCode = null;
-            let memoryTimer = null;
-            let memoryPromise = null;
-            let timeoutTimer = null;
-            let killTimer = null;
+            let contestantExitCode: number | null = null;
+            let graderExitCode: number | null = null;
+            let memoryTimer: NodeJS.Timeout | null = null;
+            let memoryPromise: Promise<unknown> | null = null;
+            let timeoutTimer: NodeJS.Timeout | null = null;
+            let killTimer: NodeJS.Timeout | null = null;
             let settled = false;
             let processError = '';
             const startTime = performance.now();
 
-            const closeInput = stream => {
+            const closeInput: (stream: { destroyed?: boolean; writableEnded?: boolean; end(): void } | null) => void = stream => {
                 try {
                     if (stream && !stream.destroyed && !stream.writableEnded) stream.end();
                 } catch (_) { }
             };
-            const kill = child => {
+            const kill: (child: { killed?: boolean; exitCode?: number | null; kill(signal?: unknown): boolean } | null) => void = child => {
                 try {
                     if (child && !child.killed && child.exitCode === null) child.kill('SIGKILL');
                 } catch (_) { }
@@ -5724,7 +5772,7 @@ function setupIPC() {
                 : 0;
             const sampleMemory = () => {
                 if (memoryPromise) return memoryPromise;
-                memoryPromise = readMemory().then((bytes) => {
+                memoryPromise = (readMemory() as Promise<number>).then((bytes) => {
                     peakMemoryBytes = Math.max(peakMemoryBytes, bytes);
                     if (memoryLimitBytes > 0 && bytes > memoryLimitBytes && !memoryLimitExceeded) {
                         memoryLimitExceeded = true;
@@ -5738,7 +5786,7 @@ function setupIPC() {
                 return memoryPromise;
             };
 
-            const append = (chunk, target) => {
+            const append = (chunk: Buffer | string, target: unknown[]) => {
                 const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 observedBytes += buffer.length;
                 if (outputLimitExceeded) return;
@@ -5755,7 +5803,7 @@ function setupIPC() {
                     terminate();
                 }
             };
-            const forward = (data, targetProcess, targetChunks) => {
+            const forward = (data: Buffer | string, targetProcess: { stdin?: { destroyed?: boolean; writableEnded?: boolean; write(data: Buffer | string): boolean } | null } | null | undefined, targetChunks: unknown[]) => {
                 append(data, targetChunks);
                 if (outputLimitExceeded) return;
                 try {
@@ -5764,7 +5812,7 @@ function setupIPC() {
                     }
                 } catch (_) { }
             };
-            const decode = chunks => decodeBufferAuto(Buffer.concat(chunks));
+            const decode: (chunks: Buffer[]) => string = chunks => decodeBufferAuto(Buffer.concat(chunks));
 
             const finish = async () => {
                 if (settled || !contestantClosed || !graderClosed) return;
@@ -5777,7 +5825,7 @@ function setupIPC() {
                 const contestantStderr = decode(contestantErr);
                 const graderStdout = decode(graderOut);
                 const graderStderr = decode(graderErr);
-                const parts = [];
+                const parts = [] as unknown[];
                 if (graderStdout) parts.push('[grader stdout]\n' + graderStdout);
                 if (contestantStdout) parts.push('[contestant stdout]\n' + contestantStdout);
                 if (graderStderr) parts.push('[grader stderr]\n' + graderStderr);
@@ -5810,27 +5858,27 @@ function setupIPC() {
                 killTimer = setTimeout(terminate, Math.floor(timeLimit * 1.1));
             }
 
-            contestant.stdout.on('data', data => forward(data, grader, contestantOut));
-            contestant.stderr.on('data', data => append(data, contestantErr));
-            grader.stdout.on('data', data => forward(data, contestant, graderOut));
-            grader.stderr.on('data', data => append(data, graderErr));
+            contestant.stdout.on('data', (data: Buffer) => forward(data, grader, contestantOut));
+            contestant.stderr.on('data', (data: Buffer) => append(data, contestantErr));
+            grader.stdout.on('data', (data: Buffer) => forward(data, contestant, graderOut));
+            grader.stderr.on('data', (data: Buffer) => append(data, graderErr));
             contestant.stdin.on('error', () => { });
             grader.stdin.on('error', () => { });
-            contestant.on('error', error => {
-                processError = error?.message || String(error);
+            contestant.on('error', (error: Error) => {
+                processError = (error as { message?: string } | null | undefined)?.message || String(error);
                 terminate();
             });
-            grader.on('error', error => {
-                processError = error?.message || String(error);
+            grader.on('error', (error: Error) => {
+                processError = (error as { message?: string } | null | undefined)?.message || String(error);
                 terminate();
             });
-            contestant.on('close', code => {
+            contestant.on('close', (code: number | null) => {
                 contestantClosed = true;
                 contestantExitCode = code;
                 closeInput(grader.stdin);
                 finish();
             });
-            grader.on('close', code => {
+            grader.on('close', (code: number | null) => {
                 graderClosed = true;
                 graderExitCode = code;
                 closeInput(contestant.stdin);
@@ -5850,12 +5898,12 @@ function setupIPC() {
             await fs.promises.access(filePath, fs.constants.F_OK);
             return true;
         } catch (error) {
-            logInfo(`[主进程] 文件不存在: ${filePath}, 错误: ${error.message}`);
+            logInfo(`[主进程] 文件不存在: ${filePath}, 错误: ${(error as Error).message}`);
             try {
                 const exists = fs.existsSync(filePath);
                 return exists;
             } catch (syncError) {
-                logInfo(`[主进程] 同步检查也失败: ${syncError.message}`);
+                logInfo(`[主进程] 同步检查也失败: ${(syncError as Error).message}`);
                 return false;
             }
         }
@@ -5869,7 +5917,7 @@ function setupIPC() {
         return path.dirname(filePath);
     });
 
-    ipcMain.handle('get-home-dir', async (event) => {
+    ipcMain.handle('get-home-dir', async (event: IpcMainInvokeEvent) => {
         return os.homedir();
     });
 
@@ -5894,7 +5942,7 @@ function setupIPC() {
             return { success: true };
         } catch (error) {
             logError(`[主进程] 写入文件失败: ${filePath}`, error);
-            return { success: false, error: error.message };
+            return { success: false, error: (error as Error).message };
         }
     });
 
@@ -5904,7 +5952,7 @@ function setupIPC() {
         return fs.promises.mkdtemp(path.join(sampleRunRoot, 'run-'));
     });
 
-    ipcMain.handle('remove-sample-run-directory', async (_event, dirPath) => {
+    ipcMain.handle('remove-sample-run-directory', async (_event, dirPath: unknown) => {
         if (typeof dirPath !== 'string' || path.dirname(dirPath) !== sampleRunRoot
             || !/^run-[A-Za-z0-9]{6}$/.test(path.basename(dirPath))) {
             throw new Error('无效的样例运行目录');
@@ -5913,7 +5961,7 @@ function setupIPC() {
     });
 
     ipcMain.handle('delete-file', async (event, filePath) => {
-        let previousWatchStates = [];
+        let previousWatchStates = [] as unknown[];
         try {
             assertWriteAllowed(filePath);
             previousWatchStates = markLocalDeletion(filePath);
@@ -5922,19 +5970,19 @@ function setupIPC() {
         } catch (error) {
             restoreFileWatchStates(previousWatchStates);
             logError(`[主进程] 删除文件失败: ${filePath}`, error);
-            return { success: false, error: error.message };
+            return { success: false, error: (error as Error).message };
         }
     });
 
     // 清空指定目录下的所有文件和子目录（保留该目录本身）。
     ipcMain.handle('clear-directory-contents', async (event, dirPath) => {
-        let previousWatchStates = [];
+        let previousWatchStates = [] as unknown[];
         try {
             if (!dirPath || typeof dirPath !== 'string' || !dirPath.trim()) {
                 return { success: false, error: '路径无效' };
             }
             const resolved = path.resolve(String(dirPath).trim());
-            let stat = null;
+            let stat: fs.Stats | null = null;
             try {
                 stat = fs.statSync(resolved);
             } catch (_) {
@@ -5959,7 +6007,7 @@ function setupIPC() {
         } catch (error) {
             restoreFileWatchStates(previousWatchStates);
             logError(`[主进程] 清空目录失败: ${dirPath}`, error);
-            return { success: false, error: error.message };
+            return { success: false, error: (error as Error).message };
         }
     });
 
@@ -5987,12 +6035,12 @@ function setupIPC() {
         }
     });
 
-    ipcMain.handle('open-compiler-settings', async (event) => {
+    ipcMain.handle('open-compiler-settings', async (event: IpcMainInvokeEvent) => {
         openCompilerSettings();
         return { success: true };
     });
 
-    ipcMain.handle('open-editor-settings', async (event) => {
+    ipcMain.handle('open-editor-settings', async (event: IpcMainInvokeEvent) => {
         openEditorSettings();
         return { success: true };
     });
@@ -6012,11 +6060,11 @@ function setupIPC() {
     });
 
     ipcMain.handle('check-gdb-availability', (_event) => checkDebuggerAvailability());
-    ipcMain.handle('check-debugger-selection', (event, debuggerPath) => {
+    ipcMain.handle('check-debugger-selection', (event: IpcMainInvokeEvent, debuggerPath: unknown) => {
         if (event.sender !== compilerSettingsWindow?.webContents || event.senderFrame !== event.sender.mainFrame) {
             throw new Error('请在编译器设置中选择调试器。');
         }
-        return checkDebuggerAvailability(debuggerPath);
+        return checkDebuggerAvailability(debuggerPath as string);
     });
 
     ipcMain.handle('get-platform', async () => {
@@ -6069,6 +6117,44 @@ function setupIPC() {
         }
 
         return new Promise(async (resolve) => {
+
+        function updateProgress(message: string, percent: number | null = null, speed: string | null = null) {
+            try {
+                if (!backgroundDownload && progressWindow && !progressWindow?.isDestroyed()) {
+                    progressWindow?.webContents.executeJavaScript(`
+        (function() {
+          try {
+            const statusElement = document.getElementById('status');
+            const progressBar = document.getElementById('progress-bar');
+            const progressText = document.getElementById('progress-text');
+            const speedElement = document.getElementById('speed');
+
+            if (statusElement) {
+              statusElement.textContent = ${JSON.stringify(message)};
+            }
+
+            if (progressBar && progressText && ${percent !== null}) {
+              const percentValue = Math.max(0, Math.min(100, Math.round(${percent})));
+              progressBar.style.width = percentValue + '%';
+              progressText.textContent = percentValue + '%';
+            }
+
+            if (speedElement && ${speed !== null}) {
+              speedElement.textContent = ${JSON.stringify(speed)};
+            }
+
+            return true;
+          } catch (error) {
+            return false;
+          }
+        })()
+              `).catch(() => {
+                    });
+                }
+            } catch (error) {
+            }
+        }
+
             const userHome = os.homedir();
             const compilersDir = path.join(userHome, '.oicpp', 'Compilers');
             const versionDir = path.join(compilersDir, version);
@@ -6088,8 +6174,8 @@ function setupIPC() {
 
             let backgroundDownload = false;
             let downloadCompleted = false;
-            let progressWindow = null;
-            let downloader = null;
+            let progressWindow: BrowserWindow | null = null;
+            let downloader: MultiThreadDownloader | null = null;
 
             try {
                 logInfo('[编译器下载] 创建进度窗口...');
@@ -6182,38 +6268,41 @@ function setupIPC() {
                     show: false,
                     resizable: false,
                     autoHideMenuBar: true,
-                    parent: BrowserWindow.getFocusedWindow(),
+                    parent: BrowserWindow.getFocusedWindow() || undefined as BrowserWindow | undefined,
                     modal: false,
                     webPreferences: {
                         nodeIntegration: false,
                         contextIsolation: true
                     }
-                });
+                } as ConstructorParameters<typeof BrowserWindow>[0]);
 
                 logInfo('[编译器下载] 进度窗口已创建');
 
-                progressWindow.setMenuBarVisibility(false);
-                progressWindow.setMenu(null);
+                progressWindow?.setMenuBarVisibility(false);
+                progressWindow?.setMenu(null);
 
-                progressWindow.on('close', (event) => {
+                progressWindow?.on('close', (event) => {
                     logInfo('[编译器下载] 进度窗口关闭事件, downloadCompleted:', downloadCompleted);
 
                     if (!backgroundDownload && !downloadCompleted) {
                         event.preventDefault();
 
-                        const choice = dialog.showMessageBoxSync(progressWindow, {
-                            type: 'question',
+                        const mbOptions = {
+                            type: 'question' as const,
                             title: '后台下载',
                             message: '是否在后台继续下载编译器？',
                             detail: '关闭此窗口后，下载将在后台继续进行。',
                             buttons: ['后台下载', '取消下载'],
                             defaultId: 0
-                        });
+                        };
+                        const choice = progressWindow
+                            ? dialog.showMessageBoxSync(progressWindow, mbOptions)
+                            : dialog.showMessageBoxSync(mbOptions);
 
                         if (choice === 0) {
                             backgroundDownload = true;
                             logInfo('[编译器下载] 用户选择后台下载编译器');
-                            progressWindow.destroy();
+                            progressWindow?.destroy();
                             bringMainWindowToFront();
                         } else {
                             logInfo('[编译器下载] 用户取消编译器下载');
@@ -6221,7 +6310,7 @@ function setupIPC() {
                                 downloader.cancel();
                             }
                             resolve({ success: false, error: '用户取消下载' });
-                            progressWindow.destroy();
+                            progressWindow?.destroy();
                             return;
                         }
                     } else {
@@ -6231,59 +6320,21 @@ function setupIPC() {
                                 logInfo('[编译器下载] 临时HTML文件已清理');
                             }
                         } catch (error) {
-                            logInfo('[编译器下载] 清理临时文件失败:', error.message);
+                            logInfo('[编译器下载] 清理临时文件失败:', (error as Error).message);
                         }
                     }
                 });
 
-                progressWindow.loadFile(htmlFile);
+                progressWindow?.loadFile(htmlFile);
 
-                progressWindow.webContents.once('did-finish-load', () => {
-                    progressWindow.show();
+                progressWindow?.webContents.once('did-finish-load', () => {
+                    progressWindow?.show();
                     updateProgress('开始下载编译器...');
                 });
 
-                progressWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
+                progressWindow?.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
                     logError('[编译器下载] 页面加载失败:', errorCode, errorDescription);
                 });
-
-                function updateProgress(message, percent = null, speed = null) {
-                    try {
-                        if (!backgroundDownload && progressWindow && !progressWindow.isDestroyed()) {
-                            progressWindow.webContents.executeJavaScript(`
-                (function() {
-                  try {
-                    const statusElement = document.getElementById('status');
-                    const progressBar = document.getElementById('progress-bar');
-                    const progressText = document.getElementById('progress-text');
-                    const speedElement = document.getElementById('speed');
-                    
-                    if (statusElement) {
-                      statusElement.textContent = ${JSON.stringify(message)};
-                    }
-                    
-                    if (progressBar && progressText && ${percent !== null}) {
-                      const percentValue = Math.max(0, Math.min(100, Math.round(${percent})));
-                      progressBar.style.width = percentValue + '%';
-                      progressText.textContent = percentValue + '%';
-                    }
-                    
-                    if (speedElement && ${speed !== null}) {
-                      speedElement.textContent = ${JSON.stringify(speed)};
-                    }
-                    
-                    return true;
-                  } catch (error) {
-                    return false;
-                  }
-                })()
-              `).catch(() => {
-                            });
-                        }
-                    } catch (error) {
-                    }
-                }
-
                 updateProgress(`开始下载编译器: ${name} ${version}`);
 
                 if (typeof url !== 'string' || !url.includes('.')) {
@@ -6308,20 +6359,20 @@ function setupIPC() {
                     timeout: 45000,
                     retryCount: 8,
                     minMultiThreadSize: 1024 * 1024 * 2,
-                    progressCallback: (progress) => {
-                        let percent = null;
-                        let speedText = null;
-                        let receivedMB = null;
-                        let totalMB = null;
+                    progressCallback: (progress: { type: string; progress?: number; speed?: number; downloadedBytes?: number; totalBytes?: number; activeChunks?: number }) => {
+                        let percent: number | null = null;
+                        let speedText: string | null = null;
+                        let receivedMB: string | null = null;
+                        let totalMB: string | null = null;
                         if (progress.type === 'single' || progress.type === 'multi') {
-                            percent = progress.progress;
-                            speedText = progress.speed > 1024 * 1024
-                                ? `${(progress.speed / 1024 / 1024).toFixed(1)} MB/s`
-                                : `${(progress.speed / 1024).toFixed(0)} KB/s`;
-                            receivedMB = (progress.downloadedBytes / 1024 / 1024).toFixed(1);
-                            totalMB = progress.totalBytes > 0 ? (progress.totalBytes / 1024 / 1024).toFixed(1) : '未知';
+                            percent = progress.progress as number;
+                            speedText = (progress.speed as number) > 1024 * 1024
+                                ? `${((progress.speed as number) / 1024 / 1024).toFixed(1)} MB/s`
+                                : `${((progress.speed as number) / 1024).toFixed(0)} KB/s`;
+                            receivedMB = ((progress.downloadedBytes as number) / 1024 / 1024).toFixed(1);
+                            totalMB = (progress.totalBytes as number) > 0 ? ((progress.totalBytes as number) / 1024 / 1024).toFixed(1) : '未知';
                             const prefix = progress.type === 'multi' ? `多线程下载中` : '下载中';
-                            const threadInfo = progress.type === 'multi' ? ` (${progress.activeChunks}线程)` : '';
+                            const threadInfo = progress.type === 'multi' ? ` (${(progress.activeChunks as number)}线程)` : '';
                             updateProgress(`${prefix}${threadInfo}: ${receivedMB}MB / ${totalMB}MB`, percent, speedText);
                         }
                     }
@@ -6342,8 +6393,8 @@ function setupIPC() {
                     if (!sevenBinPath || !fs.existsSync(sevenBinPath)) {
                         throw new Error('7z 解压工具不可用，请联网安装依赖或改用zip包');
                     }
-                    await new Promise((resolve, reject) => {
-                        const { spawn } = require('child_process');
+                    await new Promise<void>((resolve, reject) => {
+
                         const args = ['x', '-y', `-o${versionDir}`, tempFile];
                         const proc = spawn(sevenBinPath, args, { windowsHide: true });
                         let stderr = '';
@@ -6377,10 +6428,10 @@ function setupIPC() {
                     notifyUser('编译器下载完成', `${name} ${version} 已下载并安装完成。`, 'success');
                 }
 
-                if (!backgroundDownload && progressWindow && !progressWindow.isDestroyed()) {
+                if (!backgroundDownload && progressWindow && !progressWindow?.isDestroyed()) {
                     setTimeout(() => {
-                        if (progressWindow && !progressWindow.isDestroyed()) {
-                            progressWindow.close();
+                        if (progressWindow && !progressWindow?.isDestroyed()) {
+                            progressWindow?.close();
                         }
                     }, 2000); // 2秒后关闭
                 }
@@ -6390,20 +6441,20 @@ function setupIPC() {
             } catch (error) {
                 downloadCompleted = true;
 
-                const isCancelledError = error.message.includes('下载已取消') || error.message.includes('用户取消');
-                const errorMessage = isCancelledError ? '下载已取消' : `下载失败: ${error.message}`;
+                const isCancelledError = (error as Error).message.includes('下载已取消') || (error as Error).message.includes('用户取消');
+                const errorMessage = isCancelledError ? '下载已取消' : `下载失败: ${(error as Error).message}`;
 
-                logError('[编译器下载] 下载过程出错:', error.message);
+                logError('[编译器下载] 下载过程出错:', (error as Error).message);
 
                 if (backgroundDownload && !isCancelledError) {
-                    notifyUser('编译器下载失败', `${name} ${version} 下载失败: ${error.message}`, 'error');
+                    notifyUser('编译器下载失败', `${name} ${version} 下载失败: ${(error as Error).message}`, 'error');
                 }
 
-                if (!backgroundDownload && progressWindow && !progressWindow.isDestroyed()) {
+                if (!backgroundDownload && progressWindow && !progressWindow?.isDestroyed()) {
                     updateProgress(errorMessage);
                     setTimeout(() => {
-                        if (progressWindow && !progressWindow.isDestroyed()) {
-                            progressWindow.close();
+                        if (progressWindow && !progressWindow?.isDestroyed()) {
+                            progressWindow?.close();
                         }
                     }, isCancelledError ? 1000 : 3000); // 取消时更快关闭
                 }
@@ -6433,13 +6484,13 @@ function setupIPC() {
             saveSettings();
             return { success: true, compilerPath };
         } catch (error) {
-            return { success: false, error: error.message };
+            return { success: false, error: (error as { message?: string } | null | undefined)?.message || String(error) };
         }
     });
 
 
 
-    ipcMain.handle('get-downloaded-testlibs', async (event) => {
+    ipcMain.handle('get-downloaded-testlibs', async (event: IpcMainInvokeEvent) => {
         try {
             const userHome = os.homedir();
             const testlibsDir = path.join(userHome, '.oicpp', 'Testlibs');
@@ -6471,6 +6522,44 @@ function setupIPC() {
         }
 
         return new Promise(async (resolve) => {
+
+                function updateProgress(message: string, percent: number | null = null, speed: string | null = null) {
+                    try {
+                        if (!backgroundDownload && progressWindow && !progressWindow?.isDestroyed()) {
+                    progressWindow?.webContents.executeJavaScript(`
+        (function() {
+          try {
+            const statusElement = document.getElementById('status');
+            const progressBar = document.getElementById('progress-bar');
+            const progressText = document.getElementById('progress-text');
+            const speedElement = document.getElementById('speed');
+
+            if (statusElement) {
+              statusElement.textContent = ${JSON.stringify(message)};
+            }
+
+            if (progressBar && progressText && ${percent !== null}) {
+              const percentValue = Math.max(0, Math.min(100, Math.round(${percent})));
+              progressBar.style.width = percentValue + '%';
+              progressText.textContent = percentValue + '%';
+            }
+
+            if (speedElement && ${speed !== null}) {
+              speedElement.textContent = ${JSON.stringify(speed)};
+            }
+
+            return true;
+          } catch (error) {
+            return false;
+          }
+        })()
+              `).catch(() => {
+                            });
+                        }
+                    } catch (error) {
+                    }
+                }
+
             const userHome = os.homedir();
             const testlibsDir = path.join(userHome, '.oicpp', 'Testlibs');
             const versionDir = path.join(testlibsDir, version);
@@ -6490,8 +6579,8 @@ function setupIPC() {
 
             let backgroundDownload = false;
             let downloadCompleted = false;
-            let progressWindow = null;
-            let downloader = null;
+            let progressWindow: BrowserWindow | null = null;
+            let downloader: MultiThreadDownloader | null = null;
 
             try {
                 logInfo('[testlib下载] 创建进度窗口...');
@@ -6584,38 +6673,41 @@ function setupIPC() {
                     show: false,
                     resizable: false,
                     autoHideMenuBar: true,
-                    parent: BrowserWindow.getFocusedWindow(),
+                    parent: BrowserWindow.getFocusedWindow() || undefined as BrowserWindow | undefined,
                     modal: false,
                     webPreferences: {
                         nodeIntegration: false,
                         contextIsolation: true
                     }
-                });
+                } as ConstructorParameters<typeof BrowserWindow>[0]);
 
                 logInfo('[testlib下载] 进度窗口已创建');
 
-                progressWindow.setMenuBarVisibility(false);
-                progressWindow.setMenu(null);
+                progressWindow?.setMenuBarVisibility(false);
+                progressWindow?.setMenu(null);
 
-                progressWindow.on('close', (event) => {
+                progressWindow?.on('close', (event) => {
                     logInfo('[testlib下载] 进度窗口关闭事件, downloadCompleted:', downloadCompleted);
 
                     if (!backgroundDownload && !downloadCompleted) {
                         event.preventDefault();
 
-                        const choice = dialog.showMessageBoxSync(progressWindow, {
-                            type: 'question',
+                        const mbOptions = {
+                            type: 'question' as const,
                             title: '后台下载',
                             message: '是否在后台继续下载testlib？',
                             detail: '关闭此窗口后，下载将在后台继续进行。',
                             buttons: ['后台下载', '取消下载'],
                             defaultId: 0
-                        });
+                        };
+                        const choice = progressWindow
+                            ? dialog.showMessageBoxSync(progressWindow, mbOptions)
+                            : dialog.showMessageBoxSync(mbOptions);
 
                         if (choice === 0) {
                             backgroundDownload = true;
                             logInfo('[testlib下载] 用户选择后台下载testlib');
-                            progressWindow.destroy();
+                            progressWindow?.destroy();
                             bringMainWindowToFront();
                         } else {
                             logInfo('[testlib下载] 用户取消testlib下载');
@@ -6623,7 +6715,7 @@ function setupIPC() {
                                 downloader.cancel();
                             }
                             resolve({ success: false, error: '用户取消下载' });
-                            progressWindow.destroy();
+                            progressWindow?.destroy();
                             return;
                         }
                     } else {
@@ -6633,59 +6725,21 @@ function setupIPC() {
                                 logInfo('[testlib下载] 临时HTML文件已清理');
                             }
                         } catch (error) {
-                            logInfo('[testlib下载] 清理临时文件失败:', error.message);
+                            logInfo('[testlib下载] 清理临时文件失败:', (error as Error).message);
                         }
                     }
                 });
 
-                progressWindow.loadFile(htmlFile);
+                progressWindow?.loadFile(htmlFile);
 
-                progressWindow.webContents.once('did-finish-load', () => {
-                    progressWindow.show();
+                progressWindow?.webContents.once('did-finish-load', () => {
+                    progressWindow?.show();
                     updateProgress('开始下载testlib...');
                 });
 
-                progressWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
+                progressWindow?.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
                     logError('[testlib下载] 页面加载失败:', errorCode, errorDescription);
                 });
-
-                function updateProgress(message, percent = null, speed = null) {
-                    try {
-                        if (!backgroundDownload && progressWindow && !progressWindow.isDestroyed()) {
-                            progressWindow.webContents.executeJavaScript(`
-                (function() {
-                  try {
-                    const statusElement = document.getElementById('status');
-                    const progressBar = document.getElementById('progress-bar');
-                    const progressText = document.getElementById('progress-text');
-                    const speedElement = document.getElementById('speed');
-                    
-                    if (statusElement) {
-                      statusElement.textContent = ${JSON.stringify(message)};
-                    }
-                    
-                    if (progressBar && progressText && ${percent !== null}) {
-                      const percentValue = Math.max(0, Math.min(100, Math.round(${percent})));
-                      progressBar.style.width = percentValue + '%';
-                      progressText.textContent = percentValue + '%';
-                    }
-                    
-                    if (speedElement && ${speed !== null}) {
-                      speedElement.textContent = ${JSON.stringify(speed)};
-                    }
-                    
-                    return true;
-                  } catch (error) {
-                    return false;
-                  }
-                })()
-              `).catch(() => {
-                            });
-                        }
-                    } catch (error) {
-                    }
-                }
-
                 updateProgress(`开始下载testlib: ${name} ${version}`);
 
                 if (typeof url !== 'string' || !url.includes('.')) {
@@ -6710,16 +6764,16 @@ function setupIPC() {
                     timeout: 45000,
                     retryCount: 8,
                     minMultiThreadSize: 1024 * 1024 * 2,
-                    progressCallback: (progress) => {
+                    progressCallback: (progress: { type: string; progress?: number; speed?: number; downloadedBytes?: number; totalBytes?: number; activeChunks?: number }) => {
                         if (progress.type === 'single' || progress.type === 'multi') {
-                            const percent = progress.progress;
-                            const speedText = progress.speed > 1024 * 1024
-                                ? `${(progress.speed / 1024 / 1024).toFixed(1)} MB/s`
-                                : `${(progress.speed / 1024).toFixed(0)} KB/s`;
-                            const receivedMB = (progress.downloadedBytes / 1024 / 1024).toFixed(1);
-                            const totalMB = progress.totalBytes > 0 ? (progress.totalBytes / 1024 / 1024).toFixed(1) : '未知';
+                            const percent = progress.progress as number;
+                            const speedText = (progress.speed as number) > 1024 * 1024
+                                ? `${((progress.speed as number) / 1024 / 1024).toFixed(1)} MB/s`
+                                : `${((progress.speed as number) / 1024).toFixed(0)} KB/s`;
+                            const receivedMB = ((progress.downloadedBytes as number) / 1024 / 1024).toFixed(1);
+                            const totalMB = (progress.totalBytes as number) > 0 ? ((progress.totalBytes as number) / 1024 / 1024).toFixed(1) : '未知';
                             const prefix = progress.type === 'multi' ? `多线程下载中` : '下载中';
-                            const threadInfo = progress.type === 'multi' ? ` (${progress.activeChunks}线程)` : '';
+                            const threadInfo = progress.type === 'multi' ? ` (${(progress.activeChunks as number)}线程)` : '';
                             updateProgress(`${prefix}${threadInfo}: ${receivedMB}MB / ${totalMB}MB`, percent, speedText);
                         }
                     }
@@ -6739,8 +6793,8 @@ function setupIPC() {
                     if (!sevenBinPath || !fs.existsSync(sevenBinPath)) {
                         throw new Error('7z 解压工具不可用，请联网安装依赖或改用zip包');
                     }
-                    await new Promise((resolve, reject) => {
-                        const { spawn } = require('child_process');
+                    await new Promise<void>((resolve, reject) => {
+
                         const args = ['x', '-y', `-o${versionDir}`, tempFile];
                         const proc = spawn(sevenBinPath, args, { windowsHide: true });
                         let stderr = '';
@@ -6773,10 +6827,10 @@ function setupIPC() {
                     notifyUser('testlib 下载完成', `${name} ${version} 已下载并安装完成。`, 'success');
                 }
 
-                if (!backgroundDownload && progressWindow && !progressWindow.isDestroyed()) {
+                if (!backgroundDownload && progressWindow && !progressWindow?.isDestroyed()) {
                     setTimeout(() => {
-                        if (progressWindow && !progressWindow.isDestroyed()) {
-                            progressWindow.close();
+                        if (progressWindow && !progressWindow?.isDestroyed()) {
+                            progressWindow?.close();
                         }
                     }, 2000); // 2秒后关闭
                 }
@@ -6786,20 +6840,20 @@ function setupIPC() {
             } catch (error) {
                 downloadCompleted = true;
 
-                const isCancelledError = error.message.includes('下载已取消') || error.message.includes('用户取消');
-                const errorMessage = isCancelledError ? '下载已取消' : `下载失败: ${error.message}`;
+                const isCancelledError = (error as Error).message.includes('下载已取消') || (error as Error).message.includes('用户取消');
+                const errorMessage = isCancelledError ? '下载已取消' : `下载失败: ${(error as Error).message}`;
 
-                logError('[testlib下载] 下载过程出错:', error.message);
+                logError('[testlib下载] 下载过程出错:', (error as Error).message);
 
                 if (backgroundDownload && !isCancelledError) {
-                    notifyUser('testlib 下载失败', `${name} ${version} 下载失败: ${error.message}`, 'error');
+                    notifyUser('testlib 下载失败', `${name} ${version} 下载失败: ${(error as Error).message}`, 'error');
                 }
 
-                if (!backgroundDownload && progressWindow && !progressWindow.isDestroyed()) {
+                if (!backgroundDownload && progressWindow && !progressWindow?.isDestroyed()) {
                     updateProgress(errorMessage);
                     setTimeout(() => {
-                        if (progressWindow && !progressWindow.isDestroyed()) {
-                            progressWindow.close();
+                        if (progressWindow && !progressWindow?.isDestroyed()) {
+                            progressWindow?.close();
                         }
                     }, isCancelledError ? 1000 : 3000); // 取消时更快关闭
                 }
@@ -6837,7 +6891,7 @@ function setupIPC() {
             return { success: true, testlibPath };
         } catch (error) {
             logError('[选择testlib] 发生错误:', error);
-            return { success: false, error: error.message };
+            return { success: false, error: (error as Error).message };
         }
     });
 
@@ -6868,12 +6922,13 @@ function setupIPC() {
                 workingDirectory: testDir
             });
 
-            if (!compileResult.success) {
-                return { success: false, message: '编译测试代码失败。', details: compileResult.stderr };
+            const compileResultTyped = compileResult as { success: boolean; stderr: string };
+            if (!compileResultTyped.success) {
+                return { success: false, message: '编译测试代码失败。', details: compileResultTyped.stderr };
             }
 
-            const runResult = await new Promise((resolve) => {
-                const { spawn } = require('child_process');
+            const runResult = await new Promise<{ success: boolean; message?: string; details?: string }>((resolve) => {
+
 
                 let testEnv = { ...process.env };
                 if (compilerPath && fs.existsSync(compilerPath)) {
@@ -6918,7 +6973,7 @@ function setupIPC() {
                 });
 
                 proc.on('error', (error) => {
-                    let errorMessage = `运行测试程序失败: ${error.message}`;
+                    let errorMessage = `运行测试程序失败: ${(error as Error).message}`;
                     resolve({ success: false, message: errorMessage });
                 });
             });
@@ -6934,7 +6989,7 @@ function setupIPC() {
 
             return runResult;
         } catch (error) {
-            return { success: false, message: error.message };
+            return { success: false, message: (error as Error).message };
         }
     });
 
@@ -6956,11 +7011,11 @@ function setupIPC() {
 
             return { success: true, message: 'testlib测试成功！' };
         } catch (error) {
-            return { success: false, message: '测试testlib时发生未知错误。', details: error.message };
+            return { success: false, message: '测试testlib时发生未知错误。', details: (error as Error).message };
         }
     });
 
-    function findTestlibFile(baseDir) {
+    function findTestlibFile(baseDir: string): string | null {
         try {
             const rootTestlib = path.join(baseDir, 'testlib.h');
             if (fs.existsSync(rootTestlib)) {
@@ -6978,7 +7033,7 @@ function setupIPC() {
     }
 }
 
-function normalizeDroppedPath(filePath) {
+function normalizeDroppedPath(filePath: unknown): string {
     if (filePath == null) {
         return '';
     }
@@ -7027,7 +7082,7 @@ function normalizeDroppedPath(filePath) {
     return normalized;
 }
 
-async function readFileContent(filePath) {
+async function readFileContent(filePath: string) {
     try {
         const normalizedPath = normalizeDroppedPath(filePath);
         if (!normalizedPath || !fs.existsSync(normalizedPath)) {
@@ -7044,7 +7099,7 @@ async function readFileContent(filePath) {
 
         const encoding = detectEncoding(buffer);
         if (encoding === 'gbk' || encoding === 'gb2312') {
-            const iconv = require('iconv-lite');
+            const iconv = require('iconv-lite') as { encode: (s: string, encoding: string) => Buffer; decode: (buffer: Buffer, encoding: string) => string };
             return iconv.decode(buffer, 'gbk');
         } else {
             // UTF-8 BOM 不应出现在文本内容里，否则样例比较会多出一个不可见字符。
@@ -7055,7 +7110,7 @@ async function readFileContent(filePath) {
     }
 }
 
-function detectEncoding(buffer) {
+function detectEncoding(buffer: Buffer): string {
     if (buffer.length >= 3 && buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF) {
         return 'utf8';
     }
@@ -7102,8 +7157,9 @@ function detectEncoding(buffer) {
     return 'gbk';
 }
 
-async function readDirectory(dirPath) {
-    const items = [];
+async function readDirectory(dirPath: string) {
+    type DirItem = { name: string; type: 'folder'; path: string; children: never[] } | { name: string; type: 'file'; path: string; extension: string };
+    const items = [] as DirItem[];
 
     try {
         const entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -7155,7 +7211,7 @@ async function readDirectory(dirPath) {
     return items;
 }
 
-function copyDirectorySync(src, dest) {
+function copyDirectorySync(src: string, dest: string) {
     // 目标位于源目录内部时，遍历会不断把新建的目标目录也读进来，导致无限递归。
     const rel = path.relative(path.resolve(src), path.resolve(dest));
     if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
@@ -7180,7 +7236,7 @@ function copyDirectorySync(src, dest) {
     }
 }
 
-function getUniquePath(targetDir, fileName) {
+function getUniquePath(targetDir: string, fileName: string): string {
     const ext = path.extname(fileName);
     const base = path.basename(fileName, ext);
     let index = 1;
@@ -7194,7 +7250,7 @@ function getUniquePath(targetDir, fileName) {
 
 async function openFile() {
     try { logInfo('[打开文件] 打开对话框'); } catch (_) { }
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const result = await dialog.showOpenDialog(mainWindow as BrowserWindow, {
         properties: ['openFile'],
         filters: [
             { name: 'C++ Files', extensions: ['cpp', 'cxx', 'cc', 'c'] },
@@ -7214,11 +7270,11 @@ async function openFile() {
 
             if (isBinary) {
                 logWarn('[打开文件] 检测到二进制文件，发送提示，文件名:', path.basename(filePath));
-                mainWindow.webContents.send('file-open-binary', path.basename(filePath));
+                mainWindow?.webContents.send('file-open-binary', path.basename(filePath));
             } else {
                 const content = buffer.toString('utf8');
                 try { logInfo('[打开文件] 文本文件读取成功，内容长度:', content.length); } catch (_) { }
-                mainWindow.webContents.send('file-opened', {
+                mainWindow?.webContents.send('file-opened', {
                     fileName: path.basename(filePath),
                     filePath: filePath,
                     content: content
@@ -7227,14 +7283,14 @@ async function openFile() {
             }
         } catch (error) {
             logError('打开文件失败:', error);
-            dialog.showErrorBox('错误', `无法打开文件: ${error.message}`);
+            dialog.showErrorBox('错误', `无法打开文件: ${(error as Error).message}`);
         }
     } else {
         try { logInfo('[打开文件] 用户取消或未选择文件'); } catch (_) { }
     }
 }
 
-function updateRecentFiles(filePath) {
+function updateRecentFiles(filePath: string) {
     if (!settings.recentFiles) {
         settings.recentFiles = [];
     }
@@ -7248,11 +7304,11 @@ function updateRecentFiles(filePath) {
                 filePath = dir;
             }
         }
-    } catch (e) {
-        logWarn('[最近列表] 检测/转换路径失败，原样使用:', filePath, e.message);
+    } catch (e: unknown) {
+        logWarn('[最近列表] 检测/转换路径失败，原样使用:', filePath, (e as Error).message);
     }
 
-    settings.recentFiles = settings.recentFiles.filter(item => item.path !== filePath);
+    settings.recentFiles = (settings.recentFiles as { path: string; name: string; lastAccessed: string }[]).filter(item => item.path !== filePath);
 
     settings.recentFiles.unshift({
         path: filePath,
@@ -7266,7 +7322,7 @@ function updateRecentFiles(filePath) {
 }
 
 async function openFolder() {
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const result = await dialog.showOpenDialog(mainWindow as BrowserWindow, {
         properties: ['openDirectory', 'createDirectory']
     });
 
@@ -7280,8 +7336,8 @@ async function openFolder() {
                     selectedPath = path.dirname(selectedPath);
                     logInfo('[打开工作区] 选择为文件，已自动转换为目录:', selectedPath);
                 }
-            } catch (e) {
-                logWarn('[打开工作区] 读取选中路径信息失败，将直接尝试作为目录:', e.message);
+            } catch (e: unknown) {
+                logWarn('[打开工作区] 读取选中路径信息失败，将直接尝试作为目录:', (e as Error).message);
             }
 
             settings.lastOpen = selectedPath;
@@ -7292,13 +7348,13 @@ async function openFolder() {
 
             currentExternalWorkspacePath = selectedPath;
 
-            mainWindow.webContents.send('folder-opened', selectedPath);
+            mainWindow?.webContents.send('folder-opened', selectedPath);
         }
     }
 }
 
 async function saveAsFile() {
-    const result = await dialog.showSaveDialog(mainWindow, {
+    const result = await dialog.showSaveDialog(mainWindow as BrowserWindow, {
         filters: [
             { name: 'C++ Files', extensions: ['cpp'] },
             { name: 'Text Files', extensions: ['txt'] },
@@ -7308,16 +7364,16 @@ async function saveAsFile() {
 
     if (!result.canceled) {
         registerApprovedPath(result.filePath);
-        mainWindow.webContents.send('file-save-as', result.filePath);
+        mainWindow?.webContents.send('file-save-as', result.filePath);
     }
 }
 
-let compilerSettingsWindow = null;
-let editorSettingsWindow = null;
-let codeTemplatesWindow = null;
-let backupSettingsWindow = null;
+let compilerSettingsWindow: BrowserWindow | null = null;
+let editorSettingsWindow: BrowserWindow | null = null;
+let codeTemplatesWindow: BrowserWindow | null = null;
+let backupSettingsWindow: BrowserWindow | null = null;
 
-function localizedSettingWindowTitle(key) {
+function localizedSettingWindowTitle(key: string): string {
     const lang = String(settings?.language || 'zh-cn').toLowerCase();
     const en = lang.startsWith('en');
     const titles = {
@@ -7326,15 +7382,15 @@ function localizedSettingWindowTitle(key) {
         templates: en ? 'Code Template Settings' : '代码模板设置',
         backup: en ? 'Settings Backup' : '设置备份设置'
     };
-    return titles[key] || '';
+    return (titles as Record<string, string>)[key] || '';
 }
 
-function lockSettingsWindowTitle(win, key) {
+function lockSettingsWindowTitle(win: BrowserWindow | null, key: string) {
     if (!win) return;
     const title = localizedSettingWindowTitle(key);
     if (title) win.setTitle(title);
     // 页面 <title> 会覆盖窗口标题；阻止它，避免英文环境下闪现中文标题。
-    win.on('page-title-updated', (event) => event.preventDefault());
+    (win as unknown as { on(event: string, listener: (event: Event) => void): void }).on('page-title-updated', (event: Event) => event.preventDefault());
     win.webContents.on('did-finish-load', () => {
         if (title && !win.isDestroyed()) win.setTitle(title);
     });
@@ -7349,7 +7405,7 @@ function openCompilerSettings() {
     compilerSettingsWindow = new BrowserWindow({
         width: 800,
         height: 600,
-        parent: mainWindow,
+        parent: mainWindow || undefined as BrowserWindow | undefined,
         modal: true,
         resizable: false,
         autoHideMenuBar: true,
@@ -7362,7 +7418,7 @@ function openCompilerSettings() {
         },
         title: localizedSettingWindowTitle('compiler'),
         icon: getUserIconPath()
-    });
+    } as ConstructorParameters<typeof BrowserWindow>[0]);
     lockSettingsWindowTitle(compilerSettingsWindow, 'compiler');
 
     compilerSettingsWindow.loadFile('src/renderer/settings/compiler.html');
@@ -7384,7 +7440,7 @@ function openEditorSettings() {
     editorSettingsWindow = new BrowserWindow({
         width: 900,
         height: 700,
-        parent: mainWindow,
+        parent: mainWindow || undefined as BrowserWindow | undefined,
         modal: true,
         resizable: true,
         autoHideMenuBar: true,
@@ -7397,7 +7453,7 @@ function openEditorSettings() {
         },
         title: localizedSettingWindowTitle('editor'),
         icon: getUserIconPath()
-    });
+    } as ConstructorParameters<typeof BrowserWindow>[0]);
     lockSettingsWindowTitle(editorSettingsWindow, 'editor');
 
     editorSettingsWindow.loadFile('src/renderer/settings/editor.html', { query: { theme: settings.theme } });
@@ -7425,7 +7481,7 @@ function openCodeTemplates() {
     codeTemplatesWindow = new BrowserWindow({
         width: 800,
         height: 650,
-        parent: mainWindow,
+        parent: mainWindow || undefined as BrowserWindow | undefined,
         modal: true,
         resizable: true,
         autoHideMenuBar: true,
@@ -7438,7 +7494,7 @@ function openCodeTemplates() {
         },
         title: localizedSettingWindowTitle('templates'),
         icon: getUserIconPath()
-    });
+    } as ConstructorParameters<typeof BrowserWindow>[0]);
     lockSettingsWindowTitle(codeTemplatesWindow, 'templates');
 
     codeTemplatesWindow.loadFile('src/renderer/settings/templates.html');
@@ -7457,7 +7513,7 @@ function openBackupSettings() {
     backupSettingsWindow = new BrowserWindow({
         width: 780,
         height: 560,
-        parent: mainWindow,
+        parent: mainWindow || undefined as BrowserWindow | undefined,
         modal: true,
         resizable: false,
         autoHideMenuBar: true,
@@ -7470,7 +7526,7 @@ function openBackupSettings() {
         },
         title: localizedSettingWindowTitle('backup'),
         icon: getUserIconPath()
-    });
+    } as ConstructorParameters<typeof BrowserWindow>[0]);
     lockSettingsWindowTitle(backupSettingsWindow, 'backup');
 
     backupSettingsWindow.loadFile('src/renderer/settings/backup.html', { query: { theme: settings.theme } });
@@ -7484,7 +7540,7 @@ async function checkForUpdates(isManual = false) {
     try {
         if (hasPendingUpdateToInstall()) {
             if (isManual) {
-                dialog.showMessageBox(mainWindow, {
+                dialog.showMessageBox(mainWindow as BrowserWindow, {
                     type: 'info',
                     title: '检查更新',
                     message: '已有更新等待安装',
@@ -7495,7 +7551,7 @@ async function checkForUpdates(isManual = false) {
         }
 
         if (isManual && isAutoUpdateCheckInProgress) {
-            dialog.showMessageBox(mainWindow, {
+            dialog.showMessageBox(mainWindow as BrowserWindow, {
                 type: 'info',
                 title: '检查更新',
                 message: '正在执行启动自动检查',
@@ -7508,7 +7564,7 @@ async function checkForUpdates(isManual = false) {
             if (isManual) {
                 const state = getUpdateDownloadState();
                 const versionSuffix = state.version ? ` (${state.version})` : '';
-                dialog.showMessageBox(mainWindow, {
+                dialog.showMessageBox(mainWindow as BrowserWindow, {
                     type: 'info',
                     title: '检查更新',
                     message: '更新下载进行中',
@@ -7557,7 +7613,7 @@ async function checkForUpdates(isManual = false) {
             const formattedDescription = description.replace(/\\n/g, '\n');
             if (isManual) {
                 const channelLabel = settings.receiveBetaUpdates === true ? '（Beta 通道）' : '';
-                dialog.showMessageBox(mainWindow, {
+                dialog.showMessageBox(mainWindow as BrowserWindow, {
                     type: 'info',
                     title: '发现新版本',
                     message: `发现新版本 ${latestVersion}${channelLabel}`,
@@ -7579,7 +7635,7 @@ async function checkForUpdates(isManual = false) {
                         detail += `\n\n如需体验预览版 ${previewVersion}，可在“编辑器设置 → 编辑器行为 → 接收 beta 更新”中开启。`;
                     }
                 }
-                dialog.showMessageBox(mainWindow, {
+                dialog.showMessageBox(mainWindow as BrowserWindow, {
                     type: 'info',
                     title: '检查更新',
                     message: '当前已是最新版本',
@@ -7590,7 +7646,7 @@ async function checkForUpdates(isManual = false) {
     } catch (error) {
         logError('检查更新失败:', error);
         if (isManual) {
-            dialog.showMessageBox(mainWindow, {
+            dialog.showMessageBox(mainWindow as BrowserWindow, {
                 type: 'error',
                 title: '检查更新失败',
                 message: '无法连接到更新服务器',
@@ -7600,7 +7656,7 @@ async function checkForUpdates(isManual = false) {
     }
 }
 
-async function cleanupOldInstallers(keepFile = null) {
+async function cleanupOldInstallers(keepFile: string | null | undefined = null) {
     try {
         const userOicppDir = path.join(os.homedir(), '.oicpp');
         if (!fs.existsSync(userOicppDir)) {
@@ -7614,7 +7670,7 @@ async function cleanupOldInstallers(keepFile = null) {
         // 使用更严格的版本号格式：主版本.次版本.修订号
         const installerPattern = /^OICPP-\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?-Setup\.(exe|deb|rpm|dmg|pkg|zip)$/i;
         
-        const deletePromises = [];
+        const deletePromises = [] as Promise<{ file: string; success: boolean; error?: unknown }>[];
         
         for (const file of files) {
             if (installerPattern.test(file)) {
@@ -7630,7 +7686,7 @@ async function cleanupOldInstallers(keepFile = null) {
                 deletePromises.push(
                     fs.promises.unlink(filePath)
                         .then(() => ({ file, success: true }))
-                        .catch(error => ({ file, success: false, error }))
+                        .catch((error: unknown) => ({ file, success: false, error }))
                 );
             }
         }
@@ -7645,10 +7701,10 @@ async function cleanupOldInstallers(keepFile = null) {
                     logInfo('[更新] 已删除旧安装包:', result.value.file);
                     cleanedCount++;
                 } else {
-                    logWarn('[更新] 无法删除旧安装包:', result.value.file, result.value.error?.message || result.value.error);
+                    logWarn('[更新] 无法删除旧安装包:', result.value.file, (result.value.error as { message?: string } | null | undefined)?.message || result.value.error);
                 }
             } else {
-                logWarn('[更新] 删除操作失败:', result.reason?.message || result.reason);
+                logWarn('[更新] 删除操作失败:', (result.reason as { message?: string } | null | undefined)?.message || result.reason);
             }
         }
         
@@ -7658,11 +7714,11 @@ async function cleanupOldInstallers(keepFile = null) {
             logInfo('[更新] 没有发现需要清理的旧安装包');
         }
     } catch (error) {
-        logWarn('[更新] 清理旧安装包时出错:', error.message);
+        logWarn('[更新] 清理旧安装包时出错:', (error as Error).message);
     }
 }
 
-function promptLinuxManualInstall(pendingUpdate) {
+function promptLinuxManualInstall(pendingUpdate: { installerPath?: string; description?: string; version?: string } | null | undefined) {
     if (!pendingUpdate || !pendingUpdate.installerPath) return;
     const updateDesc = String(pendingUpdate.description || '').replace(/\\n/g, '\n').trim();
     const detailParts = [
@@ -7674,21 +7730,21 @@ function promptLinuxManualInstall(pendingUpdate) {
         detailParts.push(updateDesc);
     }
 
-    dialog.showMessageBox(mainWindow, {
+    dialog.showMessageBox(mainWindow as BrowserWindow, {
         type: 'info',
         title: '更新包已下载',
         message: `版本 ${pendingUpdate.version || ''} 已下载完成`,
         detail: detailParts.join('\n'),
         buttons: ['打开所在目录', '知道了'],
         defaultId: 0
-    }).then((result) => {
+    }).then((result: { response: number }) => {
         if (result.response === 0) {
-            try { shell.showItemInFolder(pendingUpdate.installerPath); } catch (_) { }
+            try { electronShell.showItemInFolder(pendingUpdate.installerPath as string); } catch (_) { }
         }
     }).catch(() => { });
 }
 
-async function downloadAndInstallUpdate(updateInfo = null, options = {}) {
+async function downloadAndInstallUpdate(updateInfo: { description?: string; latestVersion?: string } | null = null, options: { [key: string]: unknown } = {}) {
     try {
         logInfo('=== 开始下载安装程序(静默) ===');
         const isManual = !!options.isManual;
@@ -7710,14 +7766,14 @@ async function downloadAndInstallUpdate(updateInfo = null, options = {}) {
                         ? (versionInfo.description || '')
                         : '';
                 }
-            } catch (e) {
+            } catch (e: unknown) {
                 logWarn('[更新] 获取远程版本失败，放弃下载');
                 return;
             }
         }
         if (!latestVersion) return;
 
-        if (updateInfo && !versionsEqual(latestVersion, updateInfo.latestVersion)) {
+        if (updateInfo && !versionsEqual(latestVersion, updateInfo.latestVersion || '')) {
             updateDescription = '';
         }
 
@@ -7738,7 +7794,7 @@ async function downloadAndInstallUpdate(updateInfo = null, options = {}) {
             ? ['win']
             : (process.platform === 'darwin' ? ['mac', 'macos', 'darwin'] : ['linux']);
 
-        let filelist = null;
+        let filelist: { files: { name: string; downloadUrl: string }[] } | null = null;
         for (const sysParam of systemCandidates) {
             try {
                 const filelistResp = await fetch(`https://oicppide.com/api/getUpdateFilelist?version=${encodeURIComponent(latestVersion)}&sys=${sysParam}`);
@@ -7758,15 +7814,15 @@ async function downloadAndInstallUpdate(updateInfo = null, options = {}) {
             return;
         }
 
-        let installerFile = null;
+        let installerFile: { name: string; downloadUrl: string } | null = null;
         if (process.platform === 'win32') {
-            installerFile = filelist.files.find(f => /\.exe$/i.test(f.name));
+            installerFile = filelist.files.find(f => /\.exe$/i.test(f.name)) || null;
         } else if (process.platform === 'linux') {
-            installerFile = filelist.files.find(f => /\.deb$/i.test(f.name)) || filelist.files.find(f => /\.rpm$/i.test(f.name));
+            installerFile = filelist.files.find(f => /\.deb$/i.test(f.name)) || filelist.files.find(f => /\.rpm$/i.test(f.name)) || null;
         } else if (process.platform === 'darwin') {
             installerFile = filelist.files.find(f => /\.dmg$/i.test(f.name))
                 || filelist.files.find(f => /\.pkg$/i.test(f.name))
-                || filelist.files.find(f => /\.zip$/i.test(f.name));
+                || filelist.files.find(f => /\.zip$/i.test(f.name)) || null;
         }
         if (!installerFile || !installerFile.downloadUrl) {
             logWarn('[更新] 未找到可用安装包');
@@ -7829,15 +7885,15 @@ async function downloadAndInstallUpdate(updateInfo = null, options = {}) {
                 } else {
                     notifyUser('更新下载完成', `版本 ${latestVersion} 已下载完成，请手动运行安装包完成更新。`, 'success');
                 }
-            } catch (e) {
-                logError('[更新] 静默下载失败:', e.message);
+            } catch (e: unknown) {
+                logError('[更新] 静默下载失败:', (e as Error).message);
                 setUpdateDownloadState({ downloading: false, version: '', progress: 0 });
-                notifyUser('更新下载失败', `后台下载失败: ${e.message || '请稍后重试'}`, 'error');
-                dialog.showMessageBox(mainWindow, {
+                notifyUser('更新下载失败', `后台下载失败: ${(e as Error).message || '请稍后重试'}`, 'error');
+                dialog.showMessageBox(mainWindow as BrowserWindow, {
                     type: 'error',
                     title: '更新下载失败',
                     message: '更新下载安装程序失败',
-                    detail: e.message || '请稍后重试'
+                    detail: (e as Error).message || '请稍后重试'
                 });
                 return;
             } finally {
@@ -7863,34 +7919,34 @@ async function downloadAndInstallUpdate(updateInfo = null, options = {}) {
         }
     } catch (error) {
         setUpdateDownloadState({ downloading: false, version: '', progress: 0 });
-        logError('[更新] 更新流程异常:', error.message);
-        dialog.showMessageBox(mainWindow, {
+        logError('[更新] 更新流程异常:', (error as Error).message);
+        dialog.showMessageBox(mainWindow as BrowserWindow, {
             type: 'error',
             title: '更新失败',
             message: '获取更新或下载时出现错误',
-            detail: error.message || ''
+            detail: (error as Error).message || ''
         });
     }
 }
 
-function launchInstallerDetached(installerPath, installerArgs = []) {
-    const { spawn } = require('child_process');
+function launchInstallerDetached(installerPath: string, installerArgs: string[] = []) {
+
     const child = spawn(installerPath, Array.isArray(installerArgs) ? installerArgs : [], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true
     });
     child.on('error', (err) => {
-        try { logError('[更新] 启动安装程序失败:', err?.message || err); } catch (_) { }
+        try { logError('[更新] 启动安装程序失败:', (err as { message?: string } | null | undefined)?.message || err); } catch (_) { }
         try {
-            const { shell } = require('electron');
+            const shell = electronShell;
             shell.openPath(installerPath).catch(() => { });
         } catch (_) { }
     });
     child.unref();
 }
 
-function armInstallerLaunchOnQuit(installerPath, installerArgs = []) {
+function armInstallerLaunchOnQuit(installerPath: string, installerArgs: string[] = []) {
     if (!installerPath || process.platform !== 'win32') return;
     pendingInstallerLaunch = { installerPath, installerArgs, requestedAt: Date.now() };
     pendingInstallerLaunchArmed = true;
@@ -7918,18 +7974,18 @@ function flushPendingInstallerLaunch() {
         launchInstallerDetached(launchInfo.installerPath, launchInfo.installerArgs || []);
         logInfo('[更新] 应用退出后已尝试启动安装程序');
     } catch (err) {
-        logError('[更新] 退出后启动安装程序失败:', err?.message || err);
+        logError('[更新] 退出后启动安装程序失败:', (err as { message?: string } | null | undefined)?.message || err);
     }
 }
 
-function runInstaller(installerPath) {
+function runInstaller(installerPath: string) {
     try {
         logInfo('准备运行安装程序:', installerPath);
         if (!fs.existsSync(installerPath)) throw new Error('安装程序文件不存在');
         const isWindows = process.platform === 'win32';
 
         if (!isWindows) {
-            const { shell } = require('electron');
+            const shell = electronShell;
             const openPromise = (process.platform === 'linux' || process.platform === 'darwin')
                 ? shell.openPath(installerPath)
                 : shell.openExternal(installerPath);
@@ -7951,7 +8007,7 @@ function runInstaller(installerPath) {
         allowQuitForPendingUpdateInstall = true;
         armInstallerLaunchOnQuit(installerPath);
 
-        if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow && !mainWindow?.isDestroyed()) {
             armAllowMainWindowClose(SAVE_ALL_TIMEOUT + 10000);
             requestSaveAllAndClose('更新安装');
         } else {
@@ -7963,14 +8019,14 @@ function runInstaller(installerPath) {
         }, SAVE_ALL_TIMEOUT + 8000);
     } catch (error) {
         logError('运行安装程序失败:', error);
-        let errorDetail = `错误信息: ${error.message}\n\n安装程序位置: ${installerPath}\n\n您可以手动运行安装程序来完成更新。`;
-        dialog.showMessageBox(mainWindow, {
+        let errorDetail = `错误信息: ${(error as Error).message}\n\n安装程序位置: ${installerPath}\n\n您可以手动运行安装程序来完成更新。`;
+        dialog.showMessageBox(mainWindow as BrowserWindow, {
             type: 'error',
             title: '无法启动安装程序',
             message: '自动启动安装程序失败',
             detail: errorDetail,
             buttons: ['打开安装程序所在文件夹', '确定']
-        }).then(res => { if (res.response === 0) shell.showItemInFolder(installerPath); });
+        }).then(res => { if (res.response === 0) electronShell.showItemInFolder(installerPath); });
     }
 }
 
@@ -7994,7 +8050,7 @@ function restoreSettingsBackupLinux() {
             logInfo('[启动] 已从临时备份恢复 settings.json');
         }
         try { fs.unlinkSync(backupFile); } catch (_) { }
-    } catch (e) { logWarn('[启动] 恢复 Linux 设置备份失败(可忽略):', e.message); }
+    } catch (e: unknown) { logWarn('[启动] 恢复 Linux 设置备份失败(可忽略):', (e as Error).message); }
 }
 
 function ensureUserIconForLinux() {
@@ -8010,7 +8066,7 @@ function ensureUserIconForLinux() {
                 logInfo('[启动] 已复制图标到用户目录 (Linux)');
             }
         }
-    } catch (e) { logWarn('[启动] 复制 Linux 图标失败(可忽略):', e.message); }
+    } catch (e: unknown) { logWarn('[启动] 复制 Linux 图标失败(可忽略):', (e as Error).message); }
 }
 
 function checkPendingUpdate() {
@@ -8018,7 +8074,7 @@ function checkPendingUpdate() {
         const pendingUpdate = settings.pendingUpdate;
         if (!isValidPendingUpdate(pendingUpdate)) {
             logWarn('[更新] 已丢弃非法待安装更新记录:', pendingUpdate?.installerPath || pendingUpdate);
-            delete settings.pendingUpdate;
+            delete (settings as { pendingUpdate?: Record<string, unknown> | null }).pendingUpdate;
             saveSettings();
             return;
         }
@@ -8027,9 +8083,9 @@ function checkPendingUpdate() {
         const pendingIsPreRelease = /-[0-9A-Za-z]/.test(String(pendingUpdate.version || '').trim());
         if (pendingIsPreRelease && settings.receiveBetaUpdates !== true) {
             logWarn('[更新] 正式通道丢弃预发布安装包:', pendingUpdate.version);
-            const stalePreviewInstaller = pendingUpdate.installerPath;
-            delete settings.pendingUpdate;
-            delete settings.postInstallNotice;
+            const stalePreviewInstaller = (pendingUpdate.installerPath as string) || '';
+            delete (settings as { pendingUpdate?: Record<string, unknown> | null }).pendingUpdate;
+            delete (settings as { postInstallNotice?: Record<string, unknown> | null }).postInstallNotice;
             saveSettings();
             try {
                 if (stalePreviewInstaller && fs.existsSync(stalePreviewInstaller)) {
@@ -8037,7 +8093,7 @@ function checkPendingUpdate() {
                     logInfo('[更新] 已删除预发布安装包:', stalePreviewInstaller);
                 }
             } catch (err) {
-                logWarn('[更新] 删除预发布安装包失败:', err?.message || err);
+                logWarn('[更新] 删除预发布安装包失败:', (err as { message?: string } | null | undefined)?.message || err);
             }
             broadcastUpdateDownloadState();
             return;
@@ -8050,9 +8106,9 @@ function checkPendingUpdate() {
                 pendingVersion: pendingUpdate.version,
                 appVersion: APP_VERSION
             });
-            const staleInstaller = pendingUpdate.installerPath;
-            delete settings.pendingUpdate;
-            delete settings.postInstallNotice;
+            const staleInstaller = typeof pendingUpdate.installerPath === 'string' ? pendingUpdate.installerPath : '';
+            delete (settings as { pendingUpdate?: Record<string, unknown> | null }).pendingUpdate;
+            delete (settings as { postInstallNotice?: Record<string, unknown> | null }).postInstallNotice;
             saveSettings();
             try {
                 if (staleInstaller && fs.existsSync(staleInstaller)) {
@@ -8060,7 +8116,7 @@ function checkPendingUpdate() {
                     logInfo('[更新] 已删除过期的安装包:', staleInstaller);
                 }
             } catch (err) {
-                logWarn('[更新] 删除过期安装包失败:', err?.message || err);
+                logWarn('[更新] 删除过期安装包失败:', (err as { message?: string } | null | undefined)?.message || err);
             }
             broadcastUpdateDownloadState();
             return;
@@ -8074,7 +8130,7 @@ function checkPendingUpdate() {
             saveSettings();
         }
 
-        if (fs.existsSync(pendingUpdate.installerPath)) {
+        if (typeof pendingUpdate.installerPath === 'string' && fs.existsSync(pendingUpdate.installerPath)) {
             if (process.platform === 'win32') {
                 armPendingUpdateSilentInstallOnQuit('启动恢复待安装更新');
                 notifyUser('更新已准备就绪', `版本 ${pendingUpdate.version || ''} 将在退出 OICPP 时自动安装。`, 'info');
@@ -8085,7 +8141,7 @@ function checkPendingUpdate() {
             }
         } else {
 
-            delete settings.pendingUpdate;
+            delete (settings as { pendingUpdate?: Record<string, unknown> | null }).pendingUpdate;
             saveSettings();
             broadcastUpdateDownloadState();
         }
@@ -8093,7 +8149,7 @@ function checkPendingUpdate() {
 }
 
 const UPDATE_CHECK_INTERVAL_MS = 3 * 60 * 60 * 1000;
-let updateCheckTimerId = null;
+let updateCheckTimerId: NodeJS.Timeout | null = null;
 
 function getLastUpdateCheckTimestamp() {
     const value = settings.lastUpdateCheck;
@@ -8116,7 +8172,7 @@ function scheduleNextUpdateCheck(delayMs = UPDATE_CHECK_INTERVAL_MS) {
     }, delayMs);
 }
 
-async function checkDailyUpdate() {
+async function checkDailyUpdate(): Promise<void> {
     if (hasPendingUpdateToInstall()) {
         logInfo('已有待安装更新，停止自动检查更新直到安装完成');
         return;
@@ -8130,7 +8186,7 @@ async function checkDailyUpdate() {
     logInfo('启动时检查更新...');
     logInfo('上次检查时间:', lastCheckTimestamp > 0 ? new Date(lastCheckTimestamp).toISOString() : '从未检查');
 
-    return new Promise(resolve => {
+    return new Promise<void>(resolve => {
         setTimeout(async () => {
             try {
                 if (lastCheckTimestamp > 0 && elapsed < UPDATE_CHECK_INTERVAL_MS) {
@@ -8169,15 +8225,15 @@ function loadSettings() {
             let needsSaveAfterMigration = false;
 
             for (const key of validKeys) {
-                if (savedSettings[key] !== undefined) {
-                    settings[key] = savedSettings[key];
+                if ((savedSettings as Record<string, unknown>)[key] !== undefined) {
+                    (settings as Record<string, unknown>)[key] = (savedSettings as Record<string, unknown>)[key];
                 }
             }
             normalizeSettingsRuntimeShape(settings);
 
             if (settings.pendingUpdate && !isValidPendingUpdate(settings.pendingUpdate)) {
                 logWarn('[设置] 丢弃非法的 pendingUpdate 记录:', settings.pendingUpdate?.installerPath || settings.pendingUpdate);
-                delete settings.pendingUpdate;
+                delete (settings as { pendingUpdate?: Record<string, unknown> | null }).pendingUpdate;
                 needsSaveAfterMigration = true;
             }
 
@@ -8227,8 +8283,8 @@ function loadSettings() {
                     logInfo('[设置] 非 Windows 平台进一步回退使用 /usr/bin/clang++');
                 }
                 if (settings.compilerPath) saveSettings();
-            } catch (e) {
-                logWarn('[设置] 检测系统编译器失败:', e.message);
+            } catch (e: unknown) {
+                logWarn('[设置] 检测系统编译器失败:', (e as Error).message);
             }
         }
 
@@ -8239,9 +8295,9 @@ function loadSettings() {
                 ? normalizeCompilerArgsForPlatform(settings.compilerArgs, 'darwin')
                 : settings.compilerArgs;
             const normalizedCompileAndRunShortcut = 'Ctrl+F11';
-            const existingKeybindings = settings.keybindings && typeof settings.keybindings === 'object'
+            const existingKeybindings = (settings.keybindings && typeof settings.keybindings === 'object'
                 ? settings.keybindings
-                : {};
+                : {}) as Record<string, string>;
             const existingCompileAndRun = typeof existingKeybindings.compileAndRun === 'string'
                 ? existingKeybindings.compileAndRun.trim()
                 : '';
@@ -8252,7 +8308,7 @@ function loadSettings() {
                 settings.keybindings = {
                     ...existingKeybindings,
                     compileAndRun: normalizedCompileAndRunShortcut
-                };
+                } as typeof settings.keybindings;
             }
 
             if (settings.runMode !== normalizedRunMode || settings.compilerArgs !== normalizedCompilerArgs || shouldMigrateCompileAndRun) {
@@ -8272,7 +8328,7 @@ function loadSettings() {
     }
 }
 
-function mergeSettings(defaultSettings, userSettings) {
+function mergeSettings(defaultSettings: Record<string, unknown>, userSettings: Record<string, unknown>) {
     const result = JSON.parse(JSON.stringify(defaultSettings));
     const validKeys = ['compilerPath', 'debuggerPath', 'pythonInterpreterPath', 'compilerArgs', 'runMode', 'testlibPath', 'font', 'fontSize', 'terminalFontSize', 'terminalStartupCommand', 'syntaxCheckEnabled', 'lineHeight', 'theme', 'syntaxColorsByTheme', 'syntaxFontStyles', 'unifiedPreprocessorColor', 'syntaxColors', 'tabSize', 'formatterIndentStyle', 'clangFormatStyle', 'clangFormatRaw', 'fontLigaturesEnabled', 'enableAutoCompletion', 'foldingEnabled', 'stickyScrollEnabled', 'autoSave', 'autoSaveInterval', 'language', 'autoBackupSettings', 'receiveBetaUpdates', 'markdownMode', 'cppTemplate', 'codeSnippets', 'windowOpacity', 'glassEffectEnabled', 'backgroundImage', 'keybindings', 'autoOpenLastWorkspace', 'account', 'runAllSamples'];
 
@@ -8298,7 +8354,7 @@ function saveSettings() {
     }
 }
 
-function updateSettings(settingsType, newSettings) {
+function updateSettings(settingsType: string | null, newSettings: Record<string, unknown>) {
     const previousSettings = settings;
     try {
 
@@ -8319,7 +8375,7 @@ function updateSettings(settingsType, newSettings) {
                     normalizedValue = normalizeCompilerArgsForPlatform(newSettings[key]);
                 }
                 logInfo(`更新设置键: ${key} = ${normalizedValue}`);
-                settings[key] = normalizedValue;
+                (settings as Record<string, unknown>)[key] = normalizedValue;
             } else {
                 logInfo(`忽略无效键: ${key}`);
             }
@@ -8338,7 +8394,7 @@ function updateSettings(settingsType, newSettings) {
         }
 
         if (mainWindow) {
-            mainWindow.webContents.send('settings-changed', null, getPublicSettingsSnapshot());
+            mainWindow?.webContents.send('settings-changed', null, getPublicSettingsSnapshot());
         }
 
         if (newSettings.theme) {
@@ -8375,7 +8431,7 @@ function updateSettings(settingsType, newSettings) {
         return { success: true };
     } catch (error) {
         logError('更新设置失败:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: (error as Error).message };
     }
 }
 
@@ -8396,7 +8452,7 @@ function resetSettings(settingsType = null) {
 
         for (const key of resettableKeys) {
             if (Object.prototype.hasOwnProperty.call(defaultSettings, key)) {
-                settings[key] = JSON.parse(JSON.stringify(defaultSettings[key]));
+                (settings as Record<string, unknown>)[key] = JSON.parse(JSON.stringify((defaultSettings as Record<string, unknown>)[key]));
             }
         }
 
@@ -8406,18 +8462,18 @@ function resetSettings(settingsType = null) {
 
         if (mainWindow) {
 
-            mainWindow.webContents.send('settings-reset', getPublicSettingsSnapshot());
+            mainWindow?.webContents.send('settings-reset', getPublicSettingsSnapshot());
         }
 
         logInfo('所有设置已重置为默认值');
         return { success: true, settings: getPublicSettingsSnapshot() };
     } catch (error) {
         logError('重置设置失败:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: (error as Error).message };
     }
 }
 
-function exportSettings(filePath) {
+function exportSettings(filePath: string) {
     try {
         const exportData = {
             version: APP_VERSION,
@@ -8430,11 +8486,11 @@ function exportSettings(filePath) {
         return { success: true };
     } catch (error) {
         logError('导出设置失败:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: (error as Error).message };
     }
 }
 
-function importSettings(filePath) {
+function importSettings(filePath: string) {
     try {
         if (!fs.existsSync(filePath)) {
             throw new Error('设置文件不存在');
@@ -8450,10 +8506,10 @@ function importSettings(filePath) {
         const defaultSettings = getDefaultSettings();
 
         for (const key of validKeys) {
-            if (importData.settings[key] !== undefined) {
-                settings[key] = importData.settings[key];
+            if ((importData.settings as Record<string, unknown>)[key] !== undefined) {
+                (settings as Record<string, unknown>)[key] = (importData.settings as Record<string, unknown>)[key];
             } else {
-                settings[key] = defaultSettings[key];
+                (settings as Record<string, unknown>)[key] = (defaultSettings as Record<string, unknown>)[key];
             }
         }
 
@@ -8462,14 +8518,14 @@ function importSettings(filePath) {
         saveSettings();
 
         if (mainWindow) {
-            mainWindow.webContents.send('settings-imported', getPublicSettingsSnapshot());
+            mainWindow?.webContents.send('settings-imported', getPublicSettingsSnapshot());
         }
 
         logInfo('设置已导入自:', filePath);
         return { success: true, settings: getPublicSettingsSnapshot() };
     } catch (error) {
         logError('导入设置失败:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: (error as Error).message };
     }
 }
 
@@ -8489,7 +8545,7 @@ function getCompilerSystemPathCached() {
     }
 
     try {
-        const { execSync } = require('child_process');
+
         const systemPathCmd = 'reg query "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment" /v PATH';
         const userPathCmd = 'reg query "HKEY_CURRENT_USER\\Environment" /v PATH';
 
@@ -8531,19 +8587,19 @@ function getCompilerSystemPathCached() {
     }
 }
 
-async function compileFile(options) {
-    const { spawn } = require('child_process');
-    const path = require('path');
-
-    const { inputFile, outputFile, compilerPath, compilerArgs, workingDirectory } = options;
+async function compileFile(options: Record<string, unknown>) {
 
 
-    function parseArgsPreservingQuotes(argString) {
+
+    const { inputFile, outputFile, compilerPath, compilerArgs, workingDirectory } = options as { inputFile: string; outputFile: string; compilerPath: string; compilerArgs: string; workingDirectory: string; [key: string]: unknown };
+
+
+    function parseArgsPreservingQuotes(argString: string): string[] {
         if (!argString || typeof argString !== 'string') return [];
-        const args = [];
+        const args: string[] = [];
         let current = '';
         let inQuotes = false;
-        let quoteChar = null; // ' or "
+        let quoteChar: string | null = null; // ' or "
         for (let i = 0; i < argString.length; i++) {
             const ch = argString[i];
             if ((ch === '"' || ch === "'") && (!inQuotes || ch === quoteChar)) {
@@ -8569,14 +8625,14 @@ async function compileFile(options) {
         return args;
     }
 
-    function decodeBufferAuto(buffer) {
+    function decodeBufferAuto(buffer: Buffer | null | undefined) {
         if (!buffer || buffer.length === 0) return '';
         try {
             const encoding = detectEncoding(buffer);
             if (encoding === 'utf8') return buffer.toString('utf8');
         } catch (_) { }
         try {
-            const iconv = require('iconv-lite');
+            const iconv = require('iconv-lite') as { encode: (s: string, encoding: string) => Buffer; decode: (buffer: Buffer, encoding: string) => string };
             return iconv.decode(buffer, 'gbk');
         } catch (_) {
             return buffer.toString('utf8');
@@ -8599,7 +8655,7 @@ async function compileFile(options) {
             try {
                 await ensureConsolePauserExecutable(compilerPath);
             } catch (ensureErr) {
-                logWarn('[ConsolePauser] 自动构建失败，将继续编译当前代码:', ensureErr?.message || ensureErr);
+                logWarn('[ConsolePauser] 自动构建失败，将继续编译当前代码:', (ensureErr as { message?: string } | null | undefined)?.message || ensureErr);
             }
         }
     } catch (_) { }
@@ -8639,7 +8695,7 @@ async function compileFile(options) {
             return;
         }
 
-        let userArgsStr = compilerArgs || '';
+        let userArgsStr = String(compilerArgs || '');
         try {
             if (process.platform !== 'win32' && /(^|\s)-static(\s|$)/.test(userArgsStr)) {
                 userArgsStr = userArgsStr.replace(/(^|\s)-static(\s|$)/g, ' ').replace(/\s{2,}/g, ' ').trim();
@@ -8649,7 +8705,7 @@ async function compileFile(options) {
         const parsedUserArgs = parseArgsPreservingQuotes(userArgsStr).filter(a => a && a.trim());
     const compileCacheVersion = 2;
     const cacheMetadataPath = outputFile ? `${path.resolve(outputFile)}.oicpp-cache` : '';
-    let compileCacheRecord = null;
+    let compileCacheRecord: { inputMtimeMs: number; signature: string } | null = null;
 
     const createCompileCacheRecord = () => {
         if (!inputFile || !outputFile || !compilerPath) return null;
@@ -8702,7 +8758,7 @@ async function compileFile(options) {
             }
         }
     } catch (cacheError) {
-        logWarn('[编译缓存] 签名检查失败，将正常编译:', cacheError?.message || cacheError);
+        logWarn('[编译缓存] 签名检查失败，将正常编译:', (cacheError as { message?: string } | null | undefined)?.message || cacheError);
     }
 
 
@@ -8722,7 +8778,7 @@ async function compileFile(options) {
         // Only fall back to an ASCII-safe temp copy when the current Windows ANSI code page cannot
         // represent the source path.
         let actualInputFile = inputFile;
-        let tempInputFile = null;
+        let tempInputFile: string | null = null;
         if (shouldUseAsciiTempCompileFile(inputFile)) {
             const hash = crypto.createHash('md5').update(inputFile).digest('hex').substring(0, 8);
             const ext = path.extname(inputFile);
@@ -8732,7 +8788,7 @@ async function compileFile(options) {
                 actualInputFile = tempInputFile;
                 logInfo('[编译] 路径无法被当前 ANSI 代码页表示，已创建临时文件:', tempInputFile);
             } catch (copyErr) {
-                logWarn('[编译] 无法创建临时文件，使用原始路径（可能编译失败）:', copyErr.message);
+                logWarn('[编译] 无法创建临时文件，使用原始路径（可能编译失败）:', (copyErr as Error).message);
                 tempInputFile = null;
                 actualInputFile = inputFile;
             }
@@ -8764,7 +8820,7 @@ async function compileFile(options) {
 
         const envPath = [...mingwBinPaths, systemPath].join(path.delimiter);
 
-        let includePaths = [];
+        let includePaths: string[] = [];
 
         if (settings.testlibPath && fs.existsSync(settings.testlibPath)) {
             const testlibDir = path.dirname(settings.testlibPath);
@@ -8773,8 +8829,8 @@ async function compileFile(options) {
             }
         }
 
-        const ensureExistingDirs = (paths = []) => {
-            const existing = [];
+        const ensureExistingDirs = (paths: string[] = []): string[] => {
+            const existing: string[] = [];
             for (const pth of paths) {
                 if (!pth) continue;
                 try {
@@ -8786,10 +8842,10 @@ async function compileFile(options) {
             return existing;
         };
 
-        const mergeEnvPathValue = (extras = [], existingRaw = '') => {
-            const result = [];
-            const seen = new Set();
-            const push = (raw) => {
+        const mergeEnvPathValue = (extras: string[] = [], existingRaw = '') => {
+            const result: string[] = [];
+            const seen = new Set<string>();
+            const push = (raw: string) => {
                 if (!raw) return;
                 const trimmed = raw.trim();
                 if (!trimmed) return;
@@ -8820,7 +8876,7 @@ async function compileFile(options) {
             ...process.env,
             PATH: envPath,
             MINGW_PREFIX: compilerRoot
-        };
+        } as NodeJS.ProcessEnv;
 
         if (includeEnvValue) {
             compilerEnv.C_INCLUDE_PATH = includeEnvValue;
@@ -8855,8 +8911,8 @@ async function compileFile(options) {
             killProcessTree(compiler, 'SIGKILL');
         }, 120000);
 
-        const stdoutChunks = [];
-        const stderrChunks = [];
+        const stdoutChunks: Buffer[] = [];
+        const stderrChunks: Buffer[] = [];
 
         compiler.stdout.on('data', (data) => {
             stdoutChunks.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
@@ -8888,9 +8944,9 @@ async function compileFile(options) {
                 exitCode: code,
                 stdout: stdout,
                 stderr: stderr,
-                warnings: [],
-                errors: [],
-                diagnostics: []
+                warnings: [] as string[],
+                errors: [] as string[],
+                diagnostics: [] as { file: string; line: number; column: number; severity: string; message: string; raw: string }[]
             };
 
             if (timedOut) {
@@ -8909,7 +8965,7 @@ async function compileFile(options) {
             if (stderr) {
                 const lines = stderr.split(/\r?\n/).filter(line => line.trim());
 
-                const parseDiagnostic = (line) => {
+                const parseDiagnostic = (line: string) => {
                     const m = line.match(/^(.+?):(\d+):(?:(\d+):)?\s*(fatal error|error|warning|note):\s*(.+)$/i);
                     if (m) {
                         const [, file, lineNum, colNum, sevRaw, msg] = m;
@@ -8970,7 +9026,7 @@ async function compileFile(options) {
                                     changed = true;
                                 }
                             } catch (chmodErr) {
-                                logWarn('[编译后] chmod 尝试失败:', chmodErr.message);
+                                logWarn('[编译后] chmod 尝试失败:', (chmodErr as Error).message);
                             }
                         } else {
                             logInfo('[编译后] 编译失败，跳过自动 chmod');
@@ -8981,7 +9037,7 @@ async function compileFile(options) {
                         logWarn('[编译后] 输出文件不存在，无法设置权限');
                     }
                 } catch (permErr) {
-                    logWarn('[编译后] 权限处理异常:', permErr.message);
+                    logWarn('[编译后] 权限处理异常:', (permErr as Error).message);
                 }
             }
 
@@ -8994,7 +9050,7 @@ async function compileFile(options) {
                         logWarn('[编译缓存] 编译期间源文件或编译环境发生变化，跳过写入签名');
                     }
                 } catch (cacheError) {
-                    logWarn('[编译缓存] 写入签名失败:', cacheError?.message || cacheError);
+                    logWarn('[编译缓存] 写入签名失败:', (cacheError as { message?: string } | null | undefined)?.message || cacheError);
                 }
             }
 
@@ -9013,7 +9069,7 @@ async function compileFile(options) {
             logError('系统错误号:', error.errno);
             logError('系统调用:', error.syscall);
 
-            let errorMessage = `编译器启动失败: ${error.message}`;
+            let errorMessage = `编译器启动失败: ${(error as Error).message}`;
             if (error.code === 'ENOENT') {
                 errorMessage += ' (编译器文件不存在或路径错误)';
             } else if (error.code === 'EACCES') {
@@ -9027,22 +9083,22 @@ async function compileFile(options) {
     });
 }
 
-async function runExecutable(options) {
-    const { spawn } = require('child_process');
-    const path = require('path');
+async function runExecutable(options: Record<string, unknown>) {
 
-    const { executablePath, workingDirectory } = options;
+
+
+    const { executablePath, workingDirectory } = options as { executablePath: string; workingDirectory: string; [key: string]: unknown };
     assertExecutableAllowed(executablePath);
     const normalizedRunMode = normalizeRunModeForPlatform(settings?.runMode, process.platform);
 
-    function decodeBufferAuto(buffer) {
+    function decodeBufferAuto(buffer: Buffer | null | undefined) {
         if (!buffer || buffer.length === 0) return '';
         try {
             const encoding = detectEncoding(buffer);
             if (encoding === 'utf8') return buffer.toString('utf8');
         } catch (_) { }
         try {
-            const iconv = require('iconv-lite');
+            const iconv = require('iconv-lite') as { encode: (s: string, encoding: string) => Buffer; decode: (buffer: Buffer, encoding: string) => string };
             return iconv.decode(buffer, 'gbk');
         } catch (_) {
             return buffer.toString('utf8');
@@ -9051,7 +9107,7 @@ async function runExecutable(options) {
 
     try {
         if (process.platform === 'win32') {
-            const abs = require('path').resolve(executablePath);
+            const abs = path.resolve(executablePath);
             await killByExePathWindows(abs);
             await killConsolePauserForTargetWindows(abs);
         }
@@ -9061,7 +9117,7 @@ async function runExecutable(options) {
         logInfo('运行可执行文件:', executablePath);
         logInfo('工作目录:', workingDirectory);
 
-        if (!require('fs').existsSync(executablePath)) {
+        if (!fs.existsSync(executablePath)) {
             reject(new Error(`可执行文件不存在: ${executablePath}`));
             return;
         }
@@ -9096,15 +9152,15 @@ async function runExecutable(options) {
                         const after = fs.statSync(executablePath).mode & 0o777;
                         logInfo('[运行前] 已补授执行权限 ->', after.toString(8));
                     } catch (chmodErr) {
-                        logWarn('[运行前] 自动 chmod 失败:', chmodErr.message);
+                        logWarn('[运行前] 自动 chmod 失败:', (chmodErr as Error).message);
                     }
                 }
             } catch (preErr) {
-                logWarn('[运行前] 权限诊断失败:', preErr.message);
+                logWarn('[运行前] 权限诊断失败:', (preErr as Error).message);
             }
         }
 
-        let command, args, spawnOptions;
+        let command, args, spawnOptions: import('child_process').SpawnOptions;
         if (process.platform === 'win32') {
             const consolePauserPath = findConsolePauser();
 
@@ -9124,7 +9180,7 @@ async function runExecutable(options) {
 
             let runEnv = { ...process.env };
             const compilerPath = settings && settings.compilerPath;
-            if (compilerPath && require('fs').existsSync(compilerPath)) {
+            if (compilerPath && fs.existsSync(compilerPath)) {
                 const compilerDir = path.dirname(compilerPath);
                 const compilerRoot = path.dirname(compilerDir);
 
@@ -9133,7 +9189,7 @@ async function runExecutable(options) {
                     path.join(compilerRoot, 'bin'),
                     path.join(compilerRoot, 'mingw64', 'bin'),
                     path.join(compilerRoot, 'mingw32', 'bin')
-                ].filter(p => require('fs').existsSync(p));
+                ].filter(p => fs.existsSync(p));
 
                 if (mingwBinPaths.length > 0) {
                     runEnv.PATH = [...mingwBinPaths, process.env.PATH].join(path.delimiter);
@@ -9148,9 +9204,9 @@ async function runExecutable(options) {
                 env: runEnv
             };
         } else {
-            const which = (bin) => {
+            const which = (bin: string) => {
                 try {
-                    const { execSync } = require('child_process');
+
                     execSync(`command -v ${bin}`, { stdio: 'pipe' });
                     return true;
                 } catch (_) { return false; }
@@ -9170,7 +9226,7 @@ async function runExecutable(options) {
             command = picked;
             const absExe = path.resolve(executablePath);
             const cwd = workingDirectory ? path.resolve(workingDirectory) : path.dirname(absExe);
-            const quoteForBash = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`;
+            const quoteForBash = (value: unknown): string => `'${String(value).replace(/'/g, `'\\''`)}'`;
             const bashCmd = [
                 `cd ${quoteForBash(cwd)}`,
                 `${quoteForBash(absExe)}`,
@@ -9204,7 +9260,7 @@ async function runExecutable(options) {
             child.unref(); // 允许父进程退出而不等待子进程
             child.on('error', (error) => {
                 try {
-                    let diag = { message: error.message, code: error.code, errno: error.errno, syscall: error.syscall };
+                    let diag: Record<string, unknown> = { message: (error as Error).message, code: error.code, errno: error.errno, syscall: error.syscall };
                     try {
                         if (fs.existsSync(executablePath)) {
                             const st = fs.statSync(executablePath);
@@ -9219,7 +9275,7 @@ async function runExecutable(options) {
                     diag.cwd = spawnOptions?.cwd;
                     logError('[运行][spawn-error]', diag);
                 } catch (_) { }
-                reject(new Error(`启动程序失败: ${error.message}`));
+                reject(new Error(`启动程序失败: ${(error as Error).message}`));
             });
 
             child.on('spawn', () => {
@@ -9235,16 +9291,16 @@ async function runExecutable(options) {
             }, 1000);
 
         } catch (error) {
-            logInfo('创建子进程失败:', error.message);
-            reject(new Error(`创建子进程失败: ${error.message}`));
+            logInfo('创建子进程失败:', (error as Error).message);
+            reject(new Error(`创建子进程失败: ${(error as Error).message}`));
         }
     });
 }
 
-function compareVersions(currentVersion, latestVersion, allowBetaUpdates = false) {
+function compareVersions(currentVersion: unknown, latestVersion: unknown, allowBetaUpdates = false) {
     if (!latestVersion || !currentVersion) return false;
 
-    const semverRank = (id) => {
+    const semverRank = (id: unknown): number => {
         if (id == null) return 0;
         const s = String(id).toLowerCase();
         if (s === 'alpha' || s === 'a') return 1;
@@ -9253,7 +9309,7 @@ function compareVersions(currentVersion, latestVersion, allowBetaUpdates = false
         return 10; // 其他未知标识放在后面，按字典序再比较
     };
 
-    const tokenizePre = (pre) => {
+    const tokenizePre = (pre: string): Array<string | number> => {
         if (!pre) return [];
         const parts = pre.split('.').flatMap(p => {
             const tokens = p.match(/[a-zA-Z]+|\d+/g);
@@ -9262,7 +9318,7 @@ function compareVersions(currentVersion, latestVersion, allowBetaUpdates = false
         return parts.map(tok => (/^\d+$/.test(tok) ? Number(tok) : String(tok)));
     };
 
-    const parse = (v) => {
+    const parse = (v: unknown) => {
         const vs = String(v).trim().replace(/^v/i, '');
         const [preBuildSplit] = vs.split('+', 1);
         const coreAndPre = preBuildSplit || vs;
@@ -9278,7 +9334,7 @@ function compareVersions(currentVersion, latestVersion, allowBetaUpdates = false
         return false;
     }
 
-    const cmpId = (a, b) => {
+    const cmpId = (a: string | number, b: string | number) => {
         const aNum = typeof a === 'number';
         const bNum = typeof b === 'number';
         if (aNum && bNum) return a === b ? 0 : (a < b ? -1 : 1);
@@ -9293,7 +9349,7 @@ function compareVersions(currentVersion, latestVersion, allowBetaUpdates = false
         return as < bs ? -1 : 1;
     };
 
-    const cmp = (a, b) => {
+    const cmp = (a: unknown, b: unknown) => {
         const A = parse(a);
         const B = parse(b);
         for (let i = 0; i < 3; i++) {
@@ -9362,7 +9418,7 @@ app.on('before-quit', () => {
         fs.rmSync(tempDir, { recursive: true, force: true });
         logInfo('[退出] 已清理临时目录及编译产物:', tempDir);
     } catch (error) {
-        logWarn('[退出] 清理临时目录失败:', error?.message || error);
+        logWarn('[退出] 清理临时目录失败:', (error as { message?: string } | null | undefined)?.message || error);
     }
 });
 
@@ -9418,11 +9474,11 @@ function handleCommandLineArgs(argv = process.argv) {
             processExternalOpenQueue();
         }
     } catch (error) {
-        logWarn('处理启动参数失败:', error?.message || error);
+        logWarn('处理启动参数失败:', (error as { message?: string } | null | undefined)?.message || error);
     }
 }
 
-function isSupportedExternalFile(filePath) {
+function isSupportedExternalFile(filePath: unknown) {
     if (!filePath || typeof filePath !== 'string') {
         return false;
     }
@@ -9434,8 +9490,8 @@ function isSupportedExternalFile(filePath) {
     }
 }
 
-function extractSupportedFilesFromArgs(args = [], options = {}) {
-    const results = [];
+function extractSupportedFilesFromArgs(args: string[] = [], options: { [key: string]: unknown } = {}) {
+    const results: string[] = [];
     if (!Array.isArray(args)) {
         return results;
     }
@@ -9447,9 +9503,9 @@ function extractSupportedFilesFromArgs(args = [], options = {}) {
         return process.cwd();
     })();
 
-    const normalizeArgPath = (p) => {
+    const normalizeArgPath = (p: unknown): string => {
         try {
-            return path.resolve(p).replace(/\\/g, '/').toLowerCase();
+            return path.resolve(p as string).replace(/\\/g, '/').toLowerCase();
         } catch (_) {
             return String(p || '').replace(/\\/g, '/').toLowerCase();
         }
@@ -9522,8 +9578,8 @@ function extractSupportedFilesFromArgs(args = [], options = {}) {
     return results;
 }
 
-function extractOpenTargetsFromArgs(args = [], options = {}) {
-    const targets = { files: [], folders: [] };
+function extractOpenTargetsFromArgs(args: string[] = [], options: { [key: string]: unknown } = {}) {
+    const targets: { files: string[]; folders: string[] } = { files: [], folders: [] };
     if (!Array.isArray(args)) {
         return targets;
     }
@@ -9535,9 +9591,9 @@ function extractOpenTargetsFromArgs(args = [], options = {}) {
         return process.cwd();
     })();
 
-    const normalizeArgPath = (p) => {
+    const normalizeArgPath = (p: unknown): string => {
         try {
-            return path.resolve(p).replace(/\\/g, '/').toLowerCase();
+            return path.resolve(p as string).replace(/\\/g, '/').toLowerCase();
         } catch (_) {
             return String(p || '').replace(/\\/g, '/').toLowerCase();
         }
@@ -9598,7 +9654,7 @@ function extractOpenTargetsFromArgs(args = [], options = {}) {
             continue;
         }
 
-        let stat = null;
+        let stat: fs.Stats | null = null;
         try {
             stat = fs.statSync(resolved);
         } catch (_) {
@@ -9623,7 +9679,7 @@ function extractOpenTargetsFromArgs(args = [], options = {}) {
     return targets;
 }
 
-function queueExternalFileOpen(filePath) {
+function queueExternalFileOpen(filePath: string) {
     try {
         if (!filePath) {
             return false;
@@ -9653,12 +9709,12 @@ function queueExternalFileOpen(filePath) {
         processExternalOpenQueue();
         return true;
     } catch (error) {
-        logWarn('队列外部文件失败:', error?.message || error);
+        logWarn('队列外部文件失败:', (error as { message?: string } | null | undefined)?.message || error);
         return false;
     }
 }
 
-function queueExternalFolderOpen(folderPath) {
+function queueExternalFolderOpen(folderPath: string) {
     try {
         if (!folderPath) {
             return false;
@@ -9670,7 +9726,7 @@ function queueExternalFolderOpen(folderPath) {
             return false;
         }
 
-        let stat = null;
+        let stat: fs.Stats | null = null;
         try {
             stat = fs.statSync(normalizedPath);
         } catch (_) {
@@ -9694,7 +9750,7 @@ function queueExternalFolderOpen(folderPath) {
         processExternalOpenQueue();
         return true;
     } catch (error) {
-        logWarn('队列外部文件夹失败:', error?.message || error);
+        logWarn('队列外部文件夹失败:', (error as { message?: string } | null | undefined)?.message || error);
         return false;
     }
 }
@@ -9703,7 +9759,7 @@ async function processExternalOpenQueue() {
     if (processingExternalOpenQueue) {
         return;
     }
-    if (!rendererReadyForExternalOpens || !mainWindow || mainWindow.isDestroyed()) {
+    if (!rendererReadyForExternalOpens || !mainWindow || mainWindow?.isDestroyed()) {
         return;
     }
 
@@ -9711,18 +9767,18 @@ async function processExternalOpenQueue() {
     try {
         while (pendingExternalFolderQueue.length > 0) {
             const nextFolder = pendingExternalFolderQueue.shift();
-            await openFolderFromExternalQueue(nextFolder);
+            await openFolderFromExternalQueue(nextFolder as string);
         }
         while (pendingExternalOpenQueue.length > 0) {
             const nextFile = pendingExternalOpenQueue.shift();
-            await openFileFromExternalQueue(nextFile);
+            await openFileFromExternalQueue(nextFile as string);
         }
     } finally {
         processingExternalOpenQueue = false;
     }
 }
 
-async function openFileFromExternalQueue(filePath) {
+async function openFileFromExternalQueue(filePath: string) {
     if (!filePath) {
         return;
     }
@@ -9737,7 +9793,7 @@ async function openFileFromExternalQueue(filePath) {
             if (mainWindow.isMinimized()) {
                 mainWindow.restore();
             }
-            mainWindow.focus();
+            mainWindow?.focus();
         }
 
         const folderPath = path.dirname(filePath);
@@ -9749,8 +9805,8 @@ async function openFileFromExternalQueue(filePath) {
             settings.lastOpen = folderPath;
             updateRecentFiles(folderPath);
             saveSettings();
-            if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('folder-opened', folderPath);
+            if (mainWindow && !mainWindow?.isDestroyed()) {
+                mainWindow?.webContents.send('folder-opened', folderPath);
             }
             currentExternalWorkspacePath = folderPath;
             await delay(250);
@@ -9762,8 +9818,8 @@ async function openFileFromExternalQueue(filePath) {
         }
 
         const content = await readFileContent(filePath);
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('file-opened-from-args', {
+        if (mainWindow && !mainWindow?.isDestroyed()) {
+            mainWindow?.webContents.send('file-opened-from-args', {
                 path: filePath,
                 fileName: path.basename(filePath),
                 content
@@ -9771,15 +9827,15 @@ async function openFileFromExternalQueue(filePath) {
         }
     } catch (error) {
         logError('通过外部请求打开文件失败:', error);
-        if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow && !mainWindow?.isDestroyed()) {
             try {
-                dialog.showErrorBox('打开文件失败', `${path.basename(filePath)}\n${error?.message || error}`);
+                dialog.showErrorBox('打开文件失败', `${path.basename(filePath)}\n${(error as { message?: string } | null | undefined)?.message || error}`);
             } catch (_) { }
         }
     }
 }
 
-async function openFolderFromExternalQueue(folderPath) {
+async function openFolderFromExternalQueue(folderPath: string) {
     if (!folderPath) {
         return;
     }
@@ -9800,15 +9856,15 @@ async function openFolderFromExternalQueue(folderPath) {
             if (mainWindow.isMinimized()) {
                 mainWindow.restore();
             }
-            mainWindow.focus();
+            mainWindow?.focus();
         }
 
         settings.lastOpen = folderPath;
         updateRecentFiles(folderPath);
         saveSettings();
         currentExternalWorkspacePath = folderPath;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('folder-opened', folderPath);
+        if (mainWindow && !mainWindow?.isDestroyed()) {
+            mainWindow?.webContents.send('folder-opened', folderPath);
         }
         await delay(200);
     } catch (error) {
@@ -9821,24 +9877,24 @@ function delay(ms = 0) {
 }
 
 function bringMainWindowToFront() {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow || mainWindow?.isDestroyed()) return;
     try {
         if (mainWindow.isMinimized()) {
             mainWindow.restore();
         }
-        mainWindow.show();
+        mainWindow?.show();
         // Temporarily raise the window so focus reliably returns on Windows.
         mainWindow.setAlwaysOnTop(true, 'screen-saver');
-        mainWindow.focus();
+        mainWindow?.focus();
         setTimeout(() => {
             try {
-                if (mainWindow && !mainWindow.isDestroyed()) {
+                if (mainWindow && !mainWindow?.isDestroyed()) {
                     mainWindow.setAlwaysOnTop(false);
                 }
             } catch (_) { }
         }, 300);
     } catch (err) {
-        try { logWarn('[窗口] 主窗口前置失败:', err?.message || String(err)); } catch (_) { }
+        try { logWarn('[窗口] 主窗口前置失败:', (err as { message?: string } | null | undefined)?.message || String(err)); } catch (_) { }
     }
 }
 
@@ -9853,19 +9909,19 @@ logInfo('OICPP IDE 主进程启动完成');
 
 
 
-let heartbeatInterval = null;
-let deviceInfo = null;
+let heartbeatInterval: NodeJS.Timeout | null = null;
+let deviceInfo: { deviceName: string; cpuId: string } | null = null;
 
 function getLoggedInUser() {
-    return settings?.account?.user || null;
+    return (settings as { account?: { user?: { username?: string } } | null })?.account?.user || null;
 }
 
 function getLoggedInUsername() {
-    return settings?.account?.user?.username || '';
+    return (settings as { account?: { user?: { username?: string } } | null })?.account?.user?.username || '';
 }
 
 function getLoginToken() {
-    return settings?.account?.loginToken || '';
+    return (settings as { account?: { loginToken?: string } | null })?.account?.loginToken || '';
 }
 
 function getDeviceInfo() {
@@ -9903,7 +9959,7 @@ let autoBackupInFlight = false;
 let lastAutoBackupAt = 0;
 let suppressAutoBackup = false;
 
-function buildCloudSyncSignature({ loginToken, method, path, timestamp, nonce, bodyString }) {
+function buildCloudSyncSignature({ loginToken, method, path, timestamp, nonce, bodyString }: { loginToken?: string; method?: string; path?: string; timestamp?: string; nonce?: string; bodyString?: string }) {
     const bodyHash = bodyString ? crypto.createHash('sha256').update(bodyString).digest('hex') : '';
     const payload = [
         String(method || 'GET').toUpperCase(),
@@ -9912,17 +9968,17 @@ function buildCloudSyncSignature({ loginToken, method, path, timestamp, nonce, b
         String(nonce || ''),
         bodyHash
     ].join('\n');
-    return crypto.createHmac('sha256', loginToken).update(payload).digest('hex');
+    return crypto.createHmac('sha256', loginToken as string).update(payload).digest('hex');
 }
 
-async function callCloudSyncApi(options = {}) {
+async function callCloudSyncApi(options: { [key: string]: unknown } = {}) {
     const loginToken = getLoginToken();
     if (!loginToken) {
         return { ok: false, status: 401, error: '未登录' };
     }
 
     const method = String(options.method || 'GET').toUpperCase();
-    const pathRaw = options.path || '/cloudSync/list';
+    const pathRaw = (options.path as string) || '/cloudSync/list';
     const pathPart = pathRaw.startsWith('/') ? pathRaw : `/${pathRaw}`;
     const url = new URL(`${CLOUD_SYNC_BASE}${pathPart}`);
     if (options.query && typeof options.query === 'object') {
@@ -9966,7 +10022,7 @@ async function callCloudSyncApi(options = {}) {
         'X-OICPP-Signature': signature
     };
     if (bodyString) {
-        headers['Content-Type'] = 'application/json';
+        headers['Content-Type' as keyof typeof headers] = 'application/json';
     }
 
     const controller = new AbortController();
@@ -9980,9 +10036,9 @@ async function callCloudSyncApi(options = {}) {
             headers,
             body: bodyString || undefined,
             signal: controller.signal
-        });
+        } as RequestInit);
         const text = await response.text();
-        let data = null;
+        let data: string | null = null;
         try {
             data = text ? JSON.parse(text) : null;
         } catch (_) {
@@ -9990,17 +10046,17 @@ async function callCloudSyncApi(options = {}) {
         }
         return { ok: response.ok, status: response.status, data };
     } catch (error) {
-        return { ok: false, status: 0, error: error?.message || String(error) };
+        return { ok: false, status: 0, error: (error as { message?: string } | null | undefined)?.message || String(error) };
     } finally {
         clearTimeout(timeout);
     }
 }
 
-function padNumber(value) {
+function padNumber(value: number): string {
     return String(value).padStart(2, '0');
 }
 
-function formatBackupTimestamp(date) {
+function formatBackupTimestamp(date: unknown): string {
     const d = date instanceof Date ? date : new Date();
     const year = d.getFullYear();
     const month = padNumber(d.getMonth() + 1);
@@ -10011,21 +10067,21 @@ function formatBackupTimestamp(date) {
     return `${year}${month}${day}_${hour}${minute}${second}`;
 }
 
-function formatBackupDisplayTime(rawTimestamp) {
+function formatBackupDisplayTime(rawTimestamp: unknown): string {
     const input = String(rawTimestamp || '');
     const match = input.match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$/);
     if (!match) return input;
     return `${match[1]}-${match[2]}-${match[3]} ${match[4]}:${match[5]}:${match[6]}`;
 }
 
-function sanitizeBackupDeviceName(name) {
+function sanitizeBackupDeviceName(name: unknown): string {
     const raw = String(name || '').trim() || 'Unknown-Device';
     let safe = raw.replace(/[^A-Za-z0-9._-]+/g, '-');
     safe = safe.replace(/-{2,}/g, '-').replace(/^[.-]+|[.-]+$/g, '');
     return safe || 'Unknown-Device';
 }
 
-function parseSettingsBackupName(name) {
+function parseSettingsBackupName(name: unknown) {
     const raw = String(name || '').trim();
     const base = raw.split('/').filter(Boolean).pop() || raw;
     const match = String(base || '').match(SETTINGS_BACKUP_PATTERN);
@@ -10039,7 +10095,7 @@ function parseSettingsBackupName(name) {
     };
 }
 
-function parseBackupTimeToMillis(rawTimestamp) {
+function parseBackupTimeToMillis(rawTimestamp: string) {
     const match = String(rawTimestamp || '').match(/^(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$/);
     if (!match) return 0;
     const iso = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}Z`;
@@ -10047,7 +10103,7 @@ function parseBackupTimeToMillis(rawTimestamp) {
     return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-async function listCloudSyncDir(dirPath) {
+async function listCloudSyncDir(dirPath: string) {
     const response = await callCloudSyncApi({
         method: 'GET',
         path: '/cloudSync/list',
@@ -10063,7 +10119,7 @@ async function listCloudSyncDir(dirPath) {
     }
 
     const payload = normalized.data || {};
-    const items = Array.isArray(payload.items) ? payload.items : [];
+    const items = Array.isArray((payload as { items?: unknown }).items) ? (payload as { items: unknown[] }).items : [];
     return { success: true, items };
 }
 
@@ -10074,8 +10130,8 @@ async function listSettingsBackupFiles() {
         return { success: false, error: dirResult.error };
     }
 
-    const items = dirResult.items;
-    const files = [];
+    const items = dirResult.items as Array<{ type?: unknown; name?: unknown; path?: unknown; updated_at?: unknown; updatedAt?: unknown }>;
+    const files: { name: string; path: string; updatedAt: string | null; timestampRaw: string; displayTime: string; deviceName: string }[] = [];
     for (const item of items) {
         const type = String(item?.type || '').toLowerCase();
         if (type && type !== 'file') continue;
@@ -10085,9 +10141,9 @@ async function listSettingsBackupFiles() {
             continue;
         }
         files.push({
-            name: item.name || (String(candidateName || '').split('/').pop() || ''),
-            path: item.path || `/${item.name}`,
-            updatedAt: item.updated_at || item.updatedAt || null,
+            name: (item.name as string) || (String(candidateName || '').split('/').pop() || ''),
+            path: (item.path as string) || `/${item.name}`,
+            updatedAt: item.updated_at as string | null || item.updatedAt as string | null || null,
             ...info
         });
     }
@@ -10097,7 +10153,7 @@ async function listSettingsBackupFiles() {
     return { success: true, files };
 }
 
-async function deleteSettingsBackupFiles(files) {
+async function deleteSettingsBackupFiles(files: Array<{ path: string }>) {
     const list = Array.isArray(files) ? files : [];
     for (const file of list) {
         if (!file?.path) continue;
@@ -10108,12 +10164,12 @@ async function deleteSettingsBackupFiles(files) {
                 body: { path: file.path }
             });
         } catch (error) {
-            logWarn('[设置备份] 删除旧备份失败:', error?.message || error);
+            logWarn('[设置备份] 删除旧备份失败:', (error as { message?: string } | null | undefined)?.message || error);
         }
     }
 }
 
-async function backupSettingsToCloud(options = {}) {
+async function backupSettingsToCloud(options: { [key: string]: unknown } = {}) {
     if (!getLoginToken()) {
         return { success: false, error: 'NOT_LOGGED_IN' };
     }
@@ -10179,7 +10235,7 @@ async function backupSettingsToCloud(options = {}) {
         };
     } catch (error) {
         logError('[设置备份] 备份失败:', error);
-        return { success: false, error: error?.message || String(error) };
+        return { success: false, error: (error as { message?: string } | null | undefined)?.message || String(error) };
     }
 }
 
@@ -10193,7 +10249,7 @@ async function getLatestSettingsBackupInfo() {
         return listResult;
     }
 
-    const files = Array.isArray(listResult.files) ? listResult.files : [];
+    const files: { name: string; path: string; updatedAt: string | null; timestampRaw: string; displayTime: string; deviceName: string }[] = Array.isArray(listResult.files) ? listResult.files : [];
     if (files.length === 0) {
         return { success: false, error: 'NO_BACKUP' };
     }
@@ -10217,13 +10273,13 @@ async function getLatestSettingsBackupInfo() {
     };
 }
 
-function normalizeCloudSyncResponse(response) {
-    const status = response?.status || 0;
-    const payload = response?.data;
-    if (!response?.ok) {
+function normalizeCloudSyncResponse(response: unknown) {
+    const status = (response as { status?: number } | null | undefined)?.status || 0;
+    const payload = (response as { data?: { msg?: string; error?: string; code?: number; data?: unknown } | null | undefined })?.data;
+    if (!(response as { ok?: boolean } | null | undefined)?.ok) {
         const error = status === 401
             ? 'NOT_LOGGED_IN'
-            : (response?.error || payload?.msg || payload?.error || 'REQUEST_FAILED');
+            : ((response as { error?: string } | null | undefined)?.error || payload?.msg || payload?.error || 'REQUEST_FAILED');
         return { ok: false, status, error, data: payload };
     }
     const code = payload?.code;
@@ -10235,8 +10291,8 @@ function normalizeCloudSyncResponse(response) {
 }
 
 function broadcastSettingsRefresh() {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('settings-imported', getPublicSettingsSnapshot());
+    if (mainWindow && !mainWindow?.isDestroyed()) {
+        mainWindow?.webContents.send('settings-imported', getPublicSettingsSnapshot());
     }
     if (compilerSettingsWindow && !compilerSettingsWindow.isDestroyed()) {
         compilerSettingsWindow.webContents.send('settings-imported', getPublicSettingsSnapshot());
@@ -10262,7 +10318,7 @@ async function syncSettingsFromCloud() {
         return infoResult;
     }
 
-    const info = infoResult.info;
+    const info = (infoResult as { info: { fileName: string; path: string; timestampRaw: string; displayTime: string; deviceName: string } }).info;
     const downloadResult = await callCloudSyncApi({
         method: 'GET',
         path: '/cloudSync/download',
@@ -10275,7 +10331,7 @@ async function syncSettingsFromCloud() {
     }
 
     const payload = normalized.data || {};
-    const content = typeof payload.content === 'string' ? payload.content : '';
+    const content = typeof (payload as { content?: unknown }).content === 'string' ? (payload as { content: string }).content : '';
     if (!content) {
         return { success: false, error: 'EMPTY_BACKUP' };
     }
@@ -10297,12 +10353,12 @@ async function syncSettingsFromCloud() {
         settings.account = currentAccount;
         normalizeSettingsRuntimeShape(settings);
         saveSettings();
-        if (mainWindow && !mainWindow.isDestroyed() && typeof settings.windowOpacity === 'number') {
+        if (mainWindow && !mainWindow?.isDestroyed() && typeof settings.windowOpacity === 'number') {
             mainWindow.setOpacity(settings.windowOpacity);
         }
         broadcastSettingsRefresh();
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('settings-applied', getPublicSettingsSnapshot());
+        if (mainWindow && !mainWindow?.isDestroyed()) {
+            mainWindow?.webContents.send('settings-applied', getPublicSettingsSnapshot());
         }
     } finally {
         suppressAutoBackup = prevSuppress;
@@ -10319,12 +10375,13 @@ function scheduleAutoSettingsBackup(reason = 'auto') {
     if (now - lastAutoBackupAt < AUTO_BACKUP_COOLDOWN_MS) return;
     autoBackupInFlight = true;
     backupSettingsToCloud({ reason })
-        .then((result) => {
-            if (result?.success) {
+        .then((result: unknown) => {
+            const r = result as { success?: boolean; info?: { fileName?: string; path?: string }; error?: string } | null;
+            if (r?.success) {
                 lastAutoBackupAt = Date.now();
-                logInfo('[设置备份] 自动备份成功:', { fileName: result?.info?.fileName || '', path: result?.info?.path || '' });
-            } else if (result?.error && result.error !== 'NOT_LOGGED_IN') {
-                logWarn('[设置备份] 自动备份失败:', result.error);
+                logInfo('[设置备份] 自动备份成功:', { fileName: r?.info?.fileName || '', path: r?.info?.path || '' });
+            } else if (r?.error && r.error !== 'NOT_LOGGED_IN') {
+                logWarn('[设置备份] 自动备份失败:', r.error);
             }
         })
         .finally(() => {
@@ -10332,7 +10389,7 @@ function scheduleAutoSettingsBackup(reason = 'auto') {
         });
 }
 
-async function uploadClientLogFile(filePath) {
+async function uploadClientLogFile(filePath: string) {
     if (!filePath || typeof filePath !== 'string') {
         return { success: false, message: '日志路径无效' };
     }
@@ -10373,7 +10430,7 @@ async function uploadClientLogFile(filePath) {
         const buffer = fs.readFileSync(normalizedPath);
         const device = getDeviceInfo();
         const loginToken = getLoginToken();
-        const currentUser = getLoggedInUser();
+        const currentUser = getLoggedInUser() as { username?: string; uid?: string | number } | null;
 
         const systemName = (() => {
             if (process.platform === 'win32') return `Windows ${os.release()}`;
@@ -10403,8 +10460,8 @@ async function uploadClientLogFile(filePath) {
             'X-OICPP-Token': generateEncodedToken(getLoggedInUsername())
         };
         if (loginToken) {
-            headers['Authorization'] = `Bearer ${loginToken}`;
-            headers['X-Login-Token'] = loginToken;
+            headers['Authorization' as keyof typeof headers] = `Bearer ${loginToken}`;
+            headers['X-Login-Token' as keyof typeof headers] = loginToken;
         }
 
         const response = await fetch(CLIENT_LOG_UPLOAD_URL, {
@@ -10414,7 +10471,7 @@ async function uploadClientLogFile(filePath) {
         });
 
         const text = await response.text();
-        let data = null;
+        let data: { message?: string; trace_code?: string; uploaded_at?: string } | null = null;
         try {
             data = text ? JSON.parse(text) : null;
         } catch (_) {
@@ -10440,8 +10497,8 @@ async function uploadClientLogFile(filePath) {
             message: data?.message || '日志上传成功'
         };
     } catch (error) {
-        logWarn('上传客户端日志失败:', error?.message || error);
-        return { success: false, message: error?.message || '日志上传失败' };
+        logWarn('上传客户端日志失败:', (error as { message?: string } | null | undefined)?.message || error);
+        return { success: false, message: (error as { message?: string } | null | undefined)?.message || '日志上传失败' };
     }
 }
 
@@ -10456,7 +10513,7 @@ function listClientLogFiles() {
             .filter((name) => path.extname(name).toLowerCase() === '.log')
             .map((name) => {
                 const fullPath = path.join(logDir, name);
-                let stat = null;
+                let stat: fs.Stats | null = null;
                 try {
                     stat = fs.statSync(fullPath);
                 } catch (_) {
@@ -10474,8 +10531,8 @@ function listClientLogFiles() {
 
         return { success: true, logs };
     } catch (error) {
-        logWarn('读取日志列表失败:', error?.message || error);
-        return { success: false, logs: [], message: error?.message || '读取日志列表失败' };
+        logWarn('读取日志列表失败:', (error as { message?: string } | null | undefined)?.message || error);
+        return { success: false, logs: [], message: (error as { message?: string } | null | undefined)?.message || '读取日志列表失败' };
     }
 }
 
@@ -10493,7 +10550,7 @@ async function sendHeartbeat(type = 'heartbeat', username = '') {
             }
         } catch (_) { }
 
-        const data = {
+        const data: Record<string, unknown> = {
             type: type,
             token: token,
             version: currentVersion
@@ -10516,7 +10573,7 @@ async function sendHeartbeat(type = 'heartbeat', username = '') {
             },
             body: JSON.stringify(data),
             timeout: 10000 // 10秒超时
-        });
+        } as RequestInit & { timeout?: number });
 
         const result = await response.json();
         return result;
@@ -10548,7 +10605,7 @@ function stopHeartbeatService() {
 ipcMain.handle('get-encoded-token', () => {
     try {
         return generateEncodedToken(getLoggedInUsername());
-    } catch (e) {
+    } catch (e: unknown) {
         return '';
     }
 });
@@ -10580,7 +10637,7 @@ ipcMain.handle('get-recent-files', () => {
         if (!Array.isArray(settings.recentFiles)) settings.recentFiles = [];
         let changed = false;
         const seen = new Set();
-        const migrated = [];
+        const migrated: { path: string; name: string; lastAccessed: string }[] = [];
         for (const item of settings.recentFiles) {
             if (!item || !item.path) continue;
             let p = item.path;
@@ -10612,8 +10669,8 @@ ipcMain.handle('get-recent-files', () => {
             saveSettings();
         }
         return settings.recentFiles;
-    } catch (e) {
-        logWarn('[获取最近文件] 处理失败:', e.message);
+    } catch (e: unknown) {
+        logWarn('[获取最近文件] 处理失败:', (e as Error).message);
         return settings.recentFiles || [];
     }
 });
@@ -10629,13 +10686,13 @@ ipcMain.handle('open-recent-file', async (event, filePath) => {
                 logInfo('[打开最近] 选择为文件，转换为目录:', filePath, '->', dir);
                 targetPath = dir;
             }
-        } catch (e) {
-            logWarn('[打开最近] stat 失败，直接尝试作为目录:', e.message);
+        } catch (e: unknown) {
+            logWarn('[打开最近] stat 失败，直接尝试作为目录:', (e as Error).message);
         }
         updateRecentFiles(targetPath);
         saveSettings();
         currentExternalWorkspacePath = targetPath;
-        mainWindow.webContents.send('folder-opened', targetPath);
+        mainWindow?.webContents.send('folder-opened', targetPath);
         return true;
     } catch (err) {
         logError('[打开最近] 失败:', err);
@@ -10690,7 +10747,7 @@ ipcMain.handle('get-file-history', () => {
         // 清理不存在的文件
         let changed = false;
         const seen = new Set();
-        const valid = [];
+        const valid: { path: string; name: string; lastOpened: string }[] = [];
         for (const item of settings.fileHistory) {
             if (!item || !item.path) continue;
             let p = item.path;
@@ -10732,10 +10789,10 @@ ipcMain.handle('open-file-from-history', async (event, filePath) => {
         if (!fs.existsSync(resolved)) return false;
 
         // 发送到渲染进程打开文件
-        if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow && !mainWindow?.isDestroyed()) {
             const content = fs.readFileSync(resolved, 'utf8');
             const fileName = path.basename(resolved);
-            mainWindow.webContents.send('file-opened', {
+            mainWindow?.webContents.send('file-opened', {
                 filePath: resolved,
                 fileName: fileName,
                 content: content
@@ -10804,23 +10861,23 @@ ipcMain.handle('clear-file-history', async () => {
 
 ipcMain.handle('clipboard-write-text', async (event, text) => {
     try {
-        const { clipboard } = require('electron');
+        const clipboard = electronClipboard;
         clipboard.writeText(text);
         return { success: true };
     } catch (error) {
         logError('主进程剪贴板写入失败:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: (error as Error).message };
     }
 });
 
-ipcMain.handle('clipboard-read-text', async (event) => {
+ipcMain.handle('clipboard-read-text', async (event: IpcMainInvokeEvent) => {
     try {
-        const { clipboard } = require('electron');
+        const clipboard = electronClipboard;
         const text = clipboard.readText();
         return { success: true, text };
     } catch (error) {
         logError('主进程剪贴板读取失败:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: (error as Error).message };
     }
 });
 
@@ -10829,33 +10886,33 @@ ipcMain.handle('save-setting', async (event, key, value) => {
         if (typeof key !== 'string' || !SETTINGS_ALLOWED_KEYS.has(key)) {
             return { success: false, error: '不允许的设置键' };
         }
-        settings[key] = value;
+        (settings as Record<string, unknown>)[key] = value;
         if (!saveSettings()) {
             return { success: false, error: '设置写入磁盘失败' };
         }
         return { success: true };
     } catch (error) {
         logError('保存设置失败:', error);
-        return { success: false, error: error.message };
+        return { success: false, error: (error as Error).message };
     }
 });
 
-function runCommandVersionProbe(command, args = [], options = {}) {
-    const { spawnSync } = require('child_process');
+function runCommandVersionProbe(command: string, args: string[] = [], options: { [key: string]: unknown } = {}) {
+
     const env = options.env ? { ...process.env, ...options.env } : { ...process.env };
     try {
         const result = spawnSync(command, args, {
             stdio: ['ignore', 'pipe', 'pipe'],
             env,
             encoding: 'utf8',
-            timeout: Number.isFinite(options.timeoutMs) ? options.timeoutMs : 5000,
+            timeout: Number.isFinite(options.timeoutMs as number) ? options.timeoutMs as number : 5000,
             windowsHide: true
         });
         if (result.error) {
             return {
                 ok: false,
                 output: '',
-                message: result.error.message || String(result.error)
+                message: (result.error as Error).message || String(result.error)
             };
         }
         const output = `${result.stdout || ''}${result.stderr || ''}`.trim();
@@ -10875,7 +10932,7 @@ function runCommandVersionProbe(command, args = [], options = {}) {
         return {
             ok: false,
             output: '',
-            message: error?.message || String(error)
+            message: (error as { message?: string } | null | undefined)?.message || String(error)
         };
     }
 }
@@ -10884,24 +10941,25 @@ function configuredDebuggerPath() {
     return process.platform === 'darwin' ? settings.debuggerPath : '';
 }
 
-async function checkDebuggerAvailability(debuggerPath = configuredDebuggerPath()) {
+async function checkDebuggerAvailability(debuggerPath: unknown = configuredDebuggerPath()) {
     try {
-        const config = await resolveDebugger({ debuggerPath, compilerPath: settings.compilerPath });
+        const config = await resolveDebugger({ debuggerPath: debuggerPath as string, compilerPath: settings.compilerPath });
         return { available: true, debugger: config.kind, version: config.version, message: config.version };
     } catch (error) {
-        return { available: false, message: error.message };
+        return { available: false, message: (error as Error).message };
     }
 }
 
-let gdbDebugger = null;
-let debugStartController = null;
-let debugStopTask = Promise.resolve();
-let breakpointChanges = Promise.resolve();
+
+let gdbDebugger: GDBDebugger | null = null;
+let debugStartController: AbortController | null = null;
+let debugStopTask: Promise<unknown> = Promise.resolve();
+let breakpointChanges: Promise<unknown> = Promise.resolve();
 let pendingWatchExprs = new Set();
 let lastDebugInputRejectedNoticeTs = 0;
 
 function buildPendingWatchPayload(message = '(等待调试开始)') {
-    const watchesObj = {};
+    const watchesObj: Record<string, unknown> = {};
     try {
         pendingWatchExprs.forEach((expr) => {
             const key = String(expr);
@@ -10923,7 +10981,7 @@ function buildPendingWatchPayload(message = '(等待调试开始)') {
     };
 }
 
-function broadcastPendingWatchSnapshot(event = null, message = '(等待调试开始)') {
+function broadcastPendingWatchSnapshot(event: { reply?: (channel: string, ...args: unknown[]) => void } | null = null, message = '(等待调试开始)') {
     const payload = buildPendingWatchPayload(message);
     try {
         if (event && typeof event.reply === 'function') {
@@ -10931,17 +10989,17 @@ function broadcastPendingWatchSnapshot(event = null, message = '(等待调试开
         }
     } catch (_) { }
     try {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('debug-variables-updated', payload);
+        if (mainWindow && !mainWindow?.isDestroyed()) {
+            mainWindow?.webContents.send('debug-variables-updated', payload);
         }
     } catch (_) { }
 }
 
-async function killImageWindows(imageName) {
+async function killImageWindows(imageName: string) {
     if (process.platform !== 'win32') return;
     try {
-        const { spawn } = require('child_process');
-        await new Promise((resolve) => {
+
+        await new Promise<void>((resolve) => {
             const p = spawn('taskkill', ['/F', '/IM', imageName], { stdio: 'ignore', windowsHide: true });
             const to = setTimeout(resolve, 1500);
             p.on('close', () => { clearTimeout(to); resolve(); });
@@ -10950,14 +11008,14 @@ async function killImageWindows(imageName) {
     } catch (_) { }
 }
 
-async function killByExePathWindows(exePath) {
+async function killByExePathWindows(exePath: string) {
     if (process.platform !== 'win32') return;
     if (!exePath) return;
     try {
-        const { spawn } = require('child_process');
+
         const escaped = String(exePath).replace(/'/g, "''");
         const ps = `Try { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '${escaped}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } } Catch {}`;
-        await new Promise((resolve) => {
+        await new Promise<void>((resolve) => {
             const p = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { stdio: 'ignore', windowsHide: true });
             const to = setTimeout(resolve, 2000);
             p.on('close', () => { clearTimeout(to); resolve(); });
@@ -10966,14 +11024,14 @@ async function killByExePathWindows(exePath) {
     } catch (_) { }
 }
 
-async function killConsolePauserForTargetWindows(targetExePath) {
+async function killConsolePauserForTargetWindows(targetExePath: string) {
     if (process.platform !== 'win32') return;
     if (!targetExePath) return;
     try {
-        const { spawn } = require('child_process');
+
         const escaped = String(targetExePath).replace(/`/g, '``').replace(/'/g, "''");
         const ps = `Try { Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -match 'consolepauser\\.exe$' -and $_.CommandLine -like '*${escaped}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } } Catch {}`;
-        await new Promise((resolve) => {
+        await new Promise<void>((resolve) => {
             const p = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { stdio: 'ignore', windowsHide: true });
             const to = setTimeout(resolve, 2000);
             p.on('close', () => { clearTimeout(to); resolve(); });
@@ -10982,7 +11040,7 @@ async function killConsolePauserForTargetWindows(targetExePath) {
     } catch (_) { }
 }
 
-async function startDebugSession(filePath, options = {}) {
+async function startDebugSession(filePath: string, options: { [key: string]: unknown } = {}) {
     if (debugStartController) throw new Error('正在启动调试，请稍候。');
     const controller = new AbortController();
     debugStartController = controller;
@@ -11020,7 +11078,7 @@ async function startDebugSession(filePath, options = {}) {
             logWarn(`[主进程] ${errorMsg}`);
 
             if (mainWindow) {
-                mainWindow.webContents.send('debug-error', errorMsg);
+                mainWindow?.webContents.send('debug-error', errorMsg);
             }
 
             throw new Error(errorMsg);
@@ -11077,18 +11135,20 @@ async function startDebugSession(filePath, options = {}) {
 
         const session = config.kind === 'lldb' ? new LLDBDebugger() : new GDBDebugger();
         gdbDebugger = session;
-        session.terminalId = options.terminalId || null;
+        (session as { terminalId?: string | null }).terminalId = (options.terminalId as string | undefined) || null;
         breakpointChanges = Promise.resolve();
         setupDebuggerEvents();
+
         if (privateTerminal) {
-            session.debugTerminal = terminalManager.createDebuggerTerminal(text => {
-                if (gdbDebugger === session && mainWindow && !mainWindow.isDestroyed()) {
+            const dbgSession = session;
+            (dbgSession as { debugTerminal?: unknown }).debugTerminal = terminalManager.createDebuggerTerminal(text => {
+                if (gdbDebugger === dbgSession && mainWindow && !mainWindow.isDestroyed()) {
                     mainWindow.webContents.send('debug-terminal-output', {
-                        terminalId: session.terminalId, data: text, raw: true
+                        terminalId: (dbgSession as { terminalId?: string | null }).terminalId, data: text, raw: true
                     });
                 }
             }, error => {
-                if (gdbDebugger === session) session.emit('error', error);
+                if (gdbDebugger === dbgSession) dbgSession.emit('error', error);
             });
         }
         await session.start(executablePath, filePath, {
@@ -11098,7 +11158,7 @@ async function startDebugSession(filePath, options = {}) {
             noNewConsole: shouldUseIntegratedTerminal,
             disableInit: process.platform === 'darwin',
             privateTerminal,
-            inferiorTTY: session.debugTerminal?.path || (!useInputBridge ? requestedInferiorTTY : ''),
+            inferiorTTY: (session as { debugTerminal?: { path?: string } } | null)?.debugTerminal?.path || (!useInputBridge ? requestedInferiorTTY : ''),
             ...(process.platform === 'linux' ? { consoleTerminalTemplate: resolveLinuxConsoleTerminalTemplate() } : {})
         });
 
@@ -11124,7 +11184,7 @@ async function startDebugSession(filePath, options = {}) {
             success: true,
             file: filePath,
             executable: executablePath,
-            process: (session.process || session.gdbProcess)?.pid || null,
+            process: ((session as unknown as { process?: ChildProcess; gdbProcess?: ChildProcess }).process || session.gdbProcess)?.pid || null,
             mode: normalizedRunMode
         };
 
@@ -11142,8 +11202,8 @@ async function startDebugSession(filePath, options = {}) {
  * 通过 fuser 命令（回退到 /proc 扫描）找到实际打开了指定 TTY 设备的所有 PID。
  * 不能用 ps -t，因为 GDB 的 set inferior-tty 只重定向 fd，不改变控制终端。
  */
-function _resolvePidsOnTTY(ttyPath) {
-    const pids = new Set();
+function _resolvePidsOnTTY(ttyPath: string): Set<number> {
+    const pids = new Set<number>();
     if (!ttyPath) return pids;
     try {
         // 优先用 fuser，速度快且不受进程数限制
@@ -11195,12 +11255,12 @@ function _restoreTTYShell() {
         // 2. SIGCONT 恢复 shell
         process.kill(shellPid, 'SIGCONT');
         logInfo('[主进程] TTY 已恢复: shell PID=', shellPid);
-    } catch (e) {
-        logWarn('[主进程] TTY 恢复异常:', e?.message || String(e));
+    } catch (e: unknown) {
+        logWarn('[主进程] TTY 恢复异常:', (e as { message?: string } | null | undefined)?.message || String(e));
     }
 }
 
-async function stopDebugSession({ cancelStart = true } = {}) {
+async function stopDebugSession({ cancelStart = true }: { cancelStart?: boolean } = {}) {
     if (cancelStart) debugStartController?.abort();
     const session = gdbDebugger;
     gdbDebugger = null;
@@ -11216,10 +11276,10 @@ async function stopDebugSession({ cancelStart = true } = {}) {
             try {
                 await session.stop();
             } finally {
-                session.debugTerminal?.close();
+                (session as { debugTerminal?: { close: () => void } }).debugTerminal?.close();
             }
         });
-        debugStopTask = task.catch(() => {});
+        debugStopTask = task.catch(() => { });
         await task;
     } else {
         await debugStopTask;
@@ -11231,7 +11291,7 @@ async function stopDebugSession({ cancelStart = true } = {}) {
 function setupDebuggerEvents() {
     const session = gdbDebugger;
     if (!session) return;
-    const on = (name, handler) => session.on(name, data => {
+    const on = (name: string, handler: (data: unknown) => void) => session.on(name, (data: unknown) => {
         if (gdbDebugger === session) handler(data);
     });
 
@@ -11244,14 +11304,14 @@ function setupDebuggerEvents() {
             (async () => {
                 for (const expr of toApply) {
                     if (gdbDebugger !== session) return;
-                    try { await session.addWatchVariable(expr); } catch (e) { try { logWarn('[主进程] 应用缓冲监视失败:', expr, e?.message || String(e)); } catch (_) { } }
+                    try { await session.addWatchVariable(expr as string); } catch (e: unknown) { try { logWarn('[主进程] 应用缓冲监视失败:', expr, (e as { message?: string } | null | undefined)?.message || String(e)); } catch (_) { } }
                 }
                 try {
                     if (gdbDebugger !== session) return;
                     await session.updateVariables();
                     if (gdbDebugger !== session) return;
                     const vars = session.getVariables();
-                    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('debug-variables-updated', vars);
+                    if (mainWindow && !mainWindow?.isDestroyed()) mainWindow?.webContents.send('debug-variables-updated', vars);
                 } catch (_) { }
             })();
         }
@@ -11261,7 +11321,7 @@ function setupDebuggerEvents() {
     let refreshChain = Promise.resolve();
 
     const queueDebuggerRefresh = () => {
-        if (!gdbDebugger || !gdbDebugger.isRunning || gdbDebugger.programExited) {
+        if (!gdbDebugger || !gdbDebugger?.isRunning || gdbDebugger?.programExited) {
             return;
         }
         const targetDebugger = gdbDebugger;
@@ -11274,46 +11334,47 @@ function setupDebuggerEvents() {
             if (delay > 0) {
                 await new Promise(resolve => setTimeout(resolve, delay));
             }
-            if (targetDebugger !== gdbDebugger || targetDebugger._inferiorRunning) return;
+            if (targetDebugger !== gdbDebugger || (targetDebugger as { _inferiorRunning?: boolean })._inferiorRunning) return;
             lastUpdateAt = Date.now();
-            let variables = null;
+            let variables: { local: Record<string, unknown>; global: Record<string, unknown>; watches: Record<string, unknown> } | null = null;
             try {
                 variables = await getDebugVariables();
-            } catch (e) {
+            } catch (e: unknown) {
                 logWarn('[主进程] 获取变量失败:', e);
             }
-            if (targetDebugger !== gdbDebugger || targetDebugger._inferiorRunning) return;
+            if (targetDebugger !== gdbDebugger || (targetDebugger as { _inferiorRunning?: boolean })._inferiorRunning) return;
             if (variables) {
-                if (mainWindow && !mainWindow.isDestroyed()) {
-                    try { mainWindow.webContents.send('debug-variables-updated', variables); } catch (_) { }
+                if (mainWindow && !mainWindow?.isDestroyed()) {
+                    try { mainWindow?.webContents.send('debug-variables-updated', variables); } catch (_) { }
                 }
             } else {
                 broadcastCurrentVariablesSnapshot();
             }
-            let callStack = null;
+            let callStack: { function: string; file: string; line: number; level: number; address: string }[] | null = null;
             try {
                 callStack = await getDebugCallStack();
-            } catch (e) {
+            } catch (e: unknown) {
                 logWarn('[主进程] 获取调用栈失败:', e);
             }
-            if (targetDebugger === gdbDebugger && !targetDebugger._inferiorRunning && callStack && mainWindow && !mainWindow.isDestroyed()) {
-                try { mainWindow.webContents.send('debug-callstack-updated', callStack); } catch (_) { }
+            if (targetDebugger === gdbDebugger && !(targetDebugger as { _inferiorRunning?: boolean })._inferiorRunning && callStack && mainWindow && !mainWindow?.isDestroyed()) {
+                try { mainWindow?.webContents.send('debug-callstack-updated', callStack); } catch (_) { }
             }
         }).catch((err) => {
-            logWarn('[主进程] 调试刷新链执行失败:', err?.message || err);
+            logWarn('[主进程] 调试刷新链执行失败:', (err as { message?: string } | null | undefined)?.message || err);
         });
     };
 
     on('stopped', (data) => {
         logInfo('[主进程] 程序已停止:', data);
-        const reason = String(data?.reason || '').toLowerCase();
-        const frameFile = data?.frame?.file || '';
+        const stopData = data as { reason?: string; frame?: { file?: string } } | null | undefined;
+        const reason = String(stopData?.reason || '').toLowerCase();
+        const frameFile = stopData?.frame?.file || '';
         const eligible = lastDebugCommand && AUTO_SKIP_ELIGIBLE_COMMANDS.has(lastDebugCommand);
         const autoSkipReason = reason === 'end-stepping-range' || reason === 'location-reached' || reason === 'function-finished';
         const outsideUserCode = isFrameOutsideUserCode(frameFile);
 
         if (eligible && autoSkipReason && outsideUserCode && autoSkipInternalCounter < AUTO_SKIP_INTERNAL_LIMIT) {
-            const retryCommand = lastDebugCommand;
+            const retryCommand = lastDebugCommand as string;
             autoSkipInternalCounter += 1;
             logInfo(`[主进程] 检测到内部暂停(${reason})，frame=${frameFile || '未知'}，自动重试 ${retryCommand} (${autoSkipInternalCounter}/${AUTO_SKIP_INTERNAL_LIMIT})`);
             setTimeout(() => {
@@ -11321,7 +11382,7 @@ function setupDebuggerEvents() {
                     return;
                 }
                 sendDebugCommand(retryCommand).catch((err) => {
-                    logWarn(`[主进程] 自动重试命令 ${retryCommand} 失败: ${err?.message || err}`);
+                    logWarn(`[主进程] 自动重试命令 ${retryCommand} 失败: ${(err as { message?: string } | null | undefined)?.message || err}`);
                 });
             }, 0);
             return;
@@ -11334,7 +11395,7 @@ function setupDebuggerEvents() {
         autoSkipInternalCounter = 0;
         lastDebugCommand = null;
         if (mainWindow) {
-            mainWindow.webContents.send('debug-stopped', data);
+            mainWindow?.webContents.send('debug-stopped', data);
 
             const isPaused = !reason.includes('exit');
             if (isPaused) {
@@ -11349,14 +11410,14 @@ function setupDebuggerEvents() {
     on('running', () => {
         logInfo('[主进程] 程序正在运行...');
         if (mainWindow) {
-            mainWindow.webContents.send('debug-running');
+            mainWindow?.webContents.send('debug-running');
         }
     });
 
     on('target-output', (text) => {
-        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (!mainWindow || mainWindow?.isDestroyed()) return;
         try {
-            mainWindow.webContents.send('debug-terminal-output', {
+            mainWindow?.webContents.send('debug-terminal-output', {
                 data: typeof text === 'string' ? text : String(text ?? '')
             });
         } catch (_) { }
@@ -11369,10 +11430,11 @@ function setupDebuggerEvents() {
 
     on('inferior-started', async (data) => {
         // Linux / macOS TTY 接管：将被调试进程设为终端前台进程组
-        if (session.debugTerminal || process.platform !== 'linux') return;
-        const ttyPath = data?.ttyPath;
+        if ((session as { debugTerminal?: unknown }).debugTerminal || process.platform !== 'linux') return;
+        const inferiorData = data as { ttyPath?: string; pid?: number } | null | undefined;
+        const ttyPath = inferiorData?.ttyPath;
         if (!ttyPath) return;
-        let inferiorPid = data?.pid || 0;
+        let inferiorPid = inferiorData?.pid || 0;
 
         // 保存 TTY 路径，即使接管失败也能用于后续恢复
         _debugTTYPath = ttyPath;
@@ -11434,19 +11496,20 @@ function setupDebuggerEvents() {
             // 步骤2: SIGSTOP 暂停 shell，防止争抢终端输入
             process.kill(shellPid, 'SIGSTOP');
             logInfo('[主进程] 已发送 SIGSTOP 到 shell PID:', shellPid);
-        } catch (e) {
-            logWarn('[主进程] TTY接管异常:', e?.message || String(e));
+        } catch (e: unknown) {
+            logWarn('[主进程] TTY接管异常:', (e as { message?: string } | null | undefined)?.message || String(e));
         }
     });
 
     on('error', error => {
         logError('[主进程] 调试器错误:', error);
         if (debugStartController) return;
-        mainWindow?.webContents.send('debug-error', { message: error.message, fatal: true });
+        mainWindow?.webContents.send('debug-error', { message: (error as Error).message, fatal: true });
         void stopDebugSession().catch(logWarn);
     });
 
-    on('exited', ({ code, signal }) => {
+    on('exited', (data) => {
+        const { code, signal } = data as { code?: number | null; signal?: string | null };
         if (debugStartController) return;
         mainWindow?.webContents.send('debug-stopped', { reason: 'program-exited', exitCode: code, signal });
         void stopDebugSession().catch(logWarn);
@@ -11455,45 +11518,45 @@ function setupDebuggerEvents() {
     on('breakpoint-set', (data) => {
         logInfo('[主进程] 断点已设置:', data);
         if (mainWindow) {
-            mainWindow.webContents.send('debug-breakpoint-set', data);
+            mainWindow?.webContents.send('debug-breakpoint-set', data);
         }
     });
 
     on('breakpoint-removed', (data) => {
         logInfo('[主进程] 断点已移除:', data);
         if (mainWindow) {
-            mainWindow.webContents.send('debug-breakpoint-removed', data);
+            mainWindow?.webContents.send('debug-breakpoint-removed', data);
         }
     });
 
     on('breakpoint-hit', (data) => {
         logInfo('[主进程] 断点命中:', data);
         if (mainWindow) {
-            mainWindow.webContents.send('debug-breakpoint-hit', data);
+            mainWindow?.webContents.send('debug-breakpoint-hit', data);
             try {
-                if (!mainWindow.isDestroyed()) {
+                if (!mainWindow?.isDestroyed()) {
                     mainWindow.setAlwaysOnTop(true, 'screen-saver');
-                    mainWindow.show();
-                    mainWindow.focus();
+                    mainWindow?.show();
+                    mainWindow?.focus();
                     setTimeout(() => {
-                        try { if (!mainWindow.isDestroyed()) mainWindow.setAlwaysOnTop(false); } catch (_) { }
+                        try { if (!mainWindow?.isDestroyed()) mainWindow?.setAlwaysOnTop(false); } catch (_) { }
                     }, 600);
                 }
-            } catch (e) { try { logWarn('[主进程] 置顶聚焦失败:', e?.message || String(e)); } catch (_) { } }
+            } catch (e: unknown) { try { logWarn('[主进程] 置顶聚焦失败:', (e as { message?: string } | null | undefined)?.message || String(e)); } catch (_) { } }
         }
     });
 
     on('variables-updated', (data) => {
         logInfo('[主进程] 变量已更新');
         if (mainWindow) {
-            mainWindow.webContents.send('debug-variables-updated', data);
+            mainWindow?.webContents.send('debug-variables-updated', data);
         }
     });
 
     on('callstack-updated', (data) => {
         logInfo('[主进程] 调用栈已更新');
         if (mainWindow) {
-            mainWindow.webContents.send('debug-callstack-updated', data);
+            mainWindow?.webContents.send('debug-callstack-updated', data);
         }
     });
 
@@ -11509,18 +11572,18 @@ function setupDebuggerEvents() {
     logInfo('[主进程] 调试器事件监听已设置完成');
 }
 
-async function sendDebugCommand(command) {
-    if (!gdbDebugger || !gdbDebugger.isRunning) {
+async function sendDebugCommand(command: string) {
+    if (!gdbDebugger || !gdbDebugger?.isRunning) {
         throw new Error('调试器未运行');
     }
-    if (gdbDebugger.programExited) {
+    if (gdbDebugger?.programExited) {
         throw new Error('程序已结束');
     }
     try {
         const session = gdbDebugger;
-        if (session._inferiorRunning) return { success: true };
+        if ((session as { _inferiorRunning?: boolean })._inferiorRunning) return { success: true };
         await breakpointChanges;
-        if (gdbDebugger !== session || !session.isRunning || session.programExited || session._inferiorRunning) {
+        if (gdbDebugger !== session || !session.isRunning || session.programExited || (session as { _inferiorRunning?: boolean })._inferiorRunning) {
             return { success: false };
         }
         lastDebugCommand = command;
@@ -11528,19 +11591,19 @@ async function sendDebugCommand(command) {
 
         switch (command) {
             case 'continue':
-                try { await gdbDebugger.run(); logInfo('[主进程] 程序已启动'); }
+                try { await gdbDebugger?.run(); logInfo('[主进程] 程序已启动'); }
                 catch (error) {
-                    if (!gdbDebugger?._inferiorRunning) throw error;
+                    if (!(gdbDebugger as { _inferiorRunning?: boolean } | null)?._inferiorRunning) throw error;
                 }
                 break;
             case 'step':
-                await gdbDebugger.stepOver();
+                await gdbDebugger?.stepOver();
                 break;
             case 'stepi':
-                await gdbDebugger.stepInto();
+                await gdbDebugger?.stepInto();
                 break;
             case 'finish':
-                await gdbDebugger.stepOut();
+                await gdbDebugger?.stepOut();
                 break;
             default:
                 throw new Error(`未知的调试命令: ${command}`);
@@ -11555,28 +11618,29 @@ async function sendDebugCommand(command) {
     }
 }
 
-async function sendDebugInput(input) {
-    if (!gdbDebugger || !gdbDebugger.isRunning) {
+async function sendDebugInput(input: string) {
+    if (!gdbDebugger || !gdbDebugger?.isRunning) {
         throw new Error('调试器未运行');
     }
 
     try {
         const session = gdbDebugger;
-        if (session.debugTerminal) {
-            if (input === '\x03' && session._inferiorRunning) {
-                await session.interrupt();
+        if ((session as { debugTerminal?: unknown }).debugTerminal) {
+            const dbg = session as unknown as { debugTerminal: { write: (s: string) => Promise<boolean> }; programExited: boolean; interrupt: () => Promise<void> };
+            if (input === '\x03' && (session as { _inferiorRunning?: boolean })._inferiorRunning) {
+                await dbg.interrupt();
                 return { success: true, accepted: true };
             }
-            const accepted = !session.programExited && await session.debugTerminal.write(input);
+            const accepted = !dbg.programExited && await dbg.debugTerminal.write(input);
             return { success: accepted, accepted };
         }
         const accepted = await session.sendInput(input);
-        if (!accepted && mainWindow && !mainWindow.isDestroyed()) {
+        if (!accepted && mainWindow && !mainWindow?.isDestroyed()) {
             const now = Date.now();
             if (now - lastDebugInputRejectedNoticeTs > 1200) {
                 lastDebugInputRejectedNoticeTs = now;
                 try {
-                    mainWindow.webContents.send('debug-terminal-output', {
+                    mainWindow?.webContents.send('debug-terminal-output', {
                         data: '\r\n[调试] 当前处于暂停态，请点击继续运行后再输入\r\n'
                     });
                 } catch (_) { }
@@ -11590,7 +11654,7 @@ async function sendDebugInput(input) {
     }
 }
 
-function enqueueBreakpointChange(change) {
+function enqueueBreakpointChange(change: (session: GDBDebugger) => Promise<unknown>) {
     const session = gdbDebugger;
     const task = breakpointChanges.then(() => {
         if (!session || session !== gdbDebugger || !session.isRunning || session.programExited) {
@@ -11598,19 +11662,19 @@ function enqueueBreakpointChange(change) {
         }
         return change(session);
     });
-    breakpointChanges = task.catch(() => {});
+    breakpointChanges = task.catch(() => { });
     return task;
 }
 
-function changeDebugBreakpoint(breakpoint, add) {
+function changeDebugBreakpoint(breakpoint: { file?: string; line?: string | number }, add: boolean) {
     const { file, line } = breakpoint || {};
-    if (typeof file !== 'string' || !path.isAbsolute(file) || !Number.isSafeInteger(line) || line <= 0) {
+    if (typeof file !== 'string' || !path.isAbsolute(file) || !Number.isSafeInteger(line) || (line as number) <= 0) {
         return Promise.reject(new Error('无效的断点位置。'));
     }
     return enqueueBreakpointChange(async session => {
-        const key = breakpointKey(file, line);
+        const key = breakpointKey(file, line as number);
         const active = session.getBreakpoints().filter(point => breakpointKey(point.file, point.line) === key);
-        if (add && !active.length) await session.setBreakpoint(file, line);
+        if (add && !active.length) await session.setBreakpoint(file, line as number);
         if (!add) {
             for (const point of active) await session.removeBreakpoint(point.number);
         }
@@ -11618,17 +11682,17 @@ function changeDebugBreakpoint(breakpoint, add) {
     });
 }
 
-function addBreakpoint(breakpoint) { return changeDebugBreakpoint(breakpoint, true); }
-function removeBreakpoint(breakpoint) { return changeDebugBreakpoint(breakpoint, false); }
+function addBreakpoint(breakpoint: { file?: string; line?: string | number }) { return changeDebugBreakpoint(breakpoint, true); }
+function removeBreakpoint(breakpoint: { file?: string; line?: string | number }) { return changeDebugBreakpoint(breakpoint, false); }
 
 async function getDebugVariables() {
-    if (!gdbDebugger || !gdbDebugger.isRunning) {
+    if (!gdbDebugger || !gdbDebugger?.isRunning) {
         throw new Error('调试器未运行');
     }
 
     try {
-        const updated = await gdbDebugger.updateVariables();
-        const variables = gdbDebugger.getVariables();
+        const updated = await gdbDebugger?.updateVariables();
+        const variables = (gdbDebugger as GDBDebugger).getVariables();
         return {
             local: variables.local || {},
             global: variables.global || {},
@@ -11641,13 +11705,13 @@ async function getDebugVariables() {
 }
 
 async function getDebugCallStack() {
-    if (!gdbDebugger || !gdbDebugger.isRunning) {
+    if (!gdbDebugger || !gdbDebugger?.isRunning) {
         throw new Error('调试器未运行');
     }
 
     try {
-        await gdbDebugger.updateCallStack();
-        return gdbDebugger.getCallStack();
+        await gdbDebugger?.updateCallStack();
+        return gdbDebugger?.getCallStack();
 
     } catch (error) {
         logError('获取调用堆栈失败:', error);
