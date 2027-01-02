@@ -1,4 +1,7 @@
 class BackupSettings {
+    settings: Record<string, unknown>;
+    _saving: boolean;
+    latestInfoEl: HTMLElement | null = null;
     constructor() {
         this.settings = {
             autoBackupSettings: false,
@@ -25,24 +28,25 @@ class BackupSettings {
     setupThemeListener() {
         if (window.electronIPC && window.electronIPC.on) {
             window.electronIPC.on('theme-changed', (_event, theme) => {
-                this.applyTheme(theme);
+                this.applyTheme(theme as string);
             });
         }
 
         if (window.electronIPC && window.electronIPC.on) {
             window.electronIPC.on('settings-imported', (_event, allSettings) => {
-                if (allSettings && typeof allSettings.autoBackupSettings === 'boolean') {
-                    this.settings.autoBackupSettings = allSettings.autoBackupSettings;
+                const s = allSettings as { autoBackupSettings?: boolean } | undefined;
+                if (s && typeof s.autoBackupSettings === 'boolean') {
+                    this.settings.autoBackupSettings = s.autoBackupSettings;
                     this.updateUI();
                 }
             });
         }
     }
 
-    applyTheme(theme) {
+    applyTheme(theme: string) {
         this.settings.theme = theme || 'dark';
-        document.body.setAttribute('data-theme', this.settings.theme);
-        document.documentElement.setAttribute('data-theme', this.settings.theme);
+        document.body.setAttribute('data-theme', this.settings.theme as string);
+        document.documentElement.setAttribute('data-theme', this.settings.theme as string);
     }
 
     setupEventListeners() {
@@ -77,7 +81,7 @@ class BackupSettings {
 
     async loadSettings() {
         try {
-            let allSettings = null;
+            let allSettings: Record<string, unknown> | null = null;
             if (window.electronAPI && window.electronAPI.getAllSettings) {
                 allSettings = await window.electronAPI.getAllSettings();
             } else if (typeof require !== 'undefined') {
@@ -88,7 +92,7 @@ class BackupSettings {
             if (allSettings) {
                 this.settings.autoBackupSettings = allSettings.autoBackupSettings === true;
                 if (allSettings.theme) {
-                    this.applyTheme(allSettings.theme);
+                    this.applyTheme(allSettings.theme as string);
                 }
             }
         } catch (error) {
@@ -97,13 +101,13 @@ class BackupSettings {
     }
 
     updateUI() {
-        const autoBackupCheckbox = document.getElementById('auto-backup-settings');
+        const autoBackupCheckbox = document.getElementById('auto-backup-settings') as HTMLInputElement;
         if (autoBackupCheckbox) {
             autoBackupCheckbox.checked = this.settings.autoBackupSettings === true;
         }
     }
 
-    updateLatestInfoText(text) {
+    updateLatestInfoText(text: string) {
         if (this.latestInfoEl) {
             this.latestInfoEl.textContent = text;
         }
@@ -135,7 +139,7 @@ class BackupSettings {
     }
 
     collectSettings() {
-        const autoBackupCheckbox = document.getElementById('auto-backup-settings');
+        const autoBackupCheckbox = document.getElementById('auto-backup-settings') as HTMLInputElement;
         return {
             autoBackupSettings: !!autoBackupCheckbox?.checked
         };
@@ -146,7 +150,7 @@ class BackupSettings {
         this._saving = true;
         try {
             const newSettings = this.collectSettings();
-            let result = null;
+            let result: { success?: boolean; error?: string } | null = null;
             if (window.electronAPI && window.electronAPI.updateSettings) {
                 result = await window.electronAPI.updateSettings(newSettings);
             } else if (typeof require !== 'undefined') {
@@ -165,7 +169,7 @@ class BackupSettings {
                 this.showMessage((window.i18n ? window.i18n.t('backup.saveFail', {error: errorMsg}) : 'Failed to save settings: ' + errorMsg), 'error');
             }
         } catch (error) {
-            this.showMessage((window.i18n ? window.i18n.t('backup.saveFailSimple', {error: error.message}) : 'Failed to save settings: ' + error.message), 'error');
+            this.showMessage((window.i18n ? window.i18n.t('backup.saveFailSimple', {error: (error as Error).message}) : 'Failed to save settings: ' + (error as Error).message), 'error');
         } finally {
             this._saving = false;
         }
@@ -250,14 +254,14 @@ class BackupSettings {
         return true;
     }
 
-    async confirmDialog(title, message) {
+    async confirmDialog(title: string, message: string) {
         if (window.dialogManager?.showConfirmDialog) {
             return await window.dialogManager.showConfirmDialog(title, message);
         }
         return window.confirm(message);
     }
 
-    showMessage(message, type = 'info') {
+    showMessage(message: string, type = 'info') {
         const messageDiv = document.createElement('div');
         messageDiv.className = `message-toast ${type}`;
         messageDiv.textContent = message;
@@ -285,7 +289,7 @@ class BackupSettings {
                 messageDiv.style.backgroundColor = '#2196F3';
         }
 
-        document.body.appendChild(messageDiv);
+        document.body.appendChild(messageDiv as Node);
 
         requestAnimationFrame(() => {
             messageDiv.style.opacity = '1';
@@ -295,12 +299,14 @@ class BackupSettings {
             messageDiv.style.opacity = '0';
             setTimeout(() => {
                 if (messageDiv.parentNode) {
-                    messageDiv.parentNode.removeChild(messageDiv);
+                    messageDiv.parentNode.removeChild(messageDiv as Node);
                 }
             }, 300);
         }, 3000);
     }
 }
+
+export default BackupSettings;
 
 window.addEventListener('DOMContentLoaded', () => {
     new BackupSettings();

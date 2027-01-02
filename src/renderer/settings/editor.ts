@@ -1,4 +1,98 @@
+interface ClangFormatStyle {
+    BasedOnStyle: string;
+    IndentWidth: number;
+    TabWidth: number;
+    UseTab: string;
+    ColumnLimit: number;
+    BreakBeforeBraces: string;
+    AllowShortIfStatementsOnASingleLine: string;
+    AllowShortFunctionsOnASingleLine: string;
+    IndentCaseLabels: boolean;
+    PointerAlignment: string;
+    SpaceBeforeParens: string;
+    SortIncludes: boolean;
+    AlignConsecutiveAssignments: boolean;
+    AlignConsecutiveDeclarations: boolean;
+    formatterIndentStyle?: string;
+}
+
+interface EditorSettingsState {
+    font: string;
+    fontSize: number;
+    terminalFontSize: number;
+    syntaxCheckEnabled: boolean;
+    lineHeight: number;
+    theme: string;
+    syntaxColorsByTheme: Record<string, unknown>;
+    syntaxFontStyles: Record<string, unknown>;
+    unifiedPreprocessorColor: boolean;
+    tabSize: number;
+    formatterIndentStyle: string;
+    wordWrap?: boolean;
+    foldingEnabled: boolean;
+    stickyScrollEnabled: boolean;
+    fontLigaturesEnabled: boolean;
+    bracketMatching?: boolean;
+    highlightCurrentLine?: boolean;
+    autoSave: boolean;
+    autoSaveInterval: number;
+    autoOpenLastWorkspace: boolean;
+    receiveBetaUpdates: boolean;
+    glassEffectEnabled: boolean;
+    markdownMode: string;
+    keybindings: Record<string, string>;
+    language?: string;
+    terminalStartupCommand?: string;
+    windowOpacity?: number;
+    backgroundImage?: string;
+    clangFormatStyle?: ClangFormatStyle;
+    clangFormatRaw?: string;
+    [key: string]: unknown;
+}
+
+interface LoadedAppSettings {
+    language?: string;
+    font?: string;
+    fontSize?: number;
+    terminalFontSize?: number;
+    terminalStartupCommand?: string;
+    syntaxCheckEnabled?: boolean;
+    lineHeight?: number;
+    theme?: string;
+    syntaxColorsByTheme?: Record<string, unknown>;
+    syntaxColors?: Record<string, unknown>;
+    syntaxFontStyles?: Record<string, unknown>;
+    unifiedPreprocessorColor?: boolean;
+    tabSize?: number;
+    formatterIndentStyle?: string;
+    clangFormatStyle?: string | null;
+    clangFormat?: string | null;
+    clangFormatRaw?: string;
+    fontLigaturesEnabled?: boolean;
+    foldingEnabled?: boolean;
+    stickyScrollEnabled?: boolean;
+    enableAutoCompletion?: boolean;
+    autoSave?: boolean;
+    autoSaveInterval?: number;
+    autoOpenLastWorkspace?: boolean;
+    receiveBetaUpdates?: boolean;
+    glassEffectEnabled?: boolean;
+    windowOpacity?: number;
+    backgroundImage?: string;
+    markdownMode?: string;
+    keybindings?: Record<string, string>;
+    [key: string]: unknown;
+}
+
 class EditorSettings {
+    settings: EditorSettingsState;
+    _initialLoadedSettings: Record<string, unknown> | null = null;
+    _saved: boolean;
+    _clangFormatRawDirty: boolean;
+    _clangFormatControlsDirty: boolean;
+    keybindingSchema: Array<{ key: string; labelKey: string; label: string }>;
+    opacityTimeout: ReturnType<typeof setTimeout> | null = null;
+    previewTimeout: ReturnType<typeof setTimeout> | null = null;
     constructor() {
         this.settings = {
             font: 'Consolas, "Courier New", monospace',
@@ -36,7 +130,7 @@ class EditorSettings {
         this.keybindingSchema = this.getKeybindingSchema();
     }
 
-    getDefaultKeybindings() {
+    getDefaultKeybindings(): Record<string, string> {
         const isMacPlatform = (() => {
             try {
                 const platform = String(window.process?.platform || navigator?.platform || '').toLowerCase();
@@ -120,7 +214,7 @@ class EditorSettings {
         ];
     }
 
-    getDefaultClangFormatStyle() {
+    getDefaultClangFormatStyle(): ClangFormatStyle {
         return {
             BasedOnStyle: 'LLVM',
             IndentWidth: 4,
@@ -139,18 +233,18 @@ class EditorSettings {
         };
     }
 
-    normalizeClangFormatStyle(raw = null) {
+    normalizeClangFormatStyle(raw: Partial<ClangFormatStyle> | Record<string, unknown> | string | null | undefined = null): ClangFormatStyle {
         const defaults = this.getDefaultClangFormatStyle();
-        const normalized = { ...defaults };
+        const normalized: ClangFormatStyle = { ...defaults };
         if (!raw || typeof raw !== 'object') {
             return normalized;
         }
 
-        const toInt = (value, fallback) => {
-            const parsed = parseInt(value, 10);
+        const toInt = (value: unknown, fallback: number): number => {
+            const parsed = parseInt(value as string, 10);
             return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
         };
-        const toBool = (value, fallback) => {
+        const toBool = (value: unknown, fallback: boolean): boolean => {
             if (typeof value === 'boolean') return value;
             if (typeof value === 'string') {
                 const lowered = value.trim().toLowerCase();
@@ -159,10 +253,10 @@ class EditorSettings {
             }
             return fallback;
         };
-        const toEnum = (value, allowed, fallback) => {
+        const toEnum = (value: unknown, allowed: string[], fallback: string): string => {
             const rawValue = String(value || '').trim();
             if (!rawValue) return fallback;
-            const matched = allowed.find((item) => item.toLowerCase() === rawValue.toLowerCase());
+            const matched = allowed.find((item: string) => item.toLowerCase() === rawValue.toLowerCase());
             return matched || fallback;
         };
 
@@ -193,8 +287,8 @@ class EditorSettings {
         return normalized;
     }
 
-    parseClangFormatText(text = '') {
-        const parsed = {};
+    parseClangFormatText(text = ''): Record<string, unknown> {
+        const parsed: Record<string, unknown> = {};
         String(text || '').split(/\r?\n/).forEach((line) => {
             const trimmed = line.trim();
             if (!trimmed || trimmed.startsWith('#') || trimmed === '---' || trimmed === '...') {
@@ -205,23 +299,26 @@ class EditorSettings {
                 return;
             }
             const key = match[1];
-            let value = match[2].trim();
+            let value: string = match[2].trim();
             if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
                 value = value.slice(1, -1);
             }
             if (/^(true|false)$/i.test(value)) {
-                value = value.toLowerCase() === 'true';
-            } else if (/^-?\d+$/.test(value)) {
-                value = parseInt(value, 10);
+                parsed[key] = value.toLowerCase() === 'true';
+                return;
+            }
+            if (/^-?\d+$/.test(value)) {
+                parsed[key] = parseInt(value, 10);
+                return;
             }
             parsed[key] = value;
         });
         return parsed;
     }
 
-    generateClangFormatText(style = null) {
+    generateClangFormatText(style: ClangFormatStyle | null | undefined = null): string {
         const normalized = this.normalizeClangFormatStyle(style || this.settings.clangFormatStyle || this.getDefaultClangFormatStyle());
-        const serialize = (value) => {
+        const serialize = (value: string | number | boolean) => {
             if (typeof value === 'boolean') return value ? 'true' : 'false';
             if (typeof value === 'number') return String(value);
             const text = String(value || '');
@@ -249,16 +346,16 @@ class EditorSettings {
         ].join('\n');
     }
 
-    applyClangFormatStyleToUI(style = null, options = {}) {
+    applyClangFormatStyleToUI(style: ClangFormatStyle | null | undefined = null, options: Record<string, unknown> = {}) {
         const normalized = this.normalizeClangFormatStyle(style || this.settings.clangFormatStyle || this.getDefaultClangFormatStyle());
         const rawTextOverride = Object.prototype.hasOwnProperty.call(options || {}, 'rawText') ? options.rawText : undefined;
-        const mapValue = (id, value) => {
+        const mapValue = (id: string, value: unknown) => {
             const element = document.getElementById(id);
             if (element) {
                 element.value = String(value);
             }
         };
-        const mapChecked = (id, value) => {
+        const mapChecked = (id: string, value: unknown) => {
             const element = document.getElementById(id);
             if (element) {
                 element.checked = !!value;
@@ -289,10 +386,10 @@ class EditorSettings {
         if (this._clangFormatControlsDirty && !this._clangFormatRawDirty) {
             return this.normalizeClangFormatStyle({
                 BasedOnStyle: document.getElementById('clang-format-based-on-style')?.value || 'LLVM',
-                IndentWidth: parseInt(document.getElementById('clang-format-indent-width')?.value, 10) || 4,
-                TabWidth: parseInt(document.getElementById('clang-format-tab-width')?.value, 10) || 4,
+                IndentWidth: parseInt(String(document.getElementById('clang-format-indent-width')?.value || ''), 10) || 4,
+                TabWidth: parseInt(String(document.getElementById('clang-format-tab-width')?.value || ''), 10) || 4,
                 UseTab: document.getElementById('clang-format-use-tab')?.value || 'Never',
-                ColumnLimit: parseInt(document.getElementById('clang-format-column-limit')?.value, 10) || 0,
+                ColumnLimit: parseInt(String(document.getElementById('clang-format-column-limit')?.value || ''), 10) || 0,
                 BreakBeforeBraces: document.getElementById('clang-format-break-before-braces')?.value || 'Attach',
                 AllowShortIfStatementsOnASingleLine: 'Never',
                 AllowShortFunctionsOnASingleLine: 'Empty',
@@ -310,21 +407,24 @@ class EditorSettings {
             return this.normalizeClangFormatStyle(parsed);
         }
 
-        const readNumber = (id, fallback) => {
+        const readNumber = (id: string, fallback: number): number => {
             const element = document.getElementById(id);
             if (!element) {
                 return fallback;
             }
-            const parsed = parseInt(element.value, 10);
+            const parsed = parseInt(String(element.value || ''), 10);
             return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
         };
-        const readCheckbox = (id, fallback) => {
+        const readCheckbox = (id: string, fallback: boolean): boolean => {
             const element = document.getElementById(id);
             return element ? !!element.checked : fallback;
         };
-        const readValue = (id, fallback) => {
+        const readValue = (id: string, fallback: string): string => {
             const element = document.getElementById(id);
-            return element && element.value ? element.value : fallback;
+            if (element && element.value) {
+                return element.value;
+            }
+            return fallback;
         };
 
         return this.normalizeClangFormatStyle({
@@ -359,20 +459,21 @@ class EditorSettings {
                     { name: 'All Files', extensions: ['*'] }
                 ]
             });
-            if (!result || result.canceled || !result.filePaths || result.filePaths.length === 0) {
+            const dialogResult = result as { canceled?: boolean; filePaths?: string[] } | null | undefined;
+            if (!dialogResult || dialogResult.canceled || !dialogResult.filePaths || dialogResult.filePaths.length === 0) {
                 return;
             }
-            const filePath = result.filePaths[0];
+            const filePath = dialogResult.filePaths[0];
             const content = await window.electronAPI.readFileContent(filePath);
             this.loadClangFormatFromText(String(content || ''));
             this.showMessage((window.i18n ? window.i18n.t('message.importSuccess') : '已导入 .clang-format'), 'success');
         } catch (error) {
             logError('导入 .clang-format 失败:', error);
-            this.showMessage((window.i18n ? window.i18n.t('message.importFailed', {msg: error.message}) : '导入 .clang-format 失败：' + error.message), 'error');
+            this.showMessage((window.i18n ? window.i18n.t('message.importFailed', {msg: (error as { message: string }).message}) : '导入 .clang-format 失败：' + (error as { message: string }).message), 'error');
         }
     }
 
-    loadClangFormatFromText(text) {
+    loadClangFormatFromText(text: string) {
         const parsed = this.parseClangFormatText(text);
         const normalized = this.normalizeClangFormatStyle(parsed);
         this.settings.clangFormatStyle = normalized;
@@ -409,7 +510,7 @@ class EditorSettings {
             this.showMessage((window.i18n ? window.i18n.t('message.exportSuccess') : '已写入 .clang-format'), 'success');
         } catch (error) {
             logError('写入 .clang-format 失败:', error);
-            this.showMessage((window.i18n ? window.i18n.t('message.exportFailed', {msg: error.message}) : '写入 .clang-format 失败：' + error.message), 'error');
+            this.showMessage((window.i18n ? window.i18n.t('message.exportFailed', {msg: (error as { message: string }).message}) : '写入 .clang-format 失败：' + (error as { message: string }).message), 'error');
         }
     }
 
@@ -492,7 +593,7 @@ class EditorSettings {
         }
     }
 
-    normalizeThemeKey(theme) {
+    normalizeThemeKey(theme: unknown): string {
         const raw = (typeof theme === 'string' && theme.trim()) ? theme.trim() : 'dark';
         return raw;
     }
@@ -515,7 +616,7 @@ class EditorSettings {
         ];
     }
 
-    getDefaultSyntaxColors(theme = 'dark') {
+    getDefaultSyntaxColors(theme = 'dark'): Record<string, string> {
         const themeKey = this.normalizeThemeKey(theme);
         const presets = {
             dark: {
@@ -639,11 +740,11 @@ class EditorSettings {
                 variable: '#f8f8f2'
             }
         };
-        return { ...(presets[themeKey] || presets.dark) };
+        return { ...((presets as Record<string, Record<string, string>>)[themeKey] || presets.dark) };
     }
 
-    getDefaultSyntaxFontStyles() {
-        const styles = {};
+    getDefaultSyntaxFontStyles(): Record<string, { bold: boolean; italic: boolean }> {
+        const styles: Record<string, { bold: boolean; italic: boolean }> = {};
         this.getSyntaxTokenKeys().forEach((key) => {
             styles[key] = { bold: false, italic: false };
         });
@@ -651,7 +752,7 @@ class EditorSettings {
         return styles;
     }
 
-    normalizeHexColor(color, fallback = '#c586c0') {
+    normalizeHexColor(color: unknown, fallback: string = '#c586c0'): string {
         if (typeof color !== 'string') {
             return fallback;
         }
@@ -662,20 +763,20 @@ class EditorSettings {
         return fallback;
     }
 
-    resolveSyntaxTokenValue(raw, key, legacyKeys = []) {
+    resolveSyntaxTokenValue(raw: unknown, key: string, legacyKeys: string[] = []): unknown {
         if (!raw || typeof raw !== 'object') {
             return undefined;
         }
         const candidates = [key, ...legacyKeys];
         for (const candidate of candidates) {
             if (Object.prototype.hasOwnProperty.call(raw, candidate)) {
-                return raw[candidate];
+                return (raw as Record<string, unknown>)[candidate];
             }
         }
         return undefined;
     }
 
-    normalizeSyntaxColors(raw, theme = 'dark') {
+    normalizeSyntaxColors(raw: unknown, theme: string = 'dark'): Record<string, string> {
         const defaults = this.getDefaultSyntaxColors(theme);
         const normalized = { ...defaults };
         if (raw && typeof raw === 'object') {
@@ -687,42 +788,42 @@ class EditorSettings {
         return normalized;
     }
 
-    normalizeSyntaxFontStyles(raw) {
+    normalizeSyntaxFontStyles(raw: unknown): Record<string, { bold: boolean; italic: boolean }> {
         const defaults = this.getDefaultSyntaxFontStyles();
-        const normalized = JSON.parse(JSON.stringify(defaults));
+        const normalized: Record<string, { bold: boolean; italic: boolean }> = JSON.parse(JSON.stringify(defaults));
         if (raw && typeof raw === 'object') {
             Object.keys(defaults).forEach((key) => {
                 const legacyKeys = key === 'variable' ? ['localVariable', 'globalVariable'] : [];
                 const style = this.resolveSyntaxTokenValue(raw, key, legacyKeys);
                 if (style && typeof style === 'object') {
-                    normalized[key].bold = !!style.bold;
-                    normalized[key].italic = !!style.italic;
+                    normalized[key].bold = !!(style as { bold?: unknown }).bold;
+                    normalized[key].italic = !!(style as { italic?: unknown }).italic;
                 }
             });
         }
         return normalized;
     }
 
-    normalizeSyntaxColorsByTheme(raw) {
-        const normalized = {};
+    normalizeSyntaxColorsByTheme(raw: unknown): Record<string, Record<string, string>> {
+        const normalized: Record<string, Record<string, string>> = {};
         if (!raw || typeof raw !== 'object') {
             return normalized;
         }
-        Object.keys(raw).forEach((themeKey) => {
-            if (!raw[themeKey] || typeof raw[themeKey] !== 'object') {
+        Object.keys(raw as Record<string, unknown>).forEach((themeKey) => {
+            if (!(raw as Record<string, unknown>)[themeKey] || typeof (raw as Record<string, unknown>)[themeKey] !== 'object') {
                 return;
             }
-            normalized[this.normalizeThemeKey(themeKey)] = this.normalizeSyntaxColors(raw[themeKey], themeKey);
+            normalized[this.normalizeThemeKey(themeKey)] = this.normalizeSyntaxColors((raw as Record<string, unknown>)[themeKey], themeKey);
         });
         return normalized;
     }
 
-    areSyntaxColorsEqual(left, right) {
+    areSyntaxColorsEqual(left: Record<string, string>, right: Record<string, string>): boolean {
         const keys = this.getSyntaxTokenKeys();
         return keys.every((key) => left[key] === right[key]);
     }
 
-    areSyntaxFontStylesEqual(left, right) {
+    areSyntaxFontStylesEqual(left: Record<string, { bold: boolean; italic: boolean }>, right: Record<string, { bold: boolean; italic: boolean }>): boolean {
         const keys = this.getSyntaxTokenKeys();
         return keys.every((key) => !!left[key]?.bold === !!right[key]?.bold && !!left[key]?.italic === !!right[key]?.italic);
     }
@@ -750,11 +851,11 @@ class EditorSettings {
         return defaults;
     }
 
-    setThemeSyntaxColorOverride(theme, colors, targetByTheme = null) {
+    setThemeSyntaxColorOverride(theme: string, colors: unknown, targetByTheme: Record<string, unknown> | null = null) {
         const themeKey = this.normalizeThemeKey(theme);
         const defaults = this.getDefaultSyntaxColors(themeKey);
         const normalizedColors = this.normalizeSyntaxColors(colors, themeKey);
-        const byTheme = targetByTheme || this.settings.syntaxColorsByTheme || {};
+        const byTheme: Record<string, unknown> = targetByTheme || this.settings.syntaxColorsByTheme || {};
         if (this.areSyntaxColorsEqual(normalizedColors, defaults)) {
             delete byTheme[themeKey];
         } else {
@@ -766,7 +867,7 @@ class EditorSettings {
         return byTheme;
     }
 
-    setSyntaxStyleOverride(styles) {
+    setSyntaxStyleOverride(styles: unknown) {
         const defaults = this.getDefaultSyntaxFontStyles();
         const normalizedStyles = this.normalizeSyntaxFontStyles(styles);
         if (this.areSyntaxFontStylesEqual(normalizedStyles, defaults)) {
@@ -784,7 +885,7 @@ class EditorSettings {
         this.setSyntaxStyleOverride(currentStyles);
     }
 
-    updateSyntaxColorUI(colors, theme = this.getCurrentThemeFromUI()) {
+    updateSyntaxColorUI(colors: unknown, theme: string = this.getCurrentThemeFromUI()) {
         const normalized = this.normalizeSyntaxColors(colors, theme);
         const normalizedStyles = this.getEffectiveSyntaxStyles();
         Object.keys(normalized).forEach((key) => {
@@ -820,7 +921,8 @@ class EditorSettings {
         return result;
     }
 
-    getSyntaxStylesFromUI() {
+    // base 形态：函数体不使用该参数（base 为无参函数），保留形参以兼容调用点。
+    getSyntaxStylesFromUI(theme?: string) {
         const defaults = this.getDefaultSyntaxFontStyles();
         const result = JSON.parse(JSON.stringify(defaults));
         this.getSyntaxTokenKeys().forEach((key) => {
@@ -836,7 +938,7 @@ class EditorSettings {
         return this.normalizeSyntaxFontStyles(result);
     }
 
-    updateSyntaxPreview(colors = null, theme = this.getCurrentThemeFromUI(), styles = null) {
+    updateSyntaxPreview(colors: Record<string, string> | null | undefined = null, theme = this.getCurrentThemeFromUI(), styles: Record<string, { bold: boolean; italic: boolean }> | null | undefined = null) {
         const preview = document.getElementById('syntax-color-preview');
         if (!preview) {
             return;
@@ -850,7 +952,7 @@ class EditorSettings {
             preview.style.setProperty(`--syntax-${key}-style`, normalizedStyles[key]?.italic ? 'italic' : 'normal');
         });
 
-        const fontSelect = document.getElementById('editor-font');
+        const fontSelect = document.getElementById('editor-font') as HTMLSelectElement;
         const fontSizeInput = document.getElementById('editor-font-size');
         if (fontSelect && fontSelect.value) {
             preview.style.fontFamily = fontSelect.value;
@@ -863,7 +965,7 @@ class EditorSettings {
 
     bindSyntaxColorControls() {
         const defaults = this.getDefaultSyntaxColors(this.getCurrentThemeFromUI());
-        const bindColorPair = (key) => {
+        const bindColorPair = (key: string) => {
             const colorInput = document.getElementById(`syntax-color-${key}`);
             const textInput = document.getElementById(`syntax-color-${key}-text`);
             const boldInput = document.getElementById(`syntax-style-${key}-bold`);
@@ -872,16 +974,16 @@ class EditorSettings {
                 return;
             }
 
-            const normalizeDraftHex = (raw) => {
+            const normalizeDraftHex = (raw: unknown) => {
                 const body = String(raw || '').trim().replace(/^#/, '').replace(/[^0-9a-fA-F]/g, '').slice(0, 6);
                 return body.toUpperCase();
             };
 
-            const formatDraftHex = (raw) => `#${normalizeDraftHex(raw)}`;
+            const formatDraftHex = (raw: unknown) => `#${normalizeDraftHex(raw)}`;
 
-            const hasFullHex = (raw) => normalizeDraftHex(raw).length === 6;
+            const hasFullHex = (raw: unknown) => normalizeDraftHex(raw).length === 6;
 
-            const commitTextColor = (fallbackColor) => {
+            const commitTextColor = (fallbackColor: unknown) => {
                 const currentTheme = this.getCurrentThemeFromUI();
                 const themeDefaults = this.getDefaultSyntaxColors(currentTheme);
                 const fallback = this.normalizeHexColor(fallbackColor, themeDefaults[key]);
@@ -1019,7 +1121,7 @@ class EditorSettings {
                 sections.forEach(section => section.classList.remove('active'));
                 
                 const targetId = item.getAttribute('data-target');
-                const targetSection = document.getElementById(targetId);
+                const targetSection = document.getElementById(targetId || '');
                 if (targetSection) {
                     targetSection.classList.add('active');
                 }
@@ -1042,9 +1144,12 @@ class EditorSettings {
             this.revertPreviewToLoadedSettings();
         });
 
-        document.getElementById('cancel-settings').addEventListener('click', () => {
-            this.cancelAndClose();
-        });
+        const cancelBtn = document.getElementById('cancel-settings');
+        if (cancelBtn) {
+            cancelBtn.addEventListener('click', () => {
+                this.cancelAndClose();
+            });
+        }
 
         const resetBtn = document.getElementById('reset-settings');
         if (resetBtn) {
@@ -1073,8 +1178,8 @@ class EditorSettings {
         const autoSaveCheckbox = document.getElementById('editor-auto-save-enabled');
         const autoSaveIntervalInput = document.getElementById('editor-auto-save-interval');
         if (autoSaveCheckbox && autoSaveIntervalInput) {
-            autoSaveCheckbox.addEventListener('change', (e) => {
-                this.toggleAutoSaveInterval(autoSaveIntervalInput, e.target.checked);
+            autoSaveCheckbox.addEventListener('change', () => {
+                this.toggleAutoSaveInterval(autoSaveIntervalInput, autoSaveCheckbox.checked);
                 this.notifyMainWindowPreview();
             });
             autoSaveIntervalInput.addEventListener('input', () => {
@@ -1120,14 +1225,16 @@ class EditorSettings {
         const opacityInput = document.getElementById('editor-opacity');
         const opacityValue = document.getElementById('editor-opacity-value');
         if (opacityInput && opacityValue) {
-            opacityInput.addEventListener('input', (e) => {
-                const transparency = Math.max(0, Math.min(0.8, parseFloat(e.target.value) || 0));
+            opacityInput.addEventListener('input', () => {
+                const transparency = Math.max(0, Math.min(0.8, parseFloat(opacityInput.value || '') || 0));
                 const windowOpacity = 1 - transparency;
                 opacityValue.textContent = Math.round(transparency * 100) + '%';
                 // 实时预览透明度
                 if (window.electronAPI && window.electronAPI.updateSettings) {
                     // 简单的防抖
-                    clearTimeout(this.opacityTimeout);
+                    if (this.opacityTimeout) {
+                        clearTimeout(this.opacityTimeout);
+                    }
                     this.opacityTimeout = setTimeout(() => {
                         window.electronAPI.updateSettings({ windowOpacity });
                     }, 100);
@@ -1156,8 +1263,8 @@ class EditorSettings {
                         properties: ['openFile']
                     });
                     
-                    if (!result.canceled && result.filePaths.length > 0) {
-                        bgImageInput.value = result.filePaths[0];
+                    if (!(result as { canceled?: boolean; filePaths?: string[] }).canceled && (result as { filePaths: string[] }).filePaths.length > 0) {
+                        bgImageInput.value = (result as { filePaths: string[] }).filePaths[0];
                     }
                 }
             });
@@ -1171,7 +1278,7 @@ class EditorSettings {
         }
     }
 
-    toggleAutoSaveInterval(inputElement, enabled) {
+    toggleAutoSaveInterval(inputElement: HTMLElement | null, enabled: boolean | undefined) {
         if (!inputElement) return;
         inputElement.disabled = !enabled;
     }
@@ -1212,7 +1319,7 @@ class EditorSettings {
         }
     }
 
-    applyTheme(theme) {
+    applyTheme(theme: string) {
         logInfo('应用主题到编辑器设置页面:', theme);
 
         document.body.setAttribute('data-theme', theme);
@@ -1223,8 +1330,8 @@ class EditorSettings {
         const fontSizeInput = document.getElementById('editor-font-size');
         logInfo('字体大小输入框元素:', fontSizeInput);
         if (fontSizeInput) {
-            fontSizeInput.addEventListener('input', (e) => {
-                const newFontSize = parseInt(e.target.value);
+            fontSizeInput.addEventListener('input', () => {
+                const newFontSize = parseInt(fontSizeInput.value || '');
                 logInfo('字体大小输入变化:', { oldValue: this.settings.fontSize, newValue: newFontSize });
                 this.updatePreview();
                 this.updateSyntaxPreview();
@@ -1244,8 +1351,8 @@ class EditorSettings {
 
         const fontSelect = document.getElementById('editor-font');
         if (fontSelect) {
-            fontSelect.addEventListener('change', (e) => {
-                logInfo('字体选择变化:', { oldValue: this.settings.font, newValue: e.target.value });
+            fontSelect.addEventListener('change', () => {
+                logInfo('字体选择变化:', { oldValue: this.settings.font, newValue: fontSelect.value });
                 this.updatePreview();
                 this.updateSyntaxPreview();
                 this.notifyMainWindowPreview();
@@ -1268,7 +1375,7 @@ class EditorSettings {
 
     }
 
-    normalizeKeybindings(raw) {
+    normalizeKeybindings(raw: unknown): Record<string, string> {
         const defaults = this.getDefaultKeybindings();
         const normalized = { ...defaults };
         const editableKeys = new Set(this.getEditableKeybindingKeys());
@@ -1277,7 +1384,7 @@ class EditorSettings {
                 if (!editableKeys.has(key)) {
                     return;
                 }
-                const val = raw[key];
+                const val = (raw as Record<string, unknown>)[key];
                 if (typeof val === 'string' && val.trim()) {
                     normalized[key] = val.trim();
                 }
@@ -1310,7 +1417,9 @@ class EditorSettings {
             input.type = 'text';
             input.className = 'keybinding-input';
             input.value = current[item.key] || defaults[item.key];
-            input.dataset.keybindingKey = item.key;
+            if (input.dataset) {
+                input.dataset.keybindingKey = item.key;
+            }
             input.placeholder = defaults[item.key];
 
             const reset = document.createElement('button');
@@ -1320,10 +1429,10 @@ class EditorSettings {
                 input.value = defaults[item.key];
             });
 
-            row.appendChild(label);
-            row.appendChild(input);
-            row.appendChild(reset);
-            container.appendChild(row);
+            row.appendChild(label as Node);
+            row.appendChild(input as Node);
+            row.appendChild(reset as Node);
+            container.appendChild(row as Node);
         });
     }
 
@@ -1335,12 +1444,13 @@ class EditorSettings {
 
     updatePreview() {
         const currentSettings = this.collectSettings();
-        const preview = document.querySelector('.settings-preview');
+        const qs = document.querySelector;
+        const preview = qs ? (qs.call(document, '.settings-preview') as HTMLElement | null) : null;
         if (preview) {
-            preview.style.fontFamily = currentSettings.font;
-            preview.style.fontSize = currentSettings.fontSize + 'px';
+            preview.style.fontFamily = currentSettings.font || '';
+            preview.style.fontSize = `${currentSettings.fontSize}px`;
             if (currentSettings.lineHeight && currentSettings.lineHeight > 0) {
-                preview.style.lineHeight = currentSettings.lineHeight + 'px';
+                preview.style.lineHeight = `${currentSettings.lineHeight}px`;
             } else {
                 preview.style.lineHeight = '';
             }
@@ -1348,12 +1458,12 @@ class EditorSettings {
 
         const codeExamples = document.querySelectorAll('.code-example, pre, code');
         codeExamples.forEach(element => {
-            element.style.fontFamily = currentSettings.font;
-            element.style.fontSize = currentSettings.fontSize + 'px';
+            (element as HTMLElement).style.fontFamily = currentSettings.font || '';
+            (element as HTMLElement).style.fontSize = `${currentSettings.fontSize}px`;
             if (currentSettings.lineHeight && currentSettings.lineHeight > 0) {
-                element.style.lineHeight = currentSettings.lineHeight + 'px';
+                (element as HTMLElement).style.lineHeight = `${currentSettings.lineHeight}px`;
             } else {
-                element.style.lineHeight = '';
+                (element as HTMLElement).style.lineHeight = '';
             }
         });
     }
@@ -1363,7 +1473,9 @@ class EditorSettings {
             const previewSettings = this.collectSettings();
             logInfo('实时预览设置变更:', previewSettings);
 
-            clearTimeout(this.previewTimeout);
+            if (this.previewTimeout) {
+                clearTimeout(this.previewTimeout);
+            }
             this.previewTimeout = setTimeout(() => {
                 if (window.electronAPI && window.electronAPI.sendSettingsPreview) {
                     logInfo('通过IPC发送预览设置到主进程');
@@ -1383,7 +1495,9 @@ class EditorSettings {
             if (this._saved) return;
             if (!this._initialLoadedSettings) return;
             if (window.electronAPI && window.electronAPI.sendSettingsPreview) {
-                clearTimeout(this.previewTimeout);
+                if (this.previewTimeout) {
+                    clearTimeout(this.previewTimeout);
+                }
                 window.electronAPI.sendSettingsPreview(this._initialLoadedSettings);
             }
         } catch (error) {
@@ -1397,7 +1511,7 @@ class EditorSettings {
     }
     async loadSettings() {
         try {
-            let allSettings = null;
+            let allSettings: LoadedAppSettings | null = null;
 
             if (window.electronAPI && window.electronAPI.getAllSettings) {
                 try {
@@ -1495,6 +1609,7 @@ class EditorSettings {
                     clangFormatRaw: this.generateClangFormatText(),
                     stickyScrollEnabled: true,
                     foldingEnabled: true,
+                    fontLigaturesEnabled: true,
                     enableAutoCompletion: true,
                     autoSave: true,
                     autoSaveInterval: 60000,
@@ -1526,6 +1641,7 @@ class EditorSettings {
                 clangFormatRaw: this.generateClangFormatText(),
                 stickyScrollEnabled: true,
                 foldingEnabled: true,
+                fontLigaturesEnabled: true,
                 enableAutoCompletion: true,
                 autoSave: true,
                 autoSaveInterval: 60000,
@@ -1551,7 +1667,7 @@ class EditorSettings {
 
         fontSelect.innerHTML = `<option value="">${window.i18n ? window.i18n.t('settings.loadingFonts') : '正在加载字体...'}</option>`;
 
-        let availableFonts = [];
+        let availableFonts: string[] = [];
         if (window.fontDetector) {
             try {
                 if (typeof window.fontDetector.getAllAvailableFonts === 'function') {
@@ -1581,7 +1697,7 @@ class EditorSettings {
 
             option.style.fontFamily = `"${font}", monospace`;
 
-            fontSelect.appendChild(option);
+            fontSelect.appendChild(option as Node);
         });
 
         logInfo(`已加载 ${availableFonts.length} 个字体到选择器`);
@@ -1627,7 +1743,7 @@ class EditorSettings {
         const terminalFontSizeInput = document.getElementById('editor-terminal-font-size');
         const lineHeightInput = document.getElementById('editor-line-height');
 
-        const newSettings = {};
+        const newSettings: Partial<EditorSettingsState> = {};
 
         const languageSelect = document.getElementById('editor-language');
         if (languageSelect) {
@@ -1635,24 +1751,24 @@ class EditorSettings {
             if (langValue) newSettings.language = langValue;
         }
 
-        if (fontSelect) newSettings.font = fontSelect.value;
-        if (themeSelect) newSettings.theme = themeSelect.value;
+        if (fontSelect) newSettings.font = fontSelect.value || '';
+        if (themeSelect) newSettings.theme = themeSelect.value || '';
         if (fontSizeInput) {
-            const parsedFontSize = parseInt(fontSizeInput.value, 10);
+            const parsedFontSize = parseInt(fontSizeInput.value || '', 10);
             if (Number.isFinite(parsedFontSize) && parsedFontSize > 0) {
                 newSettings.fontSize = parsedFontSize;
             }
         }
         if (terminalFontSizeInput) {
-            const parsedTerminalFontSize = parseInt(terminalFontSizeInput.value, 10);
+            const parsedTerminalFontSize = parseInt(terminalFontSizeInput.value || '', 10);
             if (Number.isFinite(parsedTerminalFontSize) && parsedTerminalFontSize > 0) {
                 newSettings.terminalFontSize = parsedTerminalFontSize;
             }
         }
         const terminalStartupCommandInput = document.getElementById('editor-terminal-startup-command');
-        if (terminalStartupCommandInput) newSettings.terminalStartupCommand = terminalStartupCommandInput.value.trim();
+        if (terminalStartupCommandInput) newSettings.terminalStartupCommand = (terminalStartupCommandInput.value || '').trim();
         if (lineHeightInput) {
-            const parsedLineHeight = parseInt(lineHeightInput.value, 10);
+            const parsedLineHeight = parseInt(lineHeightInput.value || '', 10);
             newSettings.lineHeight = !Number.isNaN(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : 0;
         }
         const foldingCheckbox = document.getElementById('editor-folding');
@@ -1663,7 +1779,7 @@ class EditorSettings {
         if (ligaturesCheckbox) newSettings.fontLigaturesEnabled = !!ligaturesCheckbox.checked;
         const tabSizeInput = document.getElementById('editor-tab-size');
         if (tabSizeInput) {
-            const parsedTabSize = parseInt(tabSizeInput.value, 10);
+            const parsedTabSize = parseInt(tabSizeInput.value || '', 10);
             if (!Number.isNaN(parsedTabSize) && parsedTabSize > 0) {
                 newSettings.tabSize = parsedTabSize;
             }
@@ -1701,7 +1817,7 @@ class EditorSettings {
         }
         const autoSaveIntervalInput = document.getElementById('editor-auto-save-interval');
         if (autoSaveIntervalInput) {
-            const parsedInterval = parseInt(autoSaveIntervalInput.value, 10);
+            const parsedInterval = parseInt(autoSaveIntervalInput.value || '', 10);
             if (!Number.isNaN(parsedInterval) && parsedInterval > 0) {
                 newSettings.autoSaveInterval = parsedInterval * 1000;
             }
@@ -1709,7 +1825,7 @@ class EditorSettings {
 
         const opacityInput = document.getElementById('editor-opacity');
         if (opacityInput) {
-            const transparency = Math.max(0, Math.min(0.8, parseFloat(opacityInput.value) || 0));
+            const transparency = Math.max(0, Math.min(0.8, parseFloat(opacityInput.value || '') || 0));
             newSettings.windowOpacity = 1 - transparency;
         }
 
@@ -1720,7 +1836,7 @@ class EditorSettings {
 
         const bgImageInput = document.getElementById('editor-bg-image');
         if (bgImageInput) {
-            newSettings.backgroundImage = bgImageInput.value;
+            newSettings.backgroundImage = (bgImageInput as HTMLInputElement).value;
         }
 
         const currentTheme = this.normalizeThemeKey(newSettings.theme || this.settings.theme || 'dark');
@@ -1741,7 +1857,7 @@ class EditorSettings {
         const keybindingInputs = document.querySelectorAll('[data-keybinding-key]');
         const keybindings = this.normalizeKeybindings(this.settings.keybindings);
         keybindingInputs.forEach((input) => {
-            const key = input.dataset.keybindingKey;
+            const key = input.dataset?.keybindingKey;
             if (!key) return;
             if (!editableKeys.has(key)) return;
             const val = (input.value || '').trim();
@@ -1756,7 +1872,9 @@ class EditorSettings {
     }
 
     async saveSettings() {
-        clearTimeout(this.previewTimeout);
+        if (this.previewTimeout) {
+            clearTimeout(this.previewTimeout);
+        }
         try {
             const newSettings = this.collectSettings();
 
@@ -1777,7 +1895,7 @@ class EditorSettings {
                 requireAvailable: typeof require !== 'undefined'
             });
 
-            let result = null;
+            let result: { success?: boolean; error?: string } | null = null;
 
             if (window.electronAPI && window.electronAPI.updateSettings) {
                 try {
@@ -1843,8 +1961,8 @@ class EditorSettings {
             logError('保存编辑器设置失败:', error);
             this.showMessage(
                 window.i18n
-                    ? window.i18n.t('settings.saveFail', { error: error.message })
-                    : '保存设置失败：' + error.message,
+                    ? window.i18n.t('settings.saveFail', { error: (error as { message: string }).message })
+                    : '保存设置失败：' + (error as { message: string }).message,
                 'error'
             );
         }
@@ -1854,7 +1972,7 @@ class EditorSettings {
         try {
             if (window.electronAPI && window.electronAPI.resetSettings) {
                 const result = await window.electronAPI.resetSettings();
-                if (result.success) {
+                if (result?.success) {
                     await this.loadSettings();
                     this.renderKeybindingsUI();
                     this.updateUI();
@@ -1863,7 +1981,7 @@ class EditorSettings {
                         'success'
                     );
                 } else {
-                    const resetError = result.error || (window.i18n ? window.i18n.t('settings.unknownError') : '未知错误');
+                    const resetError = result?.error || (window.i18n ? window.i18n.t('settings.unknownError') : '未知错误');
                     this.showMessage(
                         window.i18n
                             ? window.i18n.t('settings.resetFail', { error: resetError })
@@ -1881,15 +1999,15 @@ class EditorSettings {
             logError('重置设置失败:', error);
             this.showMessage(
                 window.i18n
-                    ? window.i18n.t('settings.resetFail', { error: error.message })
-                    : '重置设置失败：' + error.message,
+                    ? window.i18n.t('settings.resetFail', { error: (error as { message: string }).message })
+                    : '重置设置失败：' + (error as { message: string }).message,
                 'error'
             );
         }
     }
 
     updateUI() {
-        const fontSelect = document.getElementById('editor-font');
+        const fontSelect = document.getElementById('editor-font') as HTMLSelectElement;
         const fontSizeInput = document.getElementById('editor-font-size');
         const terminalFontSizeInput = document.getElementById('editor-terminal-font-size');
         const lineHeightInput = document.getElementById('editor-line-height');
@@ -1935,7 +2053,7 @@ class EditorSettings {
                 fontValue = fontValue.split(',')[0].trim().replace(/["']/g, '');
             }
             const options = Array.from(fontSelect.options);
-            const matchingOption = options.find(option => option.value === fontValue);
+            const matchingOption = options.find((option: { value: unknown }) => option.value === fontValue);
             if (matchingOption) {
                 fontSelect.value = fontValue;
             } else {
@@ -1945,12 +2063,12 @@ class EditorSettings {
         }
 
         if (fontSizeInput && this.settings.fontSize) {
-            fontSizeInput.value = this.settings.fontSize;
+            fontSizeInput.value = String(this.settings.fontSize);
             logInfo('字体大小已更新:', fontSizeInput.value);
         }
 
         if (terminalFontSizeInput && this.settings.terminalFontSize) {
-            terminalFontSizeInput.value = this.settings.terminalFontSize;
+            terminalFontSizeInput.value = String(this.settings.terminalFontSize);
             logInfo('终端字号已更新:', terminalFontSizeInput.value);
         }
 
@@ -1962,7 +2080,7 @@ class EditorSettings {
 
         if (lineHeightInput) {
             const lh = Number.isFinite(this.settings.lineHeight) ? this.settings.lineHeight : 0;
-            lineHeightInput.value = lh > 0 ? lh : '';
+            lineHeightInput.value = lh > 0 ? String(lh) : '';
         }
 
         if (themeSelect && this.settings.theme) {
@@ -1988,15 +2106,15 @@ class EditorSettings {
         }
         if (tabSizeInput) {
             const tabSize = Number.isFinite(this.settings.tabSize) ? this.settings.tabSize : 4;
-            tabSizeInput.value = tabSize;
+            tabSizeInput.value = String(tabSize);
         }
 
         const clangFormatStyle = this.normalizeClangFormatStyle(this.settings.clangFormatStyle);
         if (clangFormatBasedOnStyleSelect) clangFormatBasedOnStyleSelect.value = clangFormatStyle.BasedOnStyle;
         if (clangFormatUseTabSelect) clangFormatUseTabSelect.value = clangFormatStyle.UseTab;
-        if (clangFormatIndentWidthInput) clangFormatIndentWidthInput.value = clangFormatStyle.IndentWidth;
-        if (clangFormatTabWidthInput) clangFormatTabWidthInput.value = clangFormatStyle.TabWidth;
-        if (clangFormatColumnLimitInput) clangFormatColumnLimitInput.value = clangFormatStyle.ColumnLimit;
+        if (clangFormatIndentWidthInput) clangFormatIndentWidthInput.value = String(clangFormatStyle.IndentWidth);
+        if (clangFormatTabWidthInput) clangFormatTabWidthInput.value = String(clangFormatStyle.TabWidth);
+        if (clangFormatColumnLimitInput) clangFormatColumnLimitInput.value = String(clangFormatStyle.ColumnLimit);
         if (clangFormatBreakBeforeBracesSelect) clangFormatBreakBeforeBracesSelect.value = clangFormatStyle.BreakBeforeBraces;
         if (clangFormatPointerAlignmentSelect) clangFormatPointerAlignmentSelect.value = clangFormatStyle.PointerAlignment;
         if (clangFormatSpaceBeforeParensSelect) clangFormatSpaceBeforeParensSelect.value = clangFormatStyle.SpaceBeforeParens;
@@ -2022,7 +2140,7 @@ class EditorSettings {
         }
         if (autoSaveIntervalInput) {
             const intervalMs = Number.isFinite(this.settings.autoSaveInterval) && this.settings.autoSaveInterval > 0 ? this.settings.autoSaveInterval : 60000;
-            autoSaveIntervalInput.value = Math.max(1, Math.round(intervalMs / 1000));
+            autoSaveIntervalInput.value = String(Math.max(1, Math.round(intervalMs / 1000)));
             this.toggleAutoSaveInterval(autoSaveIntervalInput, autoSaveEnabled);
         }
 
@@ -2038,7 +2156,7 @@ class EditorSettings {
         if (opacityInput && opacityValue) {
             const opacity = typeof this.settings.windowOpacity === 'number' ? this.settings.windowOpacity : 1.0;
             const transparency = Math.max(0, Math.min(0.8, 1 - opacity));
-            opacityInput.value = transparency;
+            opacityInput.value = String(transparency);
             opacityValue.textContent = Math.round(transparency * 100) + '%';
         }
 
@@ -2054,7 +2172,7 @@ class EditorSettings {
         const defaultKeybindings = this.getDefaultKeybindings();
         const keybindingInputs = document.querySelectorAll('[data-keybinding-key]');
         keybindingInputs.forEach((input) => {
-            const key = input.dataset.keybindingKey;
+            const key = input.dataset?.keybindingKey;
             if (!key) return;
             input.value = normalizedKeybindings[key] || defaultKeybindings[key] || '';
         });
@@ -2080,12 +2198,12 @@ class EditorSettings {
                 if (lang.code === currentLang) {
                     option.selected = true;
                 }
-                langSelect.appendChild(option);
+                langSelect.appendChild(option as Node);
             }
 
             // Listen for language changes
-            langSelect.addEventListener('change', async (e) => {
-                const newLang = e.target.value;
+            langSelect.addEventListener('change', async () => {
+                const newLang = langSelect.value;
                 if (newLang && window.i18n) {
                     await window.i18n.setLanguage(newLang);
                     // Immediately apply to current page
@@ -2100,7 +2218,7 @@ class EditorSettings {
         }
     }
 
-    showMessage(message, type = 'info') {
+    showMessage(message: string, type: string = 'info') {
         const messageDiv = document.createElement('div');
         messageDiv.className = `message-toast ${type}`;
         messageDiv.textContent = message;
@@ -2130,11 +2248,11 @@ class EditorSettings {
 
         try {
             if (type === 'error') {
-                const errObj = message instanceof Error ? message : new Error(String(message));
-                logError('[EditorSettingsToastError]', { message: String(message), stack: errObj.stack });
+                const errObj = (message as unknown) instanceof Error ? message : new Error(String(message));
+                logError('[EditorSettingsToastError]', { message: String(message), stack: (errObj as Error).stack });
             }
         } catch (_) { }
-        document.body.appendChild(messageDiv);
+        document.body.appendChild(messageDiv as Node);
 
         requestAnimationFrame(() => {
             messageDiv.style.opacity = '1';
@@ -2144,7 +2262,7 @@ class EditorSettings {
             messageDiv.style.opacity = '0';
             setTimeout(() => {
                 if (messageDiv.parentNode) {
-                    messageDiv.parentNode.removeChild(messageDiv);
+                    messageDiv.parentNode?.removeChild(messageDiv as Node);
                 }
             }, 300);
         }, 3000);
@@ -2154,6 +2272,8 @@ class EditorSettings {
         window.close();
     }
 }
+
+export default EditorSettings;
 
 window.addEventListener('DOMContentLoaded', async () => {
     if (window.i18n && typeof window.i18n.init === 'function') {

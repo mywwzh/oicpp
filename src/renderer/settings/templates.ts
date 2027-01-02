@@ -1,6 +1,8 @@
-const { ipcRenderer } = require('electron');
+import { ipcRenderer } from 'electron';
 
 class TemplatesSettings {
+    settings: Record<string, unknown>;
+    snippets: unknown[];
     constructor() {
         this.settings = {
             cppTemplate: ''
@@ -37,7 +39,7 @@ class TemplatesSettings {
                 sections.forEach(section => section.classList.remove('active'));
                 
                 const targetId = item.getAttribute('data-target');
-                const targetSection = document.getElementById(targetId);
+                const targetSection = document.getElementById(targetId as string);
                 if (targetSection) {
                     targetSection.classList.add('active');
                 }
@@ -67,7 +69,7 @@ class TemplatesSettings {
         }
     }
 
-    applyTheme(theme) {
+    applyTheme(theme: string) {
         logInfo('应用主题到代码模板设置页面:', theme);
         
         document.body.setAttribute('data-theme', theme);
@@ -78,7 +80,7 @@ class TemplatesSettings {
         logInfo('设置事件监听器');
         
         const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || '');
-        const modKey = (e) => (isMac ? e.metaKey : e.ctrlKey);
+        const modKey = (e: KeyboardEvent | MouseEvent) => (isMac ? e.metaKey : e.ctrlKey);
 
         const saveBtn = document.getElementById('save-settings');
         if (saveBtn) {
@@ -173,10 +175,10 @@ class TemplatesSettings {
             });
         }
         
-        const cppTemplateTextarea = document.getElementById('cpp-template');
+        const cppTemplateTextarea = document.getElementById('cpp-template') as HTMLTextAreaElement;
         if (cppTemplateTextarea) {
             cppTemplateTextarea.addEventListener('input', (e) => {
-                this.settings.cppTemplate = e.target.value;
+                this.settings.cppTemplate = (e.target as HTMLInputElement).value;
                 logInfo('模板内容已更新');
             });
             
@@ -189,12 +191,13 @@ class TemplatesSettings {
                 
                 if (e.key === 'Tab') {
                     e.preventDefault();
-                    const start = e.target.selectionStart;
-                    const end = e.target.selectionEnd;
-                    const value = e.target.value;
+                    const target = e.target as HTMLInputElement;
+                    const start = target.selectionStart as number;
+                    const end = target.selectionEnd as number;
+                    const value = target.value;
                     
-                    e.target.value = value.substring(0, start) + '    ' + value.substring(end);
-                    e.target.selectionStart = e.target.selectionEnd = start + 4;
+                    target.value = value.substring(0, start) + '    ' + value.substring(end);
+                    target.selectionStart = target.selectionEnd = start + 4;
                 }
             });
         }
@@ -254,9 +257,9 @@ class TemplatesSettings {
     updateUI() {
         logInfo('更新UI界面');
         
-        const cppTemplateTextarea = document.getElementById('cpp-template');
+        const cppTemplateTextarea = document.getElementById('cpp-template') as HTMLTextAreaElement;
         if (cppTemplateTextarea) {
-            cppTemplateTextarea.value = this.settings.cppTemplate;
+            cppTemplateTextarea.value = String(this.settings.cppTemplate || '');
             logInfo('模板内容已加载到编辑器');
         } else {
             logError('找不到模板编辑器元素');
@@ -268,7 +271,7 @@ class TemplatesSettings {
         try {
             logInfo('保存设置中...');
             
-            const cppTemplateTextarea = document.getElementById('cpp-template');
+            const cppTemplateTextarea = document.getElementById('cpp-template') as HTMLTextAreaElement;
             if (!cppTemplateTextarea) {
                 throw new Error('找不到模板编辑器');
             }
@@ -306,7 +309,8 @@ class TemplatesSettings {
             
         } catch (error) {
             logError('保存模板设置失败:', error);
-            this.showMessage('保存设置失败：' + error.message, 'error');
+            const msg = (error as Error).message;
+            this.showMessage('保存设置失败：' + msg, 'error');
         }
     }
 
@@ -319,7 +323,7 @@ class TemplatesSettings {
                 this.settings.cppTemplate = defaultTemplate;
                 this.snippets = [];
                 
-                const cppTemplateTextarea = document.getElementById('cpp-template');
+                const cppTemplateTextarea = document.getElementById('cpp-template') as HTMLTextAreaElement;
                 if (cppTemplateTextarea) {
                     cppTemplateTextarea.value = defaultTemplate;
                 }
@@ -342,7 +346,8 @@ class TemplatesSettings {
             }
         } catch (error) {
             logError('重置设置失败:', error);
-            this.showMessage('重置设置失败：' + error.message, 'error');
+            const msg = (error as Error).message;
+            this.showMessage('重置设置失败：' + msg, 'error');
         }
     }
 
@@ -351,17 +356,17 @@ class TemplatesSettings {
         const dialog = document.getElementById('snippet-dialog');
         if (!dialog) return;
 
-        const kwEl = document.getElementById('snippet-dialog-keyword');
-        const descEl = document.getElementById('snippet-dialog-desc');
-        const contentEl = document.getElementById('snippet-dialog-content');
+        const kwEl = document.getElementById('snippet-dialog-keyword') as HTMLInputElement;
+        const descEl = document.getElementById('snippet-dialog-desc') as HTMLInputElement;
+        const contentEl = document.getElementById('snippet-dialog-content') as HTMLTextAreaElement;
 
         // 如果是编辑模式，加载已有数据
         if (editIndex >= 0 && editIndex < this.snippets.length) {
-            const item = this.snippets[editIndex];
+            const item = this.snippets[editIndex] as { keyword?: string; description?: string; content?: string };
             if (kwEl) kwEl.value = item.keyword || '';
             if (descEl) descEl.value = item.description || '';
             if (contentEl) contentEl.value = item.content || '';
-            dialog.setAttribute('data-edit-index', editIndex);
+            dialog.setAttribute('data-edit-index', editIndex as unknown as string);
             const titleEl = document.getElementById('snippet-dialog-title');
             if (titleEl) titleEl.textContent = '编辑代码片段';
         } else {
@@ -388,9 +393,9 @@ class TemplatesSettings {
     }
 
     confirmSnippetDialog() {
-        const kwEl = document.getElementById('snippet-dialog-keyword');
-        const descEl = document.getElementById('snippet-dialog-desc');
-        const contentEl = document.getElementById('snippet-dialog-content');
+        const kwEl = document.getElementById('snippet-dialog-keyword') as HTMLInputElement;
+        const descEl = document.getElementById('snippet-dialog-desc') as HTMLInputElement;
+        const contentEl = document.getElementById('snippet-dialog-content') as HTMLTextAreaElement;
         const keyword = (kwEl?.value || '').trim();
         const description = (descEl?.value || '').trim() || '用户代码片段';
         const content = (contentEl?.value || '').trim();
@@ -407,7 +412,7 @@ class TemplatesSettings {
         }
 
         const dialog = document.getElementById('snippet-dialog');
-        const editIndex = dialog ? parseInt(dialog.getAttribute('data-edit-index'), 10) : -1;
+        const editIndex = dialog ? parseInt(dialog.getAttribute('data-edit-index') || '-1', 10) : -1;
 
         if (Number.isFinite(editIndex) && editIndex >= 0 && editIndex < this.snippets.length) {
             // 编辑模式：更新已有片段
@@ -415,7 +420,7 @@ class TemplatesSettings {
             this.showMessage('片段已更新，点击保存写入设置', 'success');
         } else {
             // 添加模式：检查重复关键词
-            const idx = this.snippets.findIndex(s => (s.keyword || '').toLowerCase() === keyword.toLowerCase());
+            const idx = this.snippets.findIndex((s: unknown) => ((s as { keyword?: string }).keyword || '').toLowerCase() === keyword.toLowerCase());
             if (idx >= 0) {
                 this.snippets[idx] = { keyword, description, content };
                 this.showMessage('已覆盖同名片段，点击保存写入设置', 'success');
@@ -436,9 +441,10 @@ class TemplatesSettings {
             list.innerHTML = '<div style="opacity:.8; font-size:12px; padding:6px;">' + (window.i18n ? window.i18n.t('templates.emptySnippetList') : 'No snippets yet. Click the Add button above to add a code snippet.') + '</div>';
             return;
         }
-        const rows = this.snippets.map((s, i) => {
-            const k = this.escapeHtml(s.keyword || '');
-            const d = this.escapeHtml(s.description || '');
+        const rows = this.snippets.map((s: unknown, i: number) => {
+            const item = s as { keyword?: string; description?: string };
+            const k = this.escapeHtml(item.keyword || '');
+            const d = this.escapeHtml(item.description || '');
             return `
                 <div class="snippet-row" data-index="${i}" style="display:flex; align-items:center; gap:8px; padding:6px 0; border-bottom:1px solid var(--settings-border);">
                     <div style="flex:0 0 160px; font-weight:600;">${k}</div>
@@ -450,9 +456,9 @@ class TemplatesSettings {
         list.innerHTML = rows;
         list.querySelectorAll('button[data-action]')?.forEach(btn => {
             btn.addEventListener('click', (e) => {
-                const row = e.target.closest('.snippet-row');
+                const row = (e.target as HTMLElement).closest('.snippet-row');
                 const idx = parseInt(row?.dataset.index || '-1', 10);
-                const action = e.target.dataset.action;
+                const action = (e.target as HTMLElement).dataset.action;
                 if (Number.isNaN(idx) || idx < 0) return;
                 if (action === 'delete') {
                     this.snippets.splice(idx, 1);
@@ -464,8 +470,8 @@ class TemplatesSettings {
         });
     }
 
-    escapeHtml(s) {
-        return s
+    escapeHtml(s: unknown): string {
+        return (s as string)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
@@ -476,7 +482,7 @@ class TemplatesSettings {
     showPreview() {
         logInfo('显示模板预览');
         
-        const cppTemplateTextarea = document.getElementById('cpp-template');
+        const cppTemplateTextarea = document.getElementById('cpp-template') as HTMLTextAreaElement;
         if (!cppTemplateTextarea) {
             this.showMessage('找不到模板内容', 'error');
             return;
@@ -504,17 +510,17 @@ class TemplatesSettings {
         }
     }
 
-    showMessage(message, type = 'info') {
+    showMessage(message: string | Error, type = 'info') {
         logInfo(`显示消息: [${type}] ${message}`);
-        
+
         const existingToast = document.querySelector('.message-toast');
         if (existingToast) {
             existingToast.remove();
         }
-        
+
         const messageDiv = document.createElement('div');
         messageDiv.className = `message-toast ${type}`;
-        messageDiv.textContent = message;
+        messageDiv.textContent = message as string;
         try {
             if (type === 'error') {
                 const errObj = message instanceof Error ? message : new Error(String(message));
@@ -522,7 +528,7 @@ class TemplatesSettings {
             }
         } catch (_) {}
 
-        document.body.appendChild(messageDiv);
+        document.body.appendChild(messageDiv as Node);
         
         requestAnimationFrame(() => {
             messageDiv.style.opacity = '1';
@@ -532,7 +538,7 @@ class TemplatesSettings {
             messageDiv.style.opacity = '0';
             setTimeout(() => {
                 if (messageDiv.parentNode) {
-                    messageDiv.parentNode.removeChild(messageDiv);
+                    messageDiv.parentNode.removeChild(messageDiv as Node);
                 }
             }, 300);
         }, 3000);
@@ -549,6 +555,8 @@ class TemplatesSettings {
     }
 }
 
+export default TemplatesSettings;
+
 window.addEventListener('DOMContentLoaded', () => {
     logInfo('DOM加载完成，初始化模板设置');
     
@@ -559,4 +567,4 @@ window.addEventListener('DOMContentLoaded', () => {
     }
 });
 
-window.TemplatesSettings = TemplatesSettings;
+(window as { TemplatesSettings?: typeof TemplatesSettings }).TemplatesSettings = TemplatesSettings;
