@@ -4,13 +4,200 @@ if (!self.MonacoEnvironment) {
         // 语言 worker 的入口文件是 AMD 模块，直接作为 getWorkerUrl 返回会缺少
         // AMD loader 而报 "define is not defined"。workerMain.js 会在 worker 内
         // 自行加载 loader 并按消息加载对应模块，因此统一返回 workerMain.js。
-        getWorkerUrl: function (_moduleId, _label) {
+        getWorkerUrl: function (_moduleId: string, _label: string) {
             return `${basePath}/base/worker/workerMain.js`;
         }
     };
 }
 
+type SymbolInfo =
+    | { kind: 'url'; url: string; range: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }; lineText: string }
+    | { kind: 'include'; path: string; isAngle: boolean; range: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }; lineText: string }
+    | { kind: 'symbol'; word: string; range: { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number }; lineText: string }
+    | null;
+
+interface MonacoMouseTargetLike {
+    type?: unknown;
+    position?: { lineNumber: number; column: number } | null;
+    element?: { className?: unknown } | null;
+    [key: string]: unknown;
+}
+
+interface MonacoMouseEventLike {
+    event?: {
+        ctrlKey?: boolean;
+        metaKey?: boolean;
+        altKey?: boolean;
+        shiftKey?: boolean;
+        leftButton?: boolean;
+        button?: number;
+        preventDefault(): void;
+        stopPropagation(): void;
+    } | null;
+    target?: MonacoMouseTargetLike | null;
+    [key: string]: unknown;
+}
+
+interface MonacoContentChangeEventLike {
+    isFlush?: boolean;
+    changes?: Array<{ text?: string; range?: { endLineNumber?: number; startLineNumber?: number } }>;
+    [key: string]: unknown;
+}
+
+interface MonacoSelectionLike {
+    isEmpty?: () => boolean;
+    getStartPosition?: () => { lineNumber: number; column: number };
+    endLineNumber?: number;
+    endColumn?: number;
+    [key: string]: unknown;
+}
+
+interface EditorLike {
+    setValue(value: string): void;
+    getValue(): string;
+    filePath?: string | null;
+    fileName?: string | null;
+    getFilePath?: () => string | null;
+    getModel(): MonacoITextModel | null;
+    layout?(): void;
+    focus?(): void;
+    dispose(): void;
+    updateOptions?(opts: unknown): void;
+    getOptions(): { get: (key: unknown) => unknown; [key: string]: unknown };
+    getPosition(): { lineNumber: number; column: number };
+    setPosition?(position: { lineNumber: number; column: number }): void;
+    getSelection(): MonacoSelectionLike | null;
+    executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown;
+    deltaDecorations?(oldDecorations: unknown[], newDecorations: unknown[]): unknown[];
+    clearExecHighlight?(): void;
+    __preprocessorColorListener?: { dispose?: () => void } | null;
+    __preprocessorLineDecorations?: unknown[];
+    __unifiedPreprocessorEnabled?: boolean;
+    __unifiedPreprocessorColor?: string;
+    __bpInited?: boolean;
+    __breakpointDecos?: unknown[];
+    __execDeco?: unknown;
+    trigger?(source: string, action: string, payload?: unknown): unknown;
+    onDidFocusEditorWidget?(listener: () => void): unknown;
+    onMouseDown?(handler: (e: MonacoMouseEventLike) => void): unknown;
+    onMouseMove?(handler: (e: MonacoMouseEventLike) => void): unknown;
+    onMouseLeave?(listener: () => void): void;
+    onDidBlurEditorWidget?(listener: () => void): void;
+    onKeyUp?(handler: (e: KeyboardEvent) => void): unknown;
+    onDidDispose?(listener: () => void): void;
+    onDidType?(listener: (text: string) => void): void;
+    onDidChangeModelContent?(listener: (event: MonacoContentChangeEventLike) => void): void;
+    onDidChangeCursorSelection?(listener: () => void): void;
+    revealPositionInCenter?(position: unknown, scrollType?: unknown): void;
+    revealPosition?(position: unknown): void;
+    getModifiedEditor?(): MonacoIStandaloneCodeEditor;
+    getDomNode?(): HTMLElement | null;
+    getOverflowWidgetsDomNode?(): HTMLElement | null;
+    createContextKey?(key: string, value: unknown): unknown;
+    addCommand?(keybinding: unknown, handler: unknown, context?: unknown): unknown;
+    [key: string]: unknown;
+}
+
+interface LspModel {
+    getLanguageId?: () => string;
+    getValue: () => string;
+    getVersionId?: () => number;
+    isDisposed?: () => boolean;
+    getWordUntilPosition: (position: { lineNumber: number; column: number }) => { word: string; startColumn: number; endColumn: number };
+    getLineCount?: () => number;
+    getValueLength?: () => number;
+    uri?: { toString?: () => string } | null;
+    onDidChangeContent?: (listener: () => void) => unknown;
+    onWillDispose?: (listener: () => void) => unknown;
+    __oicppFilePath?: string | null;
+    __oicppLspUri?: string;
+    __oicppVirtualName?: string;
+    __oicppLocalCompletionCache?: { versionId: number | undefined; candidates: { label: string; count: number }[] };
+    [key: string]: unknown;
+}
+
+// 补全项的本地结构化类型（避免在类型位置使用全局 monaco 命名空间，且不使用 any）
+interface CompletionItemLike {
+    label: string;
+    kind: unknown;
+    insertText: string;
+    range: unknown;
+    detail?: string | undefined; // exactOptionalPropertyTypes: 调用处显式写入 undefined
+    sortText: string;
+    filterText: unknown;
+    documentation?: unknown;
+    additionalTextEdits?: unknown[];
+    insertTextFormat?: unknown;
+    insertTextRules?: unknown;
+}
+
+// LSP 范围的本地结构化类型（toRange 的参数类型，避免 any）
+type LSPRange = { start: { line: number; character: number }; end: { line: number; character: number } };
+
+// 目录条目的本地结构化类型（避免 any）
+interface DirEntry {
+    name: string;
+    path: string;
+    type: string;
+}
+
 class MonacoEditorManager {
+    currentEditor: EditorLike | null;
+    editors: Map<string, EditorLike>;
+    isInitialized: boolean;
+    currentFilePath: string | null;
+    currentFileName: string | null;
+    tabIdToFilePath: Map<string, string>;
+    groupContainers: Map<string, HTMLElement>;
+    tabIdToGroupId: Map<string, string>;
+    groupActiveTab: Map<string, string | null>;
+    tabIdToContainer: Map<string, HTMLElement>;
+    diffEditors: Map<string, EditorLike>;
+    markerOwner: unknown;
+    lspMarkerOwner: unknown;
+    _compilerErrorDecorations: Map<EditorLike, unknown[]>;
+    breakpoints: Map<string, { file: string; line: number }>;
+    _execHighlights: Map<string, EditorLike>;
+    completionProviders: Map<string, EditorLike>;
+    _globalKeysRegistered: boolean;
+    userSnippets: { keyword?: unknown; content?: unknown; description?: unknown }[];
+    defaultKeybindings: Record<string, string>;
+    keybindings: Record<string, string>;
+    _keybindingParseCache: Map<string, unknown>;
+    _headerCache: { root: string; files: { name: string; path: string }[] } | null;
+    _includePathCache: Map<string, string | null>;
+    _compilerIncludeDirsCache: { compilerPath: string | null; dirs: string[] };
+    _compilerIncludeDirsPromise: Promise<string[]> | null;
+    _includeCacheToken: number | null;
+    _includeRootsCache: Map<string, EditorLike>;
+    _fileIncludeCache: Map<string, { token: number | null; includes: { path: string; isAngle: boolean }[] }>;
+    lineHeightSetting: number;
+    syntaxColorsByTheme: Record<string, Record<string, string>>;
+    syntaxStyles: Record<string, string>;
+    unifiedPreprocessorColor: string | boolean;
+    formatterIndentStyle: string;
+    clangFormatStyle: Record<string, unknown>;
+    _lspSemanticProviders: unknown[];
+    _lspDocuments: Map<object, { uri: string; version: number; languageId: string }>;
+    _lspChangeTimers: Map<string | LspModel, NodeJS.Timeout>;
+    _lspChangeInFlight: Set<string | LspModel>;
+    _lspChangePending: Set<string | LspModel>;
+    _lspReadyPromise: Promise<unknown> | null;
+    _lspCompletionEnabled: boolean;
+    _syntaxCheckEnabled: boolean;
+    _lspCompilerPath: string | null;
+    _lspProviders: Map<string, EditorLike>;
+    _lspProvidersReady: boolean;
+    _lspGuardedModels: WeakSet<object>;
+    _lspGuardDetails: WeakMap<object, unknown>;
+    lspClient: Window['lspClient'] | null;
+    _onMonacoContextMenuPasteCapture: ((e: Event | null) => void) | null;
+    _pendingFontSizeSave: NodeJS.Timeout | null;
+    _typeKeywordRegex: RegExp | null;
+    _preprocessorKeywordSet: Set<string> | null;
+    _controlKeywordSet: Set<string> | null;
+    _themesDefined: boolean;
+    debugBreakpointsByFile: Map<string, Set<number>>;
     constructor() {
         this.currentEditor = null;
         this.debugBreakpointsByFile = new Map();
@@ -35,8 +222,8 @@ class MonacoEditorManager {
         this.defaultKeybindings = this.getDefaultKeybindings();
         this.keybindings = { ...this.defaultKeybindings };
         this._keybindingParseCache = new Map();
-    this._headerCache = null;
-    this._includePathCache = new Map();
+        this._headerCache = null;
+        this._includePathCache = new Map();
     this._compilerIncludeDirsCache = { compilerPath: null, dirs: [] };
     this._compilerIncludeDirsPromise = null;
     this._includeCacheToken = 0;
@@ -56,12 +243,17 @@ class MonacoEditorManager {
         this._lspReadyPromise = null;
         this._lspCompletionEnabled = true;
         this._syntaxCheckEnabled = true;
-        this._lspCompilerPath = undefined;
+        this._lspCompilerPath = null;
         this._lspProviders = new Map();
         this._lspProvidersReady = false;
         this._lspGuardedModels = new WeakSet();
         this._lspGuardDetails = new WeakMap();
         this.lspClient = window.lspClient || null;
+        this._pendingFontSizeSave = null;
+        this._typeKeywordRegex = null;
+        this._preprocessorKeywordSet = null;
+        this._controlKeywordSet = null;
+        this._themesDefined = false;
         this.setupLspIntegration();
         this._onMonacoContextMenuPasteCapture = this.handleMonacoContextMenuPasteCapture.bind(this);
         
@@ -70,9 +262,10 @@ class MonacoEditorManager {
 
         document.addEventListener('settings-applied', (evt) => {
             try {
-                this.loadKeybindingsFromSettings(evt?.detail || {});
-                this.updateFormatterSettings(evt?.detail || {});
-                this.updateClangFormatSettings(evt?.detail || {});
+                const detail = (evt as CustomEvent<Record<string, unknown>>)?.detail || {};
+                this.loadKeybindingsFromSettings(detail);
+                this.updateFormatterSettings(detail);
+                this.updateClangFormatSettings(detail);
             } catch (e) {
                 logWarn('应用快捷键设置失败:', e);
             }
@@ -80,14 +273,15 @@ class MonacoEditorManager {
 
         if (window.electronAPI?.onSettingsChanged) {
             try {
-                window.electronAPI.onSettingsChanged((_event, _settingsType, payload) => {
-                    if (payload && Object.prototype.hasOwnProperty.call(payload, 'compilerPath')) {
-                        const newCompilerPath = payload.compilerPath || '';
+                window.electronAPI.onSettingsChanged((_event: unknown, _settingsType: unknown, payload: unknown) => {
+                    const settings = payload as Record<string, unknown>;
+                    if (settings && Object.prototype.hasOwnProperty.call(settings, 'compilerPath')) {
+                        const newCompilerPath: string | null = (typeof settings.compilerPath === 'string' ? settings.compilerPath : null) || null;
                         this._lspCompilerPath = newCompilerPath;
 
                         this._compilerIncludeDirsCache = { compilerPath: null, dirs: [] };
                         this._compilerIncludeDirsPromise = null;
-                        this._includeCacheToken += 1;
+                        this._includeCacheToken = (this._includeCacheToken || 0) + 1;
                         if (this._includeRootsCache instanceof Map) {
                             this._includeRootsCache.clear();
                         }
@@ -104,9 +298,11 @@ class MonacoEditorManager {
                         if (this.editors instanceof Map) {
                             for (const editor of this.editors.values()) {
                                 try {
-                                    const model = editor?.getModel?.();
-                                    if (model && Object.prototype.hasOwnProperty.call(model, '__oicppIncludeCache')) {
-                                        delete model.__oicppIncludeCache;
+                                    const editorObj = editor as { getModel?: () => unknown } | null;
+                                    const model = editorObj?.getModel?.();
+                                    const modelCache = model as { __oicppIncludeCache?: unknown } | null;
+                                    if (model && modelCache && Object.prototype.hasOwnProperty.call(modelCache, '__oicppIncludeCache')) {
+                                        delete modelCache.__oicppIncludeCache;
                                     }
                                 } catch (_) {}
                             }
@@ -358,7 +554,7 @@ class MonacoEditorManager {
         }, 500);
     }
 
-    async restartLspWithCompiler(newCompilerPath) {
+    async restartLspWithCompiler(newCompilerPath: string | null) {
         // 重启 clangd 以应用新的 --query-driver
         try {
             if (!this.lspClient) return;
@@ -376,7 +572,7 @@ class MonacoEditorManager {
 
             const workspaceRoot = this.getWorkspaceRootPath();
             const rootUri = (workspaceRoot && typeof monaco !== 'undefined' && monaco.Uri)
-                ? monaco.Uri.file(workspaceRoot).toString()
+                ? String(monaco.Uri.file(workspaceRoot))
                 : '';
             const workspaceName = workspaceRoot ? this.getFileNameFromPath(workspaceRoot) : 'workspace';
             const { compilerPath, compilerArgs } = await this.getCompilerSettingsSnapshot();
@@ -390,8 +586,8 @@ class MonacoEditorManager {
                 rootUri,
                 workspaceName,
                 fallbackFlags,
-                compilerPath: compilerPath || newCompilerPath
-            });
+                compilerPath: compilerPath || newCompilerPath || ''
+            } as { workspaceRoot: string; rootUri: string; fallbackFlags: unknown[]; compilerPath: string });
 
             await this._lspReadyPromise;
 
@@ -411,7 +607,7 @@ class MonacoEditorManager {
             logInfo('[LSP] clangd 重启完成，已应用新编译器路径');
         } catch (err) {
             this._lspReadyPromise = null;
-            logWarn('[LSP] 重启 clangd 失败:', err?.message || err);
+            logWarn('[LSP] 重启 clangd 失败:', (err as { message?: string } | null | undefined)?.message || err);
         }
     }
 
@@ -432,7 +628,7 @@ class MonacoEditorManager {
         }
     }
 
-    _reportLspGuardedModel(model, fileNameHint, safety) {
+    _reportLspGuardedModel(model: LspModel | null, fileNameHint: string | null, safety: { safe?: boolean; reason?: string; line?: number }) {
         if (!model || this._lspGuardedModels.has(model)) return;
 
         const filePath = model.__oicppFilePath || this.getModelFilePath(model) || '';
@@ -467,7 +663,7 @@ class MonacoEditorManager {
             window.oicppApp?.updateLspStatusBar?.();
             setTimeout(() => window.oicppApp?.updateLspStatusBar?.(), 0);
         } catch (err) {
-            logWarn('[LSP] 无法显示超大数组保护提示:', err?.message || err);
+            logWarn('[LSP] 无法显示超大数组保护提示:', (err as { message?: string } | null | undefined)?.message || err);
         }
     }
 
@@ -477,9 +673,10 @@ class MonacoEditorManager {
             const editor = this.getCurrentEditor();
             const model = editor?.getModel ? editor.getModel() : null;
             if (!model) return { errors: 0, warnings: 0, infos: 0 };
+            const modelWithUri = model as { uri: unknown };
 
             const allMarkers = monaco.editor.getModelMarkers
-                ? monaco.editor.getModelMarkers({ resource: model.uri })
+                ? monaco.editor.getModelMarkers({ resource: modelWithUri.uri })
                 : [];
 
             let errors = 0, warnings = 0, infos = 0;
@@ -494,9 +691,10 @@ class MonacoEditorManager {
         }
     }
 
-    getWorkspaceRootPath() {
+    getWorkspaceRootPath(): string {
         try {
-            return window.sidebarManager?.panels?.files?.workspacePath || window.sidebarManager?.panels?.files?.currentPath || '';
+            const filesPanel = window.sidebarManager?.panels?.files as { workspacePath?: string | null; currentPath?: string | null } | undefined;
+            return String(filesPanel?.workspacePath || filesPanel?.currentPath || '');
         } catch (_) {
             return '';
         }
@@ -511,13 +709,13 @@ class MonacoEditorManager {
             return this._lspReadyPromise;
         }
         this._lspReadyPromise = (async () => {
-            let fallbackFlags = [];
+            let fallbackFlags = [] as string[];
             let compilerPath = '';
             try {
                 if (window.electronAPI?.getAllSettings) {
                     const settings = await window.electronAPI.getAllSettings();
                     fallbackFlags = this.tokenizeCompilerArgs(settings?.compilerArgs || '');
-                    compilerPath = settings?.compilerPath || '';
+                    compilerPath = (settings?.compilerPath as string) || '';
                 }
             } catch (_) {
                 fallbackFlags = [];
@@ -533,21 +731,21 @@ class MonacoEditorManager {
 
             const workspaceRoot = this.getWorkspaceRootPath();
             const rootUri = (workspaceRoot && typeof monaco !== 'undefined' && monaco.Uri)
-                ? monaco.Uri.file(workspaceRoot).toString()
+                ? (monaco.Uri.file(workspaceRoot) as { toString(): string }).toString()
                 : '';
             const workspaceName = workspaceRoot ? this.getFileNameFromPath(workspaceRoot) : 'workspace';
 
             logInfo('[LSP] 准备初始化 LSP, 工作区:', workspaceRoot || '(无)');
             try {
-                await this.lspClient.start({
+                await (this.lspClient as NonNullable<typeof this.lspClient>).start({
                     workspaceRoot,
                     rootUri,
                     workspaceName,
                     fallbackFlags,
                     compilerPath
-                });
+                } as { workspaceRoot: string; rootUri: string; fallbackFlags: unknown[]; compilerPath: string });
             } catch (startErr) {
-                logError('[LSP] LSP 启动失败:', startErr?.message || startErr);
+                logError('[LSP] LSP 启动失败:', (startErr as { message?: string } | null | undefined)?.message || startErr);
                 this._lspReadyPromise = null;  // 允许重试
                 throw startErr;
             }
@@ -588,7 +786,7 @@ class MonacoEditorManager {
             this._lspProvidersReady = true;
             logInfo('[LSP] 所有 LSP 提供器已注册 (补全、签名帮助、悬停、定义、符号)');
         } catch (err) {
-            logWarn('[LSP] 注册 LSP 提供器失败:', err?.message || err);
+            logWarn('[LSP] 注册 LSP 提供器失败:', (err as { message?: string } | null | undefined)?.message || err);
         }
     }
 
@@ -607,10 +805,10 @@ class MonacoEditorManager {
 
         const tokenPattern = /\s*(0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[uUlLzZ]*|[A-Za-z_]\w*|<<|>>|[()+\-*/%])/g;
 
-        const evaluateExpression = (expression, resolving = new Set()) => {
+        const evaluateExpression = (expression: string, resolving: Set<string> = new Set()): number | null => {
             if (typeof expression !== 'string' || !expression.trim()) return null;
 
-            const tokens = [];
+            const tokens = [] as string[];
             let offset = 0;
             let match;
             tokenPattern.lastIndex = 0;
@@ -624,8 +822,8 @@ class MonacoEditorManager {
             if (expression.slice(offset).trim() || tokens.length === 0) return null;
 
             let index = 0;
-            const parsePrimary = () => {
-                const token = tokens[index];
+            const parsePrimary = (): number | null => {
+                const token = tokens[index] as string;
                 if (!token) return null;
                 if (token === '(') {
                     index++;
@@ -648,7 +846,7 @@ class MonacoEditorManager {
                 }
                 return null;
             };
-            const parseUnary = () => {
+            const parseUnary = (): number | null => {
                 if (tokens[index] === '+') {
                     index++;
                     return parseUnary();
@@ -660,7 +858,7 @@ class MonacoEditorManager {
                 }
                 return parsePrimary();
             };
-            const parseMultiplicative = () => {
+            const parseMultiplicative = (): number | null => {
                 let value = parseUnary();
                 while (value !== null && ['*', '/', '%'].includes(tokens[index])) {
                     const operator = tokens[index++];
@@ -673,7 +871,7 @@ class MonacoEditorManager {
                 }
                 return value;
             };
-            const parseAdditive = () => {
+            const parseAdditive = (): number | null => {
                 let value = parseMultiplicative();
                 while (value !== null && ['+', '-'].includes(tokens[index])) {
                     const operator = tokens[index++];
@@ -696,7 +894,7 @@ class MonacoEditorManager {
             if (name && expression) expressions.set(name, expression.trim());
         }
 
-        const resolveConstant = (name, resolving = new Set()) => {
+        const resolveConstant = (name: string, resolving: Set<string> = new Set()): number | null => {
             if (values.has(name)) return values.get(name);
             if (!expressions.has(name) || resolving.has(name)) return null;
             const nextResolving = new Set(resolving);
@@ -706,7 +904,7 @@ class MonacoEditorManager {
             return value;
         };
 
-        const inferArrayElementSize = (declarationPrefix) => {
+        const inferArrayElementSize = (declarationPrefix: string) => {
             const declaration = declarationPrefix.replace(/\s+/g, ' ').trim().toLowerCase();
             if (!declaration) return 8;
             if (declaration.includes('*') || declaration.includes('&')) return 8;
@@ -765,7 +963,7 @@ class MonacoEditorManager {
         return { safe: true };
     }
 
-    _bindLspModelLifecycle(model) {
+    _bindLspModelLifecycle(model: LspModel | null) {
         if (!model) return;
         if (!model.__oicppLspContentListener && typeof model.onDidChangeContent === 'function') {
             model.__oicppLspContentListener = model.onDidChangeContent(() => {
@@ -779,7 +977,7 @@ class MonacoEditorManager {
         }
     }
 
-    async _ensureLspDocumentReady(model) {
+    async _ensureLspDocumentReady(model: { getValue?: () => string } | null) {
 
         if (!model || !this.lspClient) return false;
         const safety = this.assessLspDocumentSafety(model.getValue ? model.getValue() : '');
@@ -799,7 +997,7 @@ class MonacoEditorManager {
         }
     }
 
-    _getLocalCompletionCandidates(model) {
+    _getLocalCompletionCandidates(model: LspModel | null): { label: string; count: number }[] {
         const versionId = model?.getVersionId?.();
         const cached = model?.__oicppLocalCompletionCache;
         if (cached && cached.versionId === versionId) {
@@ -835,14 +1033,14 @@ class MonacoEditorManager {
             const key = `${language}:localCompletion`;
             if (this._lspProviders.has(key)) continue;
             const disposable = monaco.languages.registerCompletionItemProvider(language, {
-                provideCompletionItems: (model, position) => {
+                provideCompletionItems: (model: LspModel | null, position: { lineNumber: number; column: number }) => {
                     if (!this._lspCompletionEnabled || !model || model.isDisposed?.()) return { suggestions: [] };
                     const word = model.getWordUntilPosition(position);
                     const prefix = (word.word || '').toLowerCase();
                     const range = new monaco.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn);
                     const seen = new Set();
-                    const suggestions = [];
-                    const add = (label, detail, count = 0, kind = monaco.languages.CompletionItemKind.Variable) => {
+                    const suggestions = [] as unknown[];
+                    const add = (label: unknown, detail: unknown, count = 0, kind = monaco.languages.CompletionItemKind.Variable) => {
                         const normalized = String(label || '').trim();
                         if (!normalized || seen.has(normalized) || (prefix && !normalized.toLowerCase().includes(prefix))) return;
                         seen.add(normalized);
@@ -859,7 +1057,7 @@ class MonacoEditorManager {
                     return { suggestions };
                 }
             });
-            this._lspProviders.set(key, disposable);
+            this._lspProviders.set(key, disposable as EditorLike);
         }
     }
 
@@ -869,7 +1067,7 @@ class MonacoEditorManager {
             const key = `${language}:completion`;
             if (this._lspProviders.has(key)) continue;
 
-            const kindMap = {
+            const kindMap: Record<number, unknown> = {
                 1: monaco.languages.CompletionItemKind.Text,
                 2: monaco.languages.CompletionItemKind.Method,
                 3: monaco.languages.CompletionItemKind.Function,
@@ -897,7 +1095,7 @@ class MonacoEditorManager {
                 25: monaco.languages.CompletionItemKind.TypeParameter
             };
 
-            const toRange = (range) => new monaco.Range(
+            const toRange = (range: { start: { line: number; character: number }; end: { line: number; character: number } }) => new monaco.Range(
                 (range.start.line || 0) + 1,
                 (range.start.character || 0) + 1,
                 (range.end.line || 0) + 1,
@@ -906,12 +1104,13 @@ class MonacoEditorManager {
 
             logInfo('[LSP] 注册自动补全提供器 (语言:', language, ')');
             
-            const lspComplete = async (model, position, context) => {
+            const lspComplete = async (model: LspModel | null, position: { lineNumber: number; column: number }, context: unknown) => {
                 if (!this._lspCompletionEnabled) {
                     return { suggestions: [] };
                 }
                 try {
-                    const lspReady = await this._ensureLspDocumentReady(model);
+                    const lspModel = model as LspModel;
+                    const lspReady = await this._ensureLspDocumentReady(lspModel);
                     if (!lspReady) {
                         return { suggestions: [] };
                     }
@@ -923,28 +1122,32 @@ class MonacoEditorManager {
                         return { suggestions: [] };
                     }
 
+                    const ctx = context as { triggerKind?: unknown; triggerCharacter?: string | null } | undefined;
+
                     const result = await this.lspClient.request('textDocument/completion', {
                         textDocument: { uri },
                         position: {
                             line: position.lineNumber - 1,
                             character: position.column - 1
                         },
-                        context: context ? {
-                            triggerKind: context.triggerKind,
-                            triggerCharacter: context.triggerCharacter
+                        context: ctx ? {
+                            triggerKind: ctx.triggerKind,
+                            triggerCharacter: ctx.triggerCharacter
                         } : undefined
                     });
 
-                    const items = Array.isArray(result?.items) ? result.items : (Array.isArray(result) ? result : []);
-                    const isIncomplete = result?.isIncomplete === true;
+                    const lspResult = result as { items?: unknown[]; isIncomplete?: boolean } | undefined;
+                    const items = Array.isArray(lspResult?.items) ? lspResult.items : (Array.isArray(result) ? result : []);
+                    const isIncomplete = lspResult?.isIncomplete === true;
 
-                    const word = model.getWordUntilPosition(position);
+                    const modelWithWord = model as { getWordUntilPosition: (pos: {lineNumber:number; column:number}) => {word:string; startColumn:number; endColumn:number} };
+                    const word = modelWithWord.getWordUntilPosition(position);
                     const wordRange = new monaco.Range(
                         position.lineNumber, word.startColumn,
                         position.lineNumber, word.endColumn
                     );
                     const prefix = (word.word || '').toLowerCase();
-                    const rankLspItem = (item, label) => {
+                    const rankLspItem = (item: { filterText?: unknown; kind?: unknown; sortText?: unknown }, label: string) => {
                         const candidate = String(item.filterText || label || '').toLowerCase();
                         const matchRank = candidate === prefix ? '00' : (candidate.startsWith(prefix) ? '01' : '02');
                         const kind = Number(item.kind) || 0;
@@ -956,39 +1159,39 @@ class MonacoEditorManager {
                         return `${matchRank}${kindRank}_${String(item.sortText || label || '')}`;
                     };
 
-                    const suggestions = items.map((item) => {
+                    const suggestions = items.map((item: { label?: unknown; textEdit?: { newText?: unknown; range?: unknown } | null; insertText?: unknown; additionalTextEdits?: unknown[]; documentation?: unknown; detail?: unknown; filterText?: unknown; insertTextFormat?: unknown; kind?: unknown }) => {
                         const rawLabel = String(item.label || '').trim();
                         if (!rawLabel) return null;
 
                         const textEdit = item.textEdit || null;
                         const insertText = (textEdit && textEdit.newText) || item.insertText || rawLabel;
                         const range = (textEdit && textEdit.range)
-                            ? toRange(textEdit.range)
+                            ? toRange(textEdit.range as LSPRange)
                             : wordRange;
                         const additionalTextEdits = Array.isArray(item.additionalTextEdits)
-                            ? item.additionalTextEdits.map((edit) => ({ range: toRange(edit.range), text: edit.newText }))
+                            ? (item.additionalTextEdits as { range?: unknown; newText?: unknown }[]).map((edit) => ({ range: toRange(edit.range as LSPRange), text: edit.newText }))
                             : undefined;
 
-                        let documentation = undefined;
+                        let documentation: unknown = undefined;
                         if (item.documentation) {
                             if (typeof item.documentation === 'string') {
                                 documentation = { value: item.documentation };
-                            } else if (item.documentation.value) {
-                                documentation = { value: item.documentation.value };
+                            } else if (item.documentation && typeof item.documentation === 'object' && 'value' in item.documentation) {
+                                documentation = { value: (item.documentation as { value?: unknown }).value };
                             }
                         }
 
                         const sug = {
                             label: rawLabel,
-                            kind: kindMap[item.kind] || monaco.languages.CompletionItemKind.Text,
-                            insertText,
+                            kind: kindMap[item.kind as number] || monaco.languages.CompletionItemKind.Text,
+                            insertText: String((textEdit && textEdit.newText) || item.insertText || rawLabel),
                             range,
-                            detail: item.detail || undefined,
+                            detail: (item.detail == null ? undefined : String(item.detail)) as string | undefined,
                             sortText: rankLspItem(item, rawLabel),
                             filterText: item.filterText,
                             documentation,
                             additionalTextEdits
-                        };
+                        } as CompletionItemLike;
                         if (item.insertTextFormat === 2) {
                             sug.insertTextRules = monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet;
                         }
@@ -997,7 +1200,7 @@ class MonacoEditorManager {
 
 
                     if (Array.isArray(this.userSnippets)) {
-                        const prefix = model.getValueInRange({
+                        const prefix = (model as MonacoITextModel | null)?.getValueInRange?.({
                             startLineNumber: position.lineNumber,
                             startColumn: Math.max(1, word.startColumn),
                             endLineNumber: position.lineNumber,
@@ -1010,9 +1213,10 @@ class MonacoEditorManager {
                             suggestions.push({
                                 label,
                                 kind: monaco.languages.CompletionItemKind.Snippet,
-                                detail: sn.description || '用户代码片段',
+                                detail: String(sn.description || '用户代码片段'),
                                 insertText: content,
                                 insertTextRules: monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+                                filterText: undefined,
                                 range: wordRange,
                                 sortText: (label.startsWith(prefix) ? '0001_' : 'zzzz_') + label
                             });
@@ -1021,7 +1225,7 @@ class MonacoEditorManager {
 
                     return { suggestions, incomplete: isIncomplete };
                 } catch (err) {
-                    logWarn('[LSP] 补全失败:', err?.message || err);
+                    logWarn('[LSP] 补全失败:', (err as { message?: string } | null | undefined)?.message || err);
                     return { suggestions: [] };
                 }
             };
@@ -1030,7 +1234,7 @@ class MonacoEditorManager {
                 triggerCharacters: ['.', '>', ':', '"', '<', '/', '#', '&', '*', '[', '(', ','],
                 provideCompletionItems: lspComplete
             });
-            this._lspProviders.set(key, disposableTrigger);
+            this._lspProviders.set(key, disposableTrigger as EditorLike);
         }
     }
 
@@ -1041,7 +1245,7 @@ class MonacoEditorManager {
             activeParameter: 0,
             signatures: []
         };
-        const createSignatureHelpResult = (signatureHelp) => ({
+        const createSignatureHelpResult = (signatureHelp: { activeSignature: number; activeParameter: number; signatures: unknown[] }) => ({
             value: signatureHelp,
             dispose() { }
         });
@@ -1052,9 +1256,10 @@ class MonacoEditorManager {
             const disposable = monaco.languages.registerSignatureHelpProvider(language, {
                 signatureHelpTriggerCharacters: ['(', ','],
                 signatureHelpRetriggerCharacters: [','],
-                provideSignatureHelp: async (model, position) => {
+                provideSignatureHelp: async (model: LspModel | null, position: { lineNumber: number; column: number }) => {
                     try {
-                        const lspReady = await this._ensureLspDocumentReady(model);
+                        const lspModel = model as LspModel;
+                        const lspReady = await this._ensureLspDocumentReady(lspModel);
                         if (!lspReady) return createSignatureHelpResult(emptySignatureHelp);
                         if (!this.lspClient) return createSignatureHelpResult(emptySignatureHelp);
                         const uri = await this.getDocumentUriForModel(model);
@@ -1067,22 +1272,23 @@ class MonacoEditorManager {
                                 character: position.column - 1
                             }
                         });
-                        if (!result || !Array.isArray(result.signatures) || result.signatures.length === 0) {
+                        const sigResult = result as { activeSignature?: unknown; activeParameter?: unknown; signatures?: unknown[] } | undefined;
+                        if (!sigResult || !Array.isArray(sigResult.signatures) || sigResult.signatures.length === 0) {
                             return createSignatureHelpResult(emptySignatureHelp);
                         }
                         return createSignatureHelpResult({
-                            activeSignature: Number.isInteger(result.activeSignature) ? result.activeSignature : 0,
-                            activeParameter: Number.isInteger(result.activeParameter) ? result.activeParameter : 0,
-                            signatures: result.signatures.map((sig) => ({
-                                label: sig.label || '',
+                            activeSignature: Number.isInteger(sigResult.activeSignature as number) ? (sigResult.activeSignature as number) : 0,
+                            activeParameter: Number.isInteger(sigResult.activeParameter as number) ? (sigResult.activeParameter as number) : 0,
+                            signatures: (sigResult.signatures as { label?: unknown; documentation?: unknown; parameters?: unknown[] }[]).map((sig) => ({
+                                label: String(sig.label || ''),
                                 documentation: sig.documentation
-                                    ? (typeof sig.documentation === 'string' ? sig.documentation : (sig.documentation.value || ''))
+                                    ? (typeof sig.documentation === 'string' ? sig.documentation : (sig.documentation && typeof sig.documentation === 'object' && 'value' in sig.documentation ? String((sig.documentation as { value?: unknown }).value) : ''))
                                     : undefined,
                                 parameters: Array.isArray(sig.parameters)
-                                    ? sig.parameters.map((p, idx) => ({
+                                    ? (sig.parameters as { label?: unknown; documentation?: unknown }[]).map((p, idx) => ({
                                         label: typeof p.label === 'string' ? p.label : (Array.isArray(p.label) ? p.label.join('') : `[${idx}]`),
                                         documentation: p.documentation
-                                            ? (typeof p.documentation === 'string' ? p.documentation : (p.documentation.value || ''))
+                                            ? (typeof p.documentation === 'string' ? p.documentation : (p.documentation && typeof p.documentation === 'object' && 'value' in p.documentation ? String((p.documentation as { value?: unknown }).value) : ''))
                                             : undefined
                                     }))
                                     : []
@@ -1093,7 +1299,7 @@ class MonacoEditorManager {
                     }
                 }
             });
-            this._lspProviders.set(key, disposable);
+            this._lspProviders.set(key, disposable as EditorLike);
         }
     }
 
@@ -1104,9 +1310,10 @@ class MonacoEditorManager {
             if (this._lspProviders.has(key)) continue;
             logInfo('[LSP] 注册悬停提示提供器 (语言:', language, ')');
             const disposable = monaco.languages.registerHoverProvider(language, {
-                provideHover: async (model, position) => {
+                provideHover: async (model: LspModel | null, position: { lineNumber: number; column: number }) => {
                     try {
-                        const lspReady = await this._ensureLspDocumentReady(model);
+                        const lspModel = model as LspModel;
+                        const lspReady = await this._ensureLspDocumentReady(lspModel);
                         if (!lspReady) return null;
                         if (!this.lspClient) return null;
                         const uri = await this.getDocumentUriForModel(model);
@@ -1119,27 +1326,29 @@ class MonacoEditorManager {
                                 character: position.column - 1
                             }
                         });
-                        if (!result || !result.contents) return null;
+                        const hoverResult = result as { contents?: unknown; range?: unknown } | undefined;
+                        if (!hoverResult || !hoverResult.contents) return null;
 
-                        let contents = [];
-                        if (typeof result.contents === 'string') {
-                            contents = [{ value: result.contents }];
-                        } else if (result.contents.value) {
-                            contents = [{ value: result.contents.value }];
-                        } else if (Array.isArray(result.contents)) {
-                            contents = result.contents
+                        let contents = [] as unknown[];
+                        if (typeof hoverResult.contents === 'string') {
+                            contents = [{ value: hoverResult.contents }];
+                        } else if ((hoverResult.contents as { value?: unknown }).value) {
+                            contents = [{ value: (hoverResult.contents as { value?: unknown }).value }];
+                        } else if (Array.isArray(hoverResult.contents)) {
+                            contents = (hoverResult.contents as unknown[])
                                 .filter(Boolean)
-                                .map((c) => typeof c === 'string' ? { value: c } : { value: c.value || '' });
+                                .map((c) => typeof c === 'string' ? { value: c } : { value: (c as { value?: unknown }).value || '' });
                         }
                         if (contents.length === 0) return null;
 
-                        let range = null;
-                        if (result.range) {
+                        let range: MonacoRange | null = null;
+                        if (hoverResult.range) {
+                            const r = hoverResult.range as { start?: { line?: unknown; character?: unknown }; end?: { line?: unknown; character?: unknown } };
                             range = new monaco.Range(
-                                (result.range.start.line || 0) + 1,
-                                (result.range.start.character || 0) + 1,
-                                (result.range.end.line || 0) + 1,
-                                (result.range.end.character || 0) + 1
+                                Number(r.start?.line || 0) + 1,
+                                Number(r.start?.character || 0) + 1,
+                                Number(r.end?.line || 0) + 1,
+                                Number(r.end?.character || 0) + 1
                             );
                         }
                         return { contents, range };
@@ -1148,7 +1357,7 @@ class MonacoEditorManager {
                     }
                 }
             });
-            this._lspProviders.set(key, disposable);
+            this._lspProviders.set(key, disposable as EditorLike);
         }
     }
 
@@ -1159,7 +1368,7 @@ class MonacoEditorManager {
             if (this._lspProviders.has(key)) continue;
             logInfo('[LSP] 注册定义跳转提供器 (语言:', language, ')');
             const disposable = monaco.languages.registerDefinitionProvider(language, {
-                provideDefinition: async (model, position) => {
+                provideDefinition: async (model: LspModel | null, position: { lineNumber: number; column: number }) => {
                     try {
                         if (!model || (typeof model.isDisposed === 'function' && model.isDisposed())) {
                             return null;
@@ -1207,7 +1416,7 @@ class MonacoEditorManager {
                                         )
                                     };
                                 } catch (err) {
-                                    logWarn('[LSP] 定义位置处理失败:', err?.message || String(err));
+                                    logWarn('[LSP] 定义位置处理失败:', (err as { message?: string } | null | undefined)?.message || String(err));
                                     return null;
                                 }
                             })
@@ -1217,7 +1426,7 @@ class MonacoEditorManager {
                     }
                 }
             });
-            this._lspProviders.set(key, disposable);
+            this._lspProviders.set(key, disposable as EditorLike);
         }
     }
 
@@ -1228,7 +1437,7 @@ class MonacoEditorManager {
             if (this._lspProviders.has(key)) continue;
             logInfo('[LSP] 注册文档符号提供器 (语言:', language, ')');
             const disposable = monaco.languages.registerDocumentSymbolProvider(language, {
-                provideDocumentSymbols: async (model) => {
+                provideDocumentSymbols: async (model: LspModel | null) => {
                     try {
                         const lspReady = await this._ensureLspDocumentReady(model);
                         if (!lspReady) return [];
@@ -1241,14 +1450,14 @@ class MonacoEditorManager {
                         });
                         if (!Array.isArray(result)) return [];
 
-                        const toRange = (range) => new monaco.Range(
+                        const toRange = (range: { start: { line: number; character: number }; end: { line: number; character: number } }) => new monaco.Range(
                             (range.start?.line || 0) + 1,
                             (range.start?.character || 0) + 1,
                             (range.end?.line || 0) + 1,
                             (range.end?.character || 0) + 1
                         );
 
-                        const kindMap = {
+                        const kindMap: Record<number, unknown> = {
                             1: monaco.languages.SymbolKind.File,
                             2: monaco.languages.SymbolKind.Module,
                             3: monaco.languages.SymbolKind.Namespace,
@@ -1280,15 +1489,15 @@ class MonacoEditorManager {
                         return result.filter(Boolean).map((sym) => ({
                             name: sym.name || '',
                             detail: sym.detail || '',
-                            kind: kindMap[sym.kind] || monaco.languages.SymbolKind.Variable,
-                            range: toRange(sym.range || sym.location?.range || { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }),
-                            selectionRange: toRange(sym.selectionRange || sym.range || { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }),
-                            children: Array.isArray(sym.children) ? sym.children.filter(Boolean).map((child) => ({
+                            kind: kindMap[sym.kind as number] || monaco.languages.SymbolKind.Variable,
+                            range: toRange((sym.range || sym.location?.range || { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }) as LSPRange),
+                            selectionRange: toRange((sym.selectionRange || sym.range || { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }) as LSPRange),
+                            children: Array.isArray(sym.children) ? sym.children.filter(Boolean).map((child: { name?: string; detail?: string; kind?: number; range?: LSPRange; selectionRange?: LSPRange; children?: unknown }) => ({
                                 name: child.name || '',
                                 detail: child.detail || '',
-                                kind: kindMap[child.kind] || monaco.languages.SymbolKind.Variable,
-                                range: toRange(child.range || { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }),
-                                selectionRange: toRange(child.selectionRange || child.range || { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } })
+                                kind: kindMap[child.kind as number] || monaco.languages.SymbolKind.Variable,
+                                range: toRange((child.range || { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }) as LSPRange),
+                                selectionRange: toRange((child.selectionRange || child.range || { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }) as LSPRange)
                             })) : []
                         }));
                     } catch (_) {
@@ -1296,11 +1505,11 @@ class MonacoEditorManager {
                     }
                 }
             });
-            this._lspProviders.set(key, disposable);
+            this._lspProviders.set(key, disposable as EditorLike);
         }
     }
 
-    async getDocumentUriForModel(model, filePathHint = null, fileNameHint = null) {
+    async getDocumentUriForModel(model: LspModel | null, filePathHint: string | null = null, fileNameHint: string | null = null) {
         if (!model || typeof monaco === 'undefined' || !monaco.Uri) {
             return '';
         }
@@ -1337,7 +1546,7 @@ class MonacoEditorManager {
         return fileUri;
     }
 
-    _buildCleanFileUri(filePath) {
+    _buildCleanFileUri(filePath: string) {
         const normalized = filePath.replace(/\\/g, '/');
         // Windows: file:///D:/path, Unix: file:///home/path
         if (/^[a-zA-Z]:/.test(normalized)) {
@@ -1346,7 +1555,7 @@ class MonacoEditorManager {
         return 'file://' + (normalized.startsWith('/') ? '' : '/') + normalized;
     }
 
-    _normalizeLspUri(uri) {
+    _normalizeLspUri(uri: string) {
         if (/%3[Aa]/.test(uri)) {
             const decoded = decodeURIComponent(uri);
             if (decoded.startsWith('file:///')) {
@@ -1360,33 +1569,34 @@ class MonacoEditorManager {
         return uri;
     }
 
-    async openLspDocument(model, filePathHint = null, fileNameHint = null) {
+    async openLspDocument(model: unknown, filePathHint: string | null = null, fileNameHint: string | null = null) {
         try {
             if (!this.lspClient || !model) return;
 
-            const languageId = model.getLanguageId ? model.getLanguageId() : 'cpp';
+            const lspModel = model as LspModel;
+            const languageId = lspModel.getLanguageId ? lspModel.getLanguageId() : 'cpp';
             if (languageId !== 'cpp' && languageId !== 'c') {
                 return;
             }
 
-            const text = model.getValue ? model.getValue() : '';
+            const text = lspModel.getValue ? lspModel.getValue() : '';
             const safety = this.assessLspDocumentSafety(text);
             if (!safety.safe) {
-                if (this._lspDocuments.has(model)) {
-                    await this.closeLspDocument(model);
+                if (this._lspDocuments.has(model as LspModel)) {
+                    await this.closeLspDocument(model as LspModel);
                 }
-                this._bindLspModelLifecycle(model);
-                this._reportLspGuardedModel(model, fileNameHint, safety);
+                this._bindLspModelLifecycle(model as LspModel);
+                this._reportLspGuardedModel(model as LspModel, fileNameHint, safety);
                 return;
             }
-            this._lspGuardedModels.delete(model);
+            this._lspGuardedModels.delete(model as object);
             this._lspGuardDetails.delete(model);
 
             await this.ensureLspReady();
-            if (this._lspDocuments.has(model)) {
+            if (this._lspDocuments.has(model as LspModel)) {
                 return;
             }
-            const uri = await this.getDocumentUriForModel(model, filePathHint, fileNameHint);
+            const uri = await this.getDocumentUriForModel(model as LspModel | null, filePathHint, fileNameHint);
             if (!uri) return;
             const fileName = fileNameHint || (filePathHint ? filePathHint.split(/[\\/]/).pop() : 'untitled');
 
@@ -1402,15 +1612,15 @@ class MonacoEditorManager {
 
             logInfo('[LSP] 打开文档:', fileName, 'uri:', uri.replace(/^file:\/\//, ''));
             const version = 1;
-            const currentText = model.getValue ? model.getValue() : '';
-            this._lspDocuments.set(model, { uri, version, languageId });
+            const currentText = lspModel.getValue ? lspModel.getValue() : '';
+            this._lspDocuments.set(model as LspModel, { uri, version, languageId });
 
             const didOpenResult = await this.lspClient.notify('textDocument/didOpen', {
                 textDocument: { uri, languageId, version, text: currentText }
             });
 
             if (didOpenResult && didOpenResult.ok === false) {
-                this._lspDocuments.delete(model);
+                this._lspDocuments.delete(model as LspModel);
                 logWarn('[LSP] didOpen 失败 (' + fileName + '):', didOpenResult.error || '未知错误');
                 return;
             }
@@ -1422,13 +1632,13 @@ class MonacoEditorManager {
                 });
             } catch (_) {}
 
-            this._bindLspModelLifecycle(model);
+            this._bindLspModelLifecycle(model as LspModel);
         } catch (err) {
-            logWarn('[LSP] 打开文档失败:', err?.message || err);
+            logWarn('[LSP] 打开文档失败:', (err as { message?: string } | null | undefined)?.message || err);
         }
     }
 
-    queueLspDidChange(model) {
+    queueLspDidChange(model: LspModel | null) {
         if (!model || model.isDisposed?.()) return;
         const existing = this._lspChangeTimers.get(model);
         if (existing) {
@@ -1463,7 +1673,7 @@ class MonacoEditorManager {
         this._lspChangeTimers.set(model, timer);
     }
 
-    async sendLspDidChange(model) {
+    async sendLspDidChange(model: LspModel | null) {
         if (!model || model.isDisposed?.()) return;
         const safety = this.assessLspDocumentSafety(model.getValue ? model.getValue() : '');
         if (!safety.safe) {
@@ -1483,7 +1693,7 @@ class MonacoEditorManager {
             const entry = this._lspDocuments.get(model);
             if (!entry) return;
             this._lspChangeInFlight.add(model);
-            entry.version += 1;
+            entry.version = (entry.version as number) + 1;
             const result = await this.lspClient.notify('textDocument/didChange', {
                 textDocument: { uri: entry.uri, version: entry.version },
                 contentChanges: [{ text: model.getValue() }]
@@ -1492,7 +1702,7 @@ class MonacoEditorManager {
                 logWarn('[LSP] didChange 失败:', result.error || '未知错误');
             }
         } catch (err) {
-            logWarn('[LSP] 文档变更失败:', err?.message || err);
+            logWarn('[LSP] 文档变更失败:', (err as { message?: string } | null | undefined)?.message || err);
         } finally {
             this._lspChangeInFlight.delete(model);
             if (this._lspChangePending.delete(model) && !model.isDisposed?.() && this._lspDocuments.has(model)) {
@@ -1501,7 +1711,7 @@ class MonacoEditorManager {
         }
     }
 
-    async closeLspDocument(model) {
+    async closeLspDocument(model: LspModel | null) {
         try {
             if (!this.lspClient || !model) return;
             const entry = this._lspDocuments.get(model);
@@ -1512,34 +1722,34 @@ class MonacoEditorManager {
                 clearTimeout(timer);
                 this._lspChangeTimers.delete(model);
             }
-            logInfo('[LSP] 关闭文档:', entry.uri.replace(/^file:\/\//, ''));
+            logInfo('[LSP] 关闭文档:', (entry.uri as string).replace(/^file:\/\//, ''));
             await this.lspClient.notify('textDocument/didClose', {
                 textDocument: { uri: entry.uri }
             });
             if (typeof monaco !== 'undefined' && monaco.editor) {
-                monaco.editor.setModelMarkers(model, this.lspMarkerOwner, []);
+                monaco.editor.setModelMarkers(model, this.lspMarkerOwner as unknown[], []);
             }
         } catch (err) {
-            logWarn('[LSP] 关闭文档失败:', err?.message || err);
+            logWarn('[LSP] 关闭文档失败:', (err as { message?: string } | null | undefined)?.message || err);
         }
     }
 
-    getLineHeightValue(fontSize, lineHeightSetting) {
-        const parsedLineHeight = parseInt(lineHeightSetting, 10);
+    getLineHeightValue(fontSize: unknown, lineHeightSetting: unknown): number {
+        const parsedLineHeight = parseInt(lineHeightSetting as string, 10);
         if (!Number.isNaN(parsedLineHeight) && parsedLineHeight > 0) {
             return parsedLineHeight;
         }
-        const parsedFontSize = parseInt(fontSize, 10);
+        const parsedFontSize = parseInt(fontSize as string, 10);
         const safeFontSize = Number.isNaN(parsedFontSize) || parsedFontSize <= 0 ? 14 : parsedFontSize;
         return Math.round(safeFontSize * 1.4);
     }
 
-    normalizeThemeKey(theme) {
+    normalizeThemeKey(theme: unknown): string {
         const raw = (typeof theme === 'string' && theme.trim()) ? theme.trim() : 'dark';
         return raw;
     }
 
-    resolveSyntaxTokenValue(raw, key, legacyKeys = []) {
+    resolveSyntaxTokenValue(raw: Record<string, unknown> | null | undefined, key: string, legacyKeys: string[] = []): unknown {
         if (!raw || typeof raw !== 'object') {
             return undefined;
         }
@@ -1570,9 +1780,9 @@ class MonacoEditorManager {
         ];
     }
 
-    getDefaultSyntaxColors(theme = 'dark') {
+    getDefaultSyntaxColors(theme: unknown = 'dark') {
         const themeKey = this.normalizeThemeKey(theme);
-        const presets = {
+        const presets: Record<string, Record<string, string>> = {
             dark: {
                 keyword: '#c586c0',
                 string: '#ce9178',
@@ -1698,7 +1908,7 @@ class MonacoEditorManager {
     }
 
     getDefaultSyntaxStyles() {
-        const styles = {};
+        const styles: Record<string, { bold: boolean; italic: boolean }> = {};
         this.getSyntaxTokenKeys().forEach((key) => {
             styles[key] = { bold: false, italic: false };
         });
@@ -1706,13 +1916,13 @@ class MonacoEditorManager {
         return styles;
     }
 
-    normalizeSyntaxColors(raw, theme = 'dark') {
+    normalizeSyntaxColors(raw: unknown, theme: unknown = 'dark'): Record<string, string> {
         const defaults = this.getDefaultSyntaxColors(theme);
         const normalized = { ...defaults };
         if (raw && typeof raw === 'object') {
             Object.keys(defaults).forEach((key) => {
                 const legacyKeys = key === 'variable' ? ['localVariable', 'globalVariable'] : [];
-                const value = this.resolveSyntaxTokenValue(raw, key, legacyKeys);
+                const value = this.resolveSyntaxTokenValue(raw as Record<string, unknown>, key, legacyKeys);
                 if (typeof value === 'string' && /^#[0-9a-fA-F]{6}$/.test(value.trim())) {
                     normalized[key] = value.trim().toLowerCase();
                 }
@@ -1721,38 +1931,38 @@ class MonacoEditorManager {
         return normalized;
     }
 
-    normalizeSyntaxStyles(raw) {
+    normalizeSyntaxStyles(raw: unknown) {
         const defaults = this.getDefaultSyntaxStyles();
         const normalized = JSON.parse(JSON.stringify(defaults));
         if (raw && typeof raw === 'object') {
             Object.keys(defaults).forEach((key) => {
                 const legacyKeys = key === 'variable' ? ['localVariable', 'globalVariable'] : [];
-                const value = this.resolveSyntaxTokenValue(raw, key, legacyKeys);
+                const value = this.resolveSyntaxTokenValue(raw as Record<string, unknown>, key, legacyKeys);
                 if (value && typeof value === 'object') {
-                    normalized[key].bold = !!value.bold;
-                    normalized[key].italic = !!value.italic;
+                    normalized[key].bold = !!(value as { bold?: unknown }).bold;
+                    normalized[key].italic = !!(value as { italic?: unknown }).italic;
                 }
             });
         }
         return normalized;
     }
 
-    normalizeSyntaxColorsByTheme(raw) {
-        const normalized = {};
+    normalizeSyntaxColorsByTheme(raw: unknown) {
+        const normalized: Record<string, Record<string, string>> = {};
         if (!raw || typeof raw !== 'object') {
             return normalized;
         }
-        Object.keys(raw).forEach((themeKey) => {
-            if (!raw[themeKey] || typeof raw[themeKey] !== 'object') {
+        Object.keys(raw as Record<string, unknown>).forEach((themeKey) => {
+            if (!(raw as Record<string, unknown>)[themeKey] || typeof (raw as Record<string, unknown>)[themeKey] !== 'object') {
                 return;
             }
             const key = this.normalizeThemeKey(themeKey);
-            normalized[key] = this.normalizeSyntaxColors(raw[themeKey], key);
+            normalized[key] = this.normalizeSyntaxColors((raw as Record<string, unknown>)[themeKey], key);
         });
         return normalized;
     }
 
-    toMonacoColorHex(color, fallback = 'C586C0') {
+    toMonacoColorHex(color: unknown, fallback = 'C586C0'): string {
         if (typeof color !== 'string') {
             return fallback;
         }
@@ -1763,17 +1973,17 @@ class MonacoEditorManager {
         return normalized.slice(1).toUpperCase();
     }
 
-    toMonacoFontStyle(styleConfig) {
+    toMonacoFontStyle(styleConfig: { italic?: unknown; bold?: unknown } | null | undefined) {
         if (!styleConfig || typeof styleConfig !== 'object') {
             return '';
         }
-        const segments = [];
+        const segments = [] as unknown[];
         if (styleConfig.italic) segments.push('italic');
         if (styleConfig.bold) segments.push('bold');
         return segments.join(' ');
     }
 
-    buildSyntaxColorRules(syntaxColors, syntaxStyles, theme = 'dark') {
+    buildSyntaxColorRules(syntaxColors: unknown, syntaxStyles: unknown, theme: unknown = 'dark') {
         const colors = this.normalizeSyntaxColors(syntaxColors, theme);
         const styles = this.normalizeSyntaxStyles(syntaxStyles);
         const cppBuiltinTypeKeywords = [
@@ -1781,8 +1991,8 @@ class MonacoEditorManager {
             'signed', 'unsigned', 'void', 'wchar_t', 'size_t', 'ssize_t', 'ptrdiff_t'
         ];
 
-        const makeRule = (token, colorKey) => {
-            const rule = {
+        const makeRule = (token: string, colorKey: string) => {
+            const rule: { token: string; foreground: string; fontStyle?: string } = {
                 token,
                 foreground: this.toMonacoColorHex(colors[colorKey])
             };
@@ -1841,9 +2051,9 @@ class MonacoEditorManager {
         ];
     }
 
-    buildSemanticTokenColors(colors, styles) {
+    buildSemanticTokenColors(colors: Record<string, string>, styles: unknown) {
         const styleMap = this.normalizeSyntaxStyles(styles);
-        const withStyle = (colorKey, styleKey) => {
+        const withStyle = (colorKey: string, styleKey: string) => {
             const base = colors[colorKey];
             if (!base) return undefined;
             const fontStyle = this.toMonacoFontStyle(styleMap[styleKey] || styleMap[colorKey]);
@@ -1874,9 +2084,9 @@ class MonacoEditorManager {
         };
     }
 
-    updatePreprocessorLineDecorations(editor, enabled, color) {
+    updatePreprocessorLineDecorations(editor: EditorLike | null, enabled: unknown, color: string | null | undefined) {
         if (!editor || typeof monaco === 'undefined') return;
-        const target = editor.getModifiedEditor ? editor.getModifiedEditor() : editor;
+        const target: EditorLike = editor.getModifiedEditor ? editor.getModifiedEditor() : editor;
         const model = target.getModel?.();
         if (!model) return;
 
@@ -1884,10 +2094,10 @@ class MonacoEditorManager {
         target.__unifiedPreprocessorColor = color || '#c586c0';
         const container = target.getDomNode?.()?.closest?.('.monaco-editor-container');
         if (container) {
-            container.style.setProperty('--oicpp-preprocessor-color', target.__unifiedPreprocessorColor);
+            (container as HTMLElement).style.setProperty('--oicpp-preprocessor-color', target.__unifiedPreprocessorColor as string);
         }
 
-        const decorations = [];
+        const decorations = [] as unknown[];
         if (target.__unifiedPreprocessorEnabled) {
             for (let line = 1; line <= model.getLineCount(); line++) {
                 const text = model.getLineContent(line);
@@ -1899,8 +2109,8 @@ class MonacoEditorManager {
                 });
             }
         }
-        target.__preprocessorLineDecorations = target.deltaDecorations(
-            target.__preprocessorLineDecorations || [],
+        target.__preprocessorLineDecorations = (target.deltaDecorations as (o: unknown[], n: unknown[]) => unknown[])(
+            target.__preprocessorLineDecorations as unknown[] || [],
             decorations
         );
 
@@ -1919,7 +2129,7 @@ class MonacoEditorManager {
         }
     }
 
-    getThemeSyntaxOverride(theme, syntaxSettings = {}) {
+    getThemeSyntaxOverride(theme: unknown, syntaxSettings: { syntaxColorsByTheme?: unknown; syntaxFontStyles?: unknown; syntaxColors?: unknown } = {}) {
         const themeKey = this.normalizeThemeKey(theme);
         const hasColorByThemeInPayload = !!(syntaxSettings && syntaxSettings.syntaxColorsByTheme !== undefined);
         const hasGlobalStyleInPayload = !!(syntaxSettings && syntaxSettings.syntaxFontStyles !== undefined);
@@ -1948,14 +2158,14 @@ class MonacoEditorManager {
         return { colors, styles };
     }
 
-    getBaseMonacoThemeName(theme) {
+    getBaseMonacoThemeName(theme: unknown): string {
         const selectedTheme = this.normalizeThemeKey(theme);
         if (selectedTheme === 'light') return 'oicpp-light';
         if (selectedTheme === 'dark') return 'oicpp-dark';
         return `oicpp-${selectedTheme}`;
     }
 
-    resolveMonacoTheme(theme, syntaxSettings = {}) {
+    resolveMonacoTheme(theme: unknown, syntaxSettings: { syntaxColorsByTheme?: unknown; syntaxFontStyles?: unknown; syntaxColors?: unknown } = {}) {
         const baseTheme = this.getBaseMonacoThemeName(theme);
         if (typeof monaco === 'undefined' || !monaco.editor) {
             return baseTheme;
@@ -1982,7 +2192,7 @@ class MonacoEditorManager {
         }
     }
 
-    getThemePreset(theme) {
+    getThemePreset(theme: unknown) {
         const selectedTheme = (typeof theme === 'string' && theme.trim()) ? theme.trim() : 'dark';
         switch (selectedTheme) {
             case 'light':
@@ -2168,7 +2378,7 @@ class MonacoEditorManager {
         }
     }
 
-    updateIndentGuideTone(themeName) {
+    updateIndentGuideTone(themeName: unknown) {
         if (typeof document === 'undefined') {
             return;
         }
@@ -2181,7 +2391,7 @@ class MonacoEditorManager {
     }
 
     async waitForMonaco() {
-        return new Promise((resolve) => {
+        return new Promise<void>((resolve) => {
             const checkMonaco = () => {
                 if (typeof monaco !== 'undefined') {
                     resolve();
@@ -2206,39 +2416,41 @@ class MonacoEditorManager {
                 return;
             }
             const legend = this.lspClient.getSemanticTokensLegend();
-            if (!legend || !Array.isArray(legend.tokenTypes)) {
+            const tokenLegend = legend as { tokenTypes?: unknown[]; tokenModifiers?: unknown[] } | undefined;
+            if (!tokenLegend || !Array.isArray(tokenLegend.tokenTypes)) {
                 return;
             }
 
             const provider = {
                 getLegend: () => legend,
-                provideDocumentSemanticTokens: async (model, _lastResultId, cancellationToken) => {
+                provideDocumentSemanticTokens: async (model: LspModel | null, _lastResultId: unknown, cancellationToken: { isCancellationRequested?: boolean } | undefined) => {
                     try {
-                        if (!model || model.isDisposed?.() || cancellationToken?.isCancellationRequested) {
+                        if (!model || (model as LspModel).isDisposed?.() || cancellationToken?.isCancellationRequested) {
                             return null;
                         }
                         const lspReady = await this._ensureLspDocumentReady(model);
-                        if (!lspReady || !this.lspClient || model.isDisposed?.() || cancellationToken?.isCancellationRequested) {
+                        if (!lspReady || !this.lspClient || (model as LspModel).isDisposed?.() || cancellationToken?.isCancellationRequested) {
                             return null;
                         }
                         const uri = await this.getDocumentUriForModel(model);
-                        if (!uri || model.isDisposed?.() || cancellationToken?.isCancellationRequested) {
+                        if (!uri || (model as LspModel).isDisposed?.() || cancellationToken?.isCancellationRequested) {
                             return null;
                         }
-                        const modelVersion = model.getVersionId?.();
+                        const modelVersion = (model as LspModel).getVersionId?.();
                         const result = await this.lspClient.request('textDocument/semanticTokens/full', {
                             textDocument: { uri }
                         });
                         // A large paste can make clangd complete an older request
                         // after the model changed. Do not paint stale token data.
-                        if (model.isDisposed?.() || cancellationToken?.isCancellationRequested
-                            || (modelVersion !== undefined && model.getVersionId?.() !== modelVersion)) {
+                        const tokenResult = result as { data?: unknown[]; resultId?: unknown } | undefined;
+                        if ((model as LspModel).isDisposed?.() || cancellationToken?.isCancellationRequested
+                            || (modelVersion !== undefined && (model as LspModel).getVersionId?.() !== modelVersion)) {
                             return null;
                         }
-                        if (!result || !Array.isArray(result.data)) {
-                            return { data: new Uint32Array(), resultId: result?.resultId || null };
+                        if (!tokenResult || !Array.isArray(tokenResult.data)) {
+                            return { data: new Uint32Array(), resultId: tokenResult?.resultId || null };
                         }
-                        return { data: new Uint32Array(result.data), resultId: result.resultId || null };
+                        return { data: new Uint32Array(tokenResult.data as number[]), resultId: tokenResult.resultId || null };
                     } catch (_) {
                         return { data: new Uint32Array(), resultId: null };
                     }
@@ -2314,16 +2526,16 @@ class MonacoEditorManager {
         ];
     }
 
-    normalizeKeybindings(raw) {
+    normalizeKeybindings(raw: unknown): Record<string, string> {
         const defaults = this.getDefaultKeybindings();
-        const normalized = { ...defaults };
+        const normalized: Record<string, string> = { ...defaults };
         const editableKeys = new Set(this.getEditableKeybindingKeys());
         if (raw && typeof raw === 'object') {
             Object.keys(defaults).forEach((key) => {
                 if (!editableKeys.has(key)) {
                     return;
                 }
-                const candidate = raw[key];
+                const candidate = (raw as Record<string, unknown>)[key];
                 if (typeof candidate === 'string' && candidate.trim()) {
                     normalized[key] = candidate.trim();
                 }
@@ -2332,27 +2544,27 @@ class MonacoEditorManager {
         return normalized;
     }
 
-    loadKeybindingsFromSettings(allSettings = {}) {
+    loadKeybindingsFromSettings(allSettings: Record<string, unknown> = {}) {
         this.keybindings = this.normalizeKeybindings(allSettings?.keybindings);
         if (this._keybindingParseCache instanceof Map) {
             this._keybindingParseCache.clear();
         }
     }
 
-    resolveKeybinding(action) {
+    resolveKeybinding(action: unknown): string | null {
         if (!action) return null;
-        return (this.keybindings && this.keybindings[action]) || this.defaultKeybindings[action] || null;
+        return (this.keybindings && this.keybindings[action as string]) || this.defaultKeybindings[action as string] || null;
     }
 
-    parseKeybindingCombo(combo) {
+    parseKeybindingCombo(combo: string): { ctrlOrCmd: boolean; shift: boolean; alt: boolean; keyLower: string; codeLower: string; keyCode: number | null } | null {
         if (!combo || typeof combo !== 'string') return null;
         const cacheKey = `parse:${combo}`;
         if (this._keybindingParseCache?.has(cacheKey)) {
-            return this._keybindingParseCache.get(cacheKey);
+            return (this._keybindingParseCache.get(cacheKey) || null) as { ctrlOrCmd: boolean; shift: boolean; alt: boolean; keyLower: string; codeLower: string; keyCode: number | null } | null;
         }
 
         const parts = combo.split('+').map(p => p.trim()).filter(Boolean);
-        const result = {
+        const result: { ctrlOrCmd: boolean; shift: boolean; alt: boolean; keyLower: string; codeLower: string; keyCode: number | null } = {
             ctrlOrCmd: false,
             shift: false,
             alt: false,
@@ -2361,27 +2573,27 @@ class MonacoEditorManager {
             keyCode: null
         };
 
-        const mapToMonacoKeyCode = (token) => {
+        const mapToMonacoKeyCode = (token: string): number | null => {
             if (typeof monaco === 'undefined' || !monaco.KeyCode) return null;
             const upper = token.toUpperCase();
             if (upper.length === 1 && upper >= 'A' && upper <= 'Z') {
                 result.keyLower = upper.toLowerCase();
                 result.codeLower = `key${upper.toLowerCase()}`;
-                return monaco.KeyCode[`Key${upper}`];
+                return monaco.KeyCode[`Key${upper}`] as number;
             }
             if (/^[0-9]$/.test(token)) {
                 result.keyLower = token;
                 result.codeLower = `digit${token}`;
-                return monaco.KeyCode[`Digit${token}`];
+                return monaco.KeyCode[`Digit${token}`] as number;
             }
             if (/^F([1-9]|1[0-2])$/i.test(token)) {
                 const number = token.replace(/[^0-9]/g, '');
                 result.keyLower = `f${number}`;
                 result.codeLower = `f${number}`;
-                return monaco.KeyCode[`F${number}`];
+                return monaco.KeyCode[`F${number}`] as number;
             }
 
-            const specialMap = {
+            const specialMap: Record<string, { code: number; key: string }> = {
                 'UP': { code: monaco.KeyCode.UpArrow, key: 'arrowup' },
                 'DOWN': { code: monaco.KeyCode.DownArrow, key: 'arrowdown' },
                 'LEFT': { code: monaco.KeyCode.LeftArrow, key: 'arrowleft' },
@@ -2431,7 +2643,7 @@ class MonacoEditorManager {
         return result;
     }
 
-    toMonacoKeybinding(action) {
+    toMonacoKeybinding(action: unknown) {
         const combo = this.resolveKeybinding(action);
         if (!combo) return null;
         const cacheKey = `monaco:${combo}`;
@@ -2439,23 +2651,24 @@ class MonacoEditorManager {
             return this._keybindingParseCache.get(cacheKey);
         }
         const parsed = this.parseKeybindingCombo(combo);
-        if (!parsed || parsed.keyCode === null || typeof parsed.keyCode === 'undefined') {
+        if (!parsed || typeof parsed !== 'object' || parsed.keyCode === null || typeof parsed.keyCode === 'undefined') {
             this._keybindingParseCache?.set(cacheKey, null);
             return null;
         }
-        let code = parsed.keyCode;
-        if (parsed.ctrlOrCmd) code |= monaco.KeyMod.CtrlCmd;
-        if (parsed.shift) code |= monaco.KeyMod.Shift;
-        if (parsed.alt) code |= monaco.KeyMod.Alt;
+        const parsedObj = parsed as { keyCode: number; ctrlOrCmd?: boolean; shift?: boolean; alt?: boolean; keyLower?: string; codeLower?: string };
+        let code = parsedObj.keyCode;
+        if (parsedObj.ctrlOrCmd) code |= monaco.KeyMod.CtrlCmd;
+        if (parsedObj.shift) code |= monaco.KeyMod.Shift;
+        if (parsedObj.alt) code |= monaco.KeyMod.Alt;
         this._keybindingParseCache?.set(cacheKey, code);
         return code;
     }
 
-    doesEventMatchShortcut(event, action) {
+    doesEventMatchShortcut(event: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean; altKey?: boolean; key?: string; code?: string }, action: unknown) {
         const combo = this.resolveKeybinding(action);
         if (!combo) return false;
         const parsed = this.parseKeybindingCombo(combo);
-        if (!parsed) return false;
+        if (!parsed || typeof parsed !== 'object') return false;
 
         const ctrlLike = !!(event.ctrlKey || event.metaKey);
         if (parsed.ctrlOrCmd !== ctrlLike) return false;
@@ -2468,9 +2681,9 @@ class MonacoEditorManager {
         return eventKeyLower === parsed.keyLower || eventCodeLower === parsed.codeLower || eventCodeLower === parsed.keyLower;
     }
 
-    isInputLikeTarget(target) {
+    isInputLikeTarget(target: EventTarget | null | undefined) {
         if (!target || !target.tagName) return false;
-        const tag = target.tagName.toLowerCase();
+        const tag = (target.tagName as string).toLowerCase();
         return tag === 'input' || tag === 'textarea' || target.isContentEditable;
     }
 
@@ -2479,7 +2692,7 @@ class MonacoEditorManager {
         return !!target.closest('.find-widget');
     }
 
-    pasteTextIntoInputTarget(target, text) {
+    pasteTextIntoInputTarget(target: HTMLElement | null, text: string) {
         if (!target || typeof text !== 'string') return false;
         if (target.isContentEditable) {
             target.focus();
@@ -2493,10 +2706,10 @@ class MonacoEditorManager {
         }
 
         if (typeof target.setRangeText === 'function') {
-            const start = typeof target.selectionStart === 'number' ? target.selectionStart : target.value.length;
+            const start = typeof target.selectionStart === 'number' ? target.selectionStart : (target.value as string).length;
             const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : start;
             target.focus();
-            target.setRangeText(text, start, end, 'end');
+            (target.setRangeText as (t: string, s: number, e: number, m: string) => void)(text, start, end, 'end');
             target.dispatchEvent(new Event('input', { bubbles: true }));
             return true;
         }
@@ -2504,8 +2717,8 @@ class MonacoEditorManager {
         return false;
     }
 
-    isMonacoPasteMenuActionTarget(target, event = null) {
-        const nodes = [];
+    isMonacoPasteMenuActionTarget(target: unknown, event: Event | null = null) {
+        const nodes: unknown[] = [];
         if (target) nodes.push(target);
         if (event && typeof event.composedPath === 'function') {
             for (const node of event.composedPath()) {
@@ -2515,8 +2728,8 @@ class MonacoEditorManager {
         }
 
         for (const node of nodes) {
-            if (!node || typeof node !== 'object' || typeof node.closest !== 'function') continue;
-            const actionItem = node.closest('.context-view .action-item, .context-view .action-menu-item, .monaco-menu .action-item, .monaco-menu .action-menu-item, [role="menuitem"]');
+            if (!node || typeof node !== 'object' || typeof (node as Element).closest !== 'function') continue;
+            const actionItem = (node as Element).closest('.context-view .action-item, .context-view .action-menu-item, .monaco-menu .action-item, .monaco-menu .action-menu-item, [role="menuitem"]');
             if (!actionItem) continue;
 
             const commandId = [
@@ -2550,7 +2763,7 @@ class MonacoEditorManager {
         if (this.isFindWidgetInputFocused(focusedTarget)) {
             try {
                 const text = await this.readFromClipboard();
-                if (typeof text === 'string' && this.pasteTextIntoInputTarget(focusedTarget, text)) {
+                if (typeof text === 'string' && this.pasteTextIntoInputTarget(focusedTarget as HTMLElement, text)) {
                     logInfo('已将剪贴板内容粘贴到查找/替换输入框');
                     return true;
                 }
@@ -2560,7 +2773,10 @@ class MonacoEditorManager {
             return false;
         }
 
-        const activeEditor = this.currentEditor;
+        const activeEditor = this.currentEditor as EditorLike & {
+            executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown;
+            setPosition(position: { lineNumber: number; column: number }): void;
+        };
         if (!activeEditor) {
             logInfo('没有当前活动编辑器');
             return false;
@@ -2575,20 +2791,21 @@ class MonacoEditorManager {
             }
 
             const selection = activeEditor.getSelection();
-            const hasSelection = !!(selection && !selection.isEmpty());
+            const sel = selection as { isEmpty?: () => boolean; getStartPosition?: () => { lineNumber: number; column: number }; endLineNumber?: number; endColumn?: number } | null;
+            const hasSelection = !!(sel && typeof sel.isEmpty === 'function' && !sel.isEmpty());
             let baseLineNumber = 1;
             let baseColumn = 1;
 
-            if (selection) {
+            if (sel) {
                 // 有选区时文本会替换选区，光标应基于“选区起点”计算；
                 // 基于 endColumn 会把粘贴文本的长度再加一次，导致光标向前跳（issue #549）。
                 if (hasSelection) {
-                    const start = selection.getStartPosition();
-                    baseLineNumber = start.lineNumber;
-                    baseColumn = start.column;
+                    const start = typeof sel.getStartPosition === 'function' ? sel.getStartPosition?.() : null;
+                    baseLineNumber = start?.lineNumber || 1;
+                    baseColumn = start?.column || 1;
                 } else {
-                    baseLineNumber = selection.endLineNumber;
-                    baseColumn = selection.endColumn;
+                    baseLineNumber = sel.endLineNumber || 1;
+                    baseColumn = sel.endColumn || 1;
                 }
             } else {
                 const position = activeEditor.getPosition();
@@ -2623,17 +2840,18 @@ class MonacoEditorManager {
         }
     }
 
-    handleMonacoContextMenuPasteCapture(event) {
+    handleMonacoContextMenuPasteCapture(event: Event | null) {
         if (!event || event.type !== 'click') return;
         if (!this.isMonacoPasteMenuActionTarget(event.target, event)) return;
 
         const editor = this.currentEditor;
         const model = editor && typeof editor.getModel === 'function' ? editor.getModel() : null;
-        const beforeVersion = model && typeof model.getVersionId === 'function' ? model.getVersionId() : null;
+        const lspModel = model as LspModel | null;
+        const beforeVersion = lspModel && typeof lspModel.getVersionId === 'function' ? lspModel.getVersionId() : null;
 
         setTimeout(async () => {
             try {
-                const afterVersion = model && typeof model.getVersionId === 'function' ? model.getVersionId() : null;
+                const afterVersion = lspModel && typeof lspModel.getVersionId === 'function' ? lspModel.getVersionId() : null;
                 const builtInPasteApplied = Number.isFinite(beforeVersion) && Number.isFinite(afterVersion) && afterVersion !== beforeVersion;
                 if (builtInPasteApplied) {
                     return;
@@ -2658,7 +2876,7 @@ class MonacoEditorManager {
         this.loadKeybindingsFromSettings({});
     }
 
-    registerGroup(groupId, element) {
+    registerGroup(groupId: string, element: HTMLElement) {
         try {
             if (!groupId || !element) return;
             this.groupContainers.set(groupId, element);
@@ -2670,7 +2888,7 @@ class MonacoEditorManager {
         }
     }
 
-    unregisterGroup(groupId) {
+    unregisterGroup(groupId: string) {
         try {
             if (!groupId) return;
             this.groupContainers.delete(groupId);
@@ -2680,9 +2898,9 @@ class MonacoEditorManager {
         }
     }
 
-    getGroupContainer(groupId) {
+    getGroupContainer(groupId: string): HTMLElement | null {
         if (groupId && this.groupContainers.has(groupId)) {
-            return this.groupContainers.get(groupId);
+            return this.groupContainers.get(groupId) as HTMLElement | null;
         }
 
         const legacy = document.getElementById('editor-area');
@@ -2691,16 +2909,16 @@ class MonacoEditorManager {
         }
 
         if (groupId) {
-            const fallback = document.querySelector(`.editor-area[data-group-id="${groupId}"]`);
+            const fallback = document.querySelector(`.editor-area[data-group-id="${groupId}"]`) as HTMLElement | null;
             if (fallback) {
                 this.groupContainers.set(groupId, fallback);
                 return fallback;
             }
         }
 
-        const defaultArea = document.querySelector('.editor-area');
+        const defaultArea = document.querySelector('.editor-area') as HTMLElement | null;
         if (defaultArea) {
-            const defaultId = defaultArea.dataset.groupId || 'group-1';
+            const defaultId = defaultArea.dataset?.groupId || 'group-1';
             this.groupContainers.set(defaultId, defaultArea);
             if (!this.groupActiveTab.has(defaultId)) {
                 this.groupActiveTab.set(defaultId, null);
@@ -2711,7 +2929,7 @@ class MonacoEditorManager {
         return null;
     }
 
-    setEditorContainerVisible(container, visible) {
+    setEditorContainerVisible(container: HTMLElement | null, visible: boolean) {
         if (!container) return;
         // Monaco 会异步测量行宽，display:none 会使隐藏期间测得的宽度为 0，
         // 重新显示并 layout() 后仍可能命中错误的行末位置。
@@ -2719,7 +2937,7 @@ class MonacoEditorManager {
         container.inert = !visible;
     }
 
-    moveEditorToGroup(tabId, targetGroupId) {
+    moveEditorToGroup(tabId: string, targetGroupId: string) {
         try {
             if (!tabId || !targetGroupId) return;
 
@@ -2752,7 +2970,9 @@ class MonacoEditorManager {
         try {
             if (window.electronAPI && window.electronAPI.getAllSettings) {
                 const all = await window.electronAPI.getAllSettings();
-                this.userSnippets = Array.isArray(all?.codeSnippets) ? all.codeSnippets : [];
+                this.userSnippets = Array.isArray(all?.codeSnippets)
+                    ? (all.codeSnippets as { keyword?: unknown; content?: unknown; description?: unknown }[])
+                    : [];
             }
             if (!Array.isArray(this.userSnippets)) this.userSnippets = [];
             logInfo('加载用户片段完成，数量:', this.userSnippets.length);
@@ -2769,7 +2989,7 @@ class MonacoEditorManager {
     registerGlobalKeybindings() {
         if (this._globalKeysRegistered) return;
         try {
-            document.addEventListener('keydown', (e) => {
+            document.addEventListener('keydown', (e: KeyboardEvent) => {
                 try {
                     if (this.isInputLikeTarget(e.target)) return;
                     if (this.doesEventMatchShortcut(e, 'formatCode') && this.currentEditor) {
@@ -2791,7 +3011,7 @@ class MonacoEditorManager {
         }
     }
 
-    async openFile(filePath, content = '') {
+    async openFile(filePath: string, content = '') {
         try {
             this.currentFilePath = filePath;
             this.currentFileName = this.getFileNameFromPath(filePath);
@@ -2804,10 +3024,10 @@ class MonacoEditorManager {
                 this.currentEditor.filePath = filePath;
                 this.currentEditor.fileName = this.currentFileName;
                 this.currentEditor.getFilePath = () => {
-                    return this.currentEditor.filePath || filePath;
+                    return this.currentEditor?.filePath || filePath;
                 };
                 try {
-                    const model = this.currentEditor.getModel ? this.currentEditor.getModel() : null;
+                    const model = (this.currentEditor.getModel ? this.currentEditor.getModel() : null) as { __oicppFilePath?: string | null } | null;
                     if (model) {
                         model.__oicppFilePath = filePath;
                         this.openLspDocument(model, filePath, this.currentFileName);
@@ -2824,7 +3044,7 @@ class MonacoEditorManager {
         }
     }
 
-    async createNewEditor(tabId, fileName, content = '', filePath = null, options = {}) {
+    async createNewEditor(tabId: string, fileName: string, content = '', filePath: string | null = null, options: Record<string, unknown> = {}) {
         try {
             const existingEditor = this.editors.get(tabId);
             if (existingEditor) {
@@ -2840,7 +3060,7 @@ class MonacoEditorManager {
                     this.currentFileName = fileName;
                 }
 
-                const targetGroup = options?.groupId;
+                const targetGroup = options?.groupId as string | undefined;
                 if (targetGroup) {
                     this.moveEditorToGroup(tabId, targetGroup);
                 }
@@ -2848,7 +3068,7 @@ class MonacoEditorManager {
                 this.updateMarkdownPreviewContextKey(existingEditor, existingEditor.filePath || filePath, existingEditor.fileName || fileName);
                 
                 setTimeout(() => {
-                    existingEditor.focus();
+                    (existingEditor as { focus(): void }).focus();
                     logInfo('编辑器已获得焦点:', this.currentFileName);
                 }, 50);
                 
@@ -2857,13 +3077,13 @@ class MonacoEditorManager {
 
             if (filePath && typeof filePath === 'object' && !Array.isArray(filePath)) {
                 options = filePath;
-                filePath = options.filePath || null;
+                filePath = (options.filePath as string | null) || null;
             }
             if (!options || typeof options !== 'object') {
                 options = {};
             }
 
-            const groupId = options.groupId || options.targetGroupId || 'group-1';
+            const groupId = (options.groupId || options.targetGroupId || 'group-1') as string;
             const editorArea = this.getGroupContainer(groupId);
 
             if (!editorArea) {
@@ -2872,12 +3092,12 @@ class MonacoEditorManager {
             }
 
             const containers = editorArea.querySelectorAll('.monaco-editor-container');
-            containers.forEach(c => this.setEditorContainerVisible(c, false));
+            containers.forEach((c) => this.setEditorContainerVisible(c as HTMLElement, false));
             
             const monacoContainer = document.createElement('div');
             monacoContainer.className = 'monaco-editor-container';
-            monacoContainer.dataset.tabId = tabId; // 使用 tabId 关联容器
-            monacoContainer.dataset.groupId = groupId;
+            (monacoContainer.dataset).tabId = tabId; // 使用 tabId 关联容器
+            (monacoContainer.dataset).groupId = groupId;
             monacoContainer.style.width = '100%';
             monacoContainer.style.height = '100%';
             editorArea.appendChild(monacoContainer);
@@ -2906,7 +3126,7 @@ class MonacoEditorManager {
             let tabSize = 4;
             let autoCompletionEnabled = true;
             let lineHeightSetting = 0;
-            let syntaxSettings = {
+            let syntaxSettings: { syntaxColorsByTheme?: unknown; syntaxFontStyles?: unknown; syntaxColors?: unknown } = {
                 syntaxColorsByTheme: this.syntaxColorsByTheme,
                 syntaxFontStyles: this.syntaxStyles
             };
@@ -2914,23 +3134,23 @@ class MonacoEditorManager {
                 if (window.electronAPI && window.electronAPI.getAllSettings) {
                     const allSettings = await window.electronAPI.getAllSettings();
                     if (allSettings) {
-                        currentTheme = allSettings.theme || 'dark';
+                        currentTheme = (allSettings.theme as string) || 'dark';
                         if (allSettings.fontSize) {
-                            fontSize = parseInt(allSettings.fontSize);
+                            fontSize = parseInt(String(allSettings.fontSize || ''), 10);
                         }
                         if (typeof allSettings.lineHeight === 'number' && allSettings.lineHeight > 0) {
-                            lineHeightSetting = allSettings.lineHeight;
+                            lineHeightSetting = allSettings.lineHeight as number;
                         }
                         if (allSettings.font) {
                             if (window.fontDetector) {
-                                fontFamily = window.fontDetector.validateFont(allSettings.font);
+                                fontFamily = window.fontDetector.validateFont(allSettings.font as string);
                                 if (fontFamily !== allSettings.font) {
                                     window.electronAPI.updateSettings({ font: fontFamily }).catch(err => {
                                         logError('更新字体设置失败:', err);
                                     });
                                 }
                             } else {
-                                fontFamily = allSettings.font;
+                                fontFamily = allSettings.font as string;
                             }
                         }
                         foldingEnabled = allSettings.foldingEnabled !== false;
@@ -2948,7 +3168,7 @@ class MonacoEditorManager {
                             syntaxFontStyles: this.syntaxStyles,
                             syntaxColors: allSettings.syntaxColors
                         };
-                        const parsedTabSize = parseInt(allSettings.tabSize, 10);
+                        const parsedTabSize = parseInt(String(allSettings.tabSize || ''), 10);
                         if (!Number.isNaN(parsedTabSize) && parsedTabSize > 0) {
                             tabSize = parsedTabSize;
                         }
@@ -3008,7 +3228,6 @@ class MonacoEditorManager {
                 roundedSelection: false,
                 renderWhitespace: 'none',
                 renderControlCharacters: false,
-                selectionHighlight: true,
                 selectionClipboard: true,
                 folding: foldingEnabled,
                 foldingStrategy: 'auto',
@@ -3017,7 +3236,6 @@ class MonacoEditorManager {
                 foldingImportsByDefault: false,
                 showFoldingControls: 'always',
                 contextmenu: true,
-                selectionClipboard: true,
                 multiCursorSupport: true,
                 find: {
                     addExtraSpaceOnTop: false,
@@ -3087,7 +3305,7 @@ class MonacoEditorManager {
                     logWarn('[LSP] 无法获取编辑器模型，跳过 LSP 文档同步');
                 }
             } catch (err) {
-                logWarn('[LSP] 打开 LSP 文档失败 (文件:', fileName, '):', err?.message || err);
+                logWarn('[LSP] 打开 LSP 文档失败 (文件:', fileName, '):', (err as { message?: string } | null | undefined)?.message || err);
             }
 
             try {
@@ -3101,7 +3319,7 @@ class MonacoEditorManager {
                     keybindingContext: null,
                     contextMenuGroupId: 'navigation',
                     contextMenuOrder: 1.5,
-                    run: function(ed) {
+                    run: function(ed: unknown) {
                         if (window.tabManager) {
                             window.tabManager.toggleMarkdownSplitView();
                         }
@@ -3143,11 +3361,14 @@ class MonacoEditorManager {
                 const activeEditor = this.currentEditor;
                 if (activeEditor) {
                     logInfo('复制命令被触发 - 使用当前活动编辑器:', this.currentFileName);
-                    const selection = activeEditor.getSelection();
+                    const selection = activeEditor.getSelection() as { isEmpty(): boolean; startLineNumber: number; endLineNumber: number; startColumn: number; endColumn: number } | null;
                     if (selection && !selection.isEmpty()) {
-                        const selectedText = activeEditor.getModel().getValueInRange(selection);
-                        if (selectedText) {
-                            this.copyToClipboard(selectedText);
+                        const model = activeEditor.getModel ? activeEditor.getModel() : null;
+                        if (model) {
+                            const selectedText = (model as MonacoITextModel).getValueInRange(selection);
+                            if (selectedText) {
+                                this.copyToClipboard(selectedText);
+                            }
                         }
                     } else {
                         logInfo('没有选中文本');
@@ -3160,13 +3381,13 @@ class MonacoEditorManager {
             try {
                 const deleteKeybinding = this.toMonacoKeybinding('deleteLine') || (monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyD);
                 editor.addCommand(deleteKeybinding, () => {
-                    const ed = this.currentEditor || editor;
+                    const ed = (this.currentEditor || editor) as EditorLike & { executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown };
                     if (!ed) return;
-                    const sel = ed.getSelection();
+                    const sel = ed.getSelection() as { startLineNumber: number; endLineNumber: number } | null;
                     if (!sel) return;
                     const startLine = Math.min(sel.startLineNumber, sel.endLineNumber);
                     const endLine = Math.max(sel.startLineNumber, sel.endLineNumber);
-                    const model = ed.getModel();
+                    const model = (ed.getModel as () => MonacoITextModel)();
                     const maxCol = model.getLineMaxColumn(endLine);
                     const range = new monaco.Range(startLine, 1, endLine, maxCol);
                     const isLastLine = endLine >= model.getLineCount();
@@ -3178,15 +3399,16 @@ class MonacoEditorManager {
             try {
                 const duplicateKeybinding = this.toMonacoKeybinding('duplicateLine') || (monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyE);
                 editor.addCommand(duplicateKeybinding, () => {
-                    const ed = this.currentEditor || editor;
+                    const ed = (this.currentEditor || editor) as EditorLike & { executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown };
                     if (!ed) return;
-                    const sel = ed.getSelection();
-                    const model = ed.getModel();
+                    const sel = ed.getSelection() as { startLineNumber: number; endLineNumber: number } | null;
+                    const model = ed.getModel() as MonacoITextModel | null;
                     if (!sel || !model) return;
                     const startLine = Math.min(sel.startLineNumber, sel.endLineNumber);
                     const endLine = Math.max(sel.startLineNumber, sel.endLineNumber);
-                    const text = model.getValueInRange(new monaco.Range(startLine, 1, endLine, model.getLineMaxColumn(endLine)));
-                    const insertPos = new monaco.Position(endLine, model.getLineMaxColumn(endLine));
+                    const maxCol = model.getLineMaxColumn(endLine);
+                    const text = model.getValueInRange(new monaco.Range(startLine, 1, endLine, maxCol));
+                    const insertPos = new monaco.Position(endLine, maxCol);
                     const insertText = '\n' + text;
                     ed.executeEdits('duplicate-line', [{ range: new monaco.Range(insertPos.lineNumber, insertPos.column, insertPos.lineNumber, insertPos.column), text: insertText }]);
                 });
@@ -3197,7 +3419,7 @@ class MonacoEditorManager {
                 editor.addCommand(moveUpKey, () => {
                     const ed = this.currentEditor || editor;
                     if (!ed) return;
-                    ed.trigger('keyboard', 'editor.action.moveLinesUpAction', null);
+                    (ed as MonacoIStandaloneCodeEditor).trigger('keyboard', 'editor.action.moveLinesUpAction', null);
                 });
             } catch (e) { logWarn('注册 Ctrl+Shift+Up 移动行 失败:', e); }
 
@@ -3206,7 +3428,7 @@ class MonacoEditorManager {
                 editor.addCommand(moveDownKey, () => {
                     const ed = this.currentEditor || editor;
                     if (!ed) return;
-                    ed.trigger('keyboard', 'editor.action.moveLinesDownAction', null);
+                    (ed as MonacoIStandaloneCodeEditor).trigger('keyboard', 'editor.action.moveLinesDownAction', null);
                 });
             } catch (e) { logWarn('注册 Ctrl+Shift+Down 移动行 失败:', e); }
 
@@ -3220,27 +3442,30 @@ class MonacoEditorManager {
             
             const cutKeybinding = this.toMonacoKeybinding('cut') || (monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyX);
             editor.addCommand(cutKeybinding, () => {
-                const activeEditor = this.currentEditor;
+                const activeEditor = this.currentEditor as EditorLike & { executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown; setPosition(position: { lineNumber: number; column: number }): void; };
                 if (activeEditor) {
                     logInfo('剪切命令被触发 - 使用当前活动编辑器:', this.currentFileName);
-                    const selection = activeEditor.getSelection();
+                    const selection = activeEditor.getSelection() as { isEmpty(): boolean; startLineNumber: number; endLineNumber: number; startColumn: number; endColumn: number } | null;
                     
                     if (selection && !selection.isEmpty()) {
-                        const selectedText = activeEditor.getModel().getValueInRange(selection);
-                        if (selectedText) {
-                            this.copyToClipboard(selectedText);
-                            
-                            activeEditor.executeEdits('cut', [{
-                                range: selection,
-                                text: ''
-                            }]);
-                            
-                            activeEditor.setPosition({
-                                lineNumber: selection.startLineNumber,
-                                column: selection.startColumn
-                            });
-                            
-                            logInfo('剪切操作成功:', selectedText.substring(0, 50) + (selectedText.length > 50 ? '...' : ''));
+                        const model = activeEditor.getModel() || null;
+                        if (model) {
+                            const selectedText = (model as MonacoITextModel).getValueInRange(selection);
+                            if (selectedText) {
+                                this.copyToClipboard(selectedText);
+
+                                activeEditor.executeEdits('cut', [{
+                                    range: selection,
+                                    text: ''
+                                }]);
+
+                                activeEditor.setPosition({
+                                    lineNumber: selection.startLineNumber,
+                                    column: selection.startColumn
+                                });
+
+                                logInfo('剪切操作成功:', selectedText.substring(0, 50) + (selectedText.length > 50 ? '...' : ''));
+                            }
                         }
                     } else {
                         logInfo('剪切：没有选中任何文本');
@@ -3282,14 +3507,14 @@ class MonacoEditorManager {
             this.currentFileName = fileName;
             
             setTimeout(() => {
-                editor.layout();
+                (editor.layout as () => void)();
             }, 100);
             
             monacoContainer.addEventListener('click', (e) => {
-                const findWidget = e.target.closest('.find-widget');
-                const suggestionWidget = e.target.closest('.suggest-widget');
-                const contextMenu = e.target.closest('.context-view');
-                const parameterHints = e.target.closest('.parameter-hints-widget');
+                const findWidget = (e.target as Element).closest('.find-widget');
+                const suggestionWidget = (e.target as Element).closest('.suggest-widget');
+                const contextMenu = (e.target as Element).closest('.context-view');
+                const parameterHints = (e.target as Element).closest('.parameter-hints-widget');
                 
                 if (findWidget || suggestionWidget || contextMenu || parameterHints) {
                     return;
@@ -3304,10 +3529,10 @@ class MonacoEditorManager {
                 try {
                     this.currentEditor = editor;
                     if (editor.filePath) {
-                        this.currentFilePath = editor.filePath;
+                        this.currentFilePath = editor.filePath as string;
                         this.currentFileName = this.getFileNameFromPath(editor.filePath);
                     } else if (editor.fileName) {
-                        this.currentFileName = editor.fileName;
+                        this.currentFileName = editor.fileName as string | null;
                     }
                 } catch (_) {}
             });
@@ -3320,10 +3545,10 @@ class MonacoEditorManager {
                         try {
                             this.currentEditor = editor;
                             if (editor.filePath) {
-                                this.currentFilePath = editor.filePath;
+                                this.currentFilePath = editor.filePath as string;
                                 this.currentFileName = this.getFileNameFromPath(editor.filePath);
                             } else if (editor.fileName) {
-                                this.currentFileName = editor.fileName;
+                                this.currentFileName = editor.fileName as string | null;
                             }
                         } catch (_) {}
                     });
@@ -3331,7 +3556,7 @@ class MonacoEditorManager {
             } catch (_) {}
             
             
-            const isStructLikeDefinition = (model, braceLineNumber, requireBraceLineMatch = false, startLineNumber = braceLineNumber) => {
+            const isStructLikeDefinition = (model: MonacoITextModel, braceLineNumber: number, requireBraceLineMatch = false, startLineNumber = braceLineNumber) => {
                 try {
                     for (let line = startLineNumber, scanned = 0; line >= 1 && scanned < 200; line--, scanned++) {
                         const raw = model.getLineContent(line);
@@ -3364,7 +3589,7 @@ class MonacoEditorManager {
                 return false;
             };
 
-            const tryAutoSemicolonAtLine = (model, lineNumber) => {
+            const tryAutoSemicolonAtLine = (model: MonacoITextModel, lineNumber: number) => {
                 try {
                     if (!lineNumber || lineNumber < 1 || lineNumber > model.getLineCount()) return false;
                     const lineText = model.getLineContent(lineNumber);
@@ -3376,17 +3601,17 @@ class MonacoEditorManager {
                     if (afterCloseRaw.trimStart().startsWith(';')) return false;
                     if (!isStructLikeDefinition(model, lineNumber, false, Math.max(1, lineNumber - 1))) return false;
                     const insertRange = new monaco.Range(lineNumber, braceIndex + 2, lineNumber, braceIndex + 2);
-                    editor.executeEdits('auto-semicolon', [{ range: insertRange, text: ';' }]);
+                    (editor as { executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown }).executeEdits('auto-semicolon', [{ range: insertRange, text: ';' }]);
                     return true;
                 } catch (_) {}
                 return false;
             };
 
-            editor.onDidType((text) => {
+            editor.onDidType((text: string) => {
                 try {
-                    const model = editor.getModel();
+                    const model = (editor.getModel() || null) as MonacoITextModel | null;
                     if (!model) return;
-                    const languageId = model.getLanguageId();
+                    const languageId = model.getLanguageId() || 'cpp';
                     if (languageId !== 'cpp' && languageId !== 'c') return;
                     const pos = editor.getPosition();
                     if (!pos) return;
@@ -3396,20 +3621,20 @@ class MonacoEditorManager {
                         setTimeout(() => {
                             const afterPos = editor.getPosition();
                             if (!afterPos) return;
-                            const lineTextNow = model.getLineContent(afterPos.lineNumber);
+                            const lineTextNow = model.getLineContent(afterPos.lineNumber) || '';
                             const closeIndex = afterPos.column - 1;
                             if (lineTextNow[closeIndex] !== '}') return;
                             const afterCloseRaw = lineTextNow.slice(closeIndex + 1);
                             if (afterCloseRaw.trimStart().startsWith(';')) return;
                             const insertRange = new monaco.Range(afterPos.lineNumber, closeIndex + 2, afterPos.lineNumber, closeIndex + 2);
-                            editor.executeEdits('auto-semicolon', [{ range: insertRange, text: ';' }]);
+                            (editor as { executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown }).executeEdits('auto-semicolon', [{ range: insertRange, text: ';' }]);
                         }, 0);
                         return;
                     }
 
                     if (text !== '}') return;
 
-                    const currentLineContent = model.getLineContent(pos.lineNumber);
+                    const currentLineContent = model.getLineContent(pos.lineNumber) || '';
                     const afterBrace = currentLineContent.slice(pos.column - 1).trim();
                     if (afterBrace.startsWith(';')) return;
 
@@ -3418,23 +3643,23 @@ class MonacoEditorManager {
                     setTimeout(() => {
                         const afterPos = editor.getPosition();
                         if (!afterPos) return;
-                        const lineTextNow = model.getLineContent(afterPos.lineNumber);
+                        const lineTextNow = model.getLineContent(afterPos.lineNumber) || '';
                         const afterNow = lineTextNow.slice(afterPos.column - 1).trim();
                         if (afterNow.startsWith(';')) return;
                         const insertRange = new monaco.Range(afterPos.lineNumber, afterPos.column, afterPos.lineNumber, afterPos.column);
-                        editor.executeEdits('auto-semicolon', [{ range: insertRange, text: ';' }]);
+                        (editor as { executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown }).executeEdits('auto-semicolon', [{ range: insertRange, text: ';' }]);
                     }, 0);
                 } catch (_) {}
             });
 
-            editor.onDidChangeModelContent((event) => {
+            editor.onDidChangeModelContent((event: { isFlush?: boolean; changes?: Array<{ text?: string; range?: { endLineNumber?: number; startLineNumber?: number } }> }) => {
                 if (event?.isFlush) {
                     return;
                 }
                 try {
-                    const model = editor.getModel();
+                    const model = (editor.getModel() || null) as MonacoITextModel | null;
                     if (model) {
-                        const languageId = model.getLanguageId();
+                        const languageId = model.getLanguageId() || 'cpp';
                         if (languageId === 'cpp' || languageId === 'c') {
                             const changes = event?.changes || [];
                             const seenLines = new Set();
@@ -3453,7 +3678,7 @@ class MonacoEditorManager {
                                 if (!lineNumber || seenLines.has(lineNumber)) return;
                                 seenLines.add(lineNumber);
                                 if (isDeletion) {
-                                    const lineText = model.getLineContent(lineNumber);
+                                    const lineText = model.getLineContent(lineNumber) || '';
                                     if (lineText.includes('}') && !lineText.includes(';')) {
                                         return;
                                     }
@@ -3478,9 +3703,9 @@ class MonacoEditorManager {
             });
 
             window.addEventListener('resize', () => {
-                if (editor && editor.getModel && editor.getModel()) {
+                if (editor && (editor.getModel as (() => unknown) | undefined) && editor.getModel()) {
                     try {
-                        editor.layout();
+                        (editor.layout as () => void)();
                     } catch (e) {
                         logWarn('编辑器布局更新失败:', e);
                     }
@@ -3489,15 +3714,15 @@ class MonacoEditorManager {
             
             if (window.ResizeObserver) {
                 const resizeObserver = new ResizeObserver(() => {
-                    if (editor && editor.getModel && editor.getModel()) {
+                    if (editor && (editor.getModel as (() => unknown) | undefined) && editor.getModel()) {
                         try {
-                            editor.layout();
+                            (editor.layout as () => void)();
                         } catch (e) {
                             logWarn('编辑器布局更新失败:', e);
                         }
                     }
                 });
-                resizeObserver.observe(monacoContainer);
+                resizeObserver.observe(monacoContainer as Element);
             }
 
             logInfo('Monaco编辑器创建成功:', fileName);
@@ -3523,62 +3748,63 @@ class MonacoEditorManager {
         } catch (_) {}
     }
 
-    breakpointFile(editor, tabId) {
-        const file = editor.getFilePath?.() || editor.filePath || this.tabIdToFilePath.get(tabId);
-        if (!file || !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(file)) return null;
-        return window.process?.platform === 'win32' ? file.replace(/\\/g, '/') : file;
+    breakpointFile(editor: EditorLike, tabId: string): string | null {
+        const file = (editor.getFilePath as (() => unknown) | undefined)?.() || editor.filePath || this.tabIdToFilePath.get(tabId);
+        if (!file || !/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(file as string)) return null;
+        return (window.process?.platform === 'win32' ? (file as string).replace(/\\/g, '/') : file) as string;
     }
 
-    rememberEditorBreakpoints(editor, tabId) {
+    rememberEditorBreakpoints(editor: EditorLike, tabId: string) {
         const file = this.breakpointFile(editor, tabId);
-        const model = editor.getModel?.();
+        const model = (editor.getModel as (() => MonacoITextModel | null) | undefined)?.();
         if (!file || !model || !Array.isArray(editor.__breakpointDecos)) return;
         this.debugBreakpointsByFile ||= new Map();
-        const lines = editor.__breakpointDecos
-            .map(id => model.getDecorationRange(id)?.startLineNumber)
-            .filter(Number.isInteger);
+        const lines = (editor.__breakpointDecos as unknown[])
+            .map(id => (model.getDecorationRange as (id: unknown) => { startLineNumber?: number } | null)(id)?.startLineNumber)
+            .filter((n): n is number => Number.isInteger(n));
         if (lines.length) this.debugBreakpointsByFile.set(file, new Set(lines));
         else this.debugBreakpointsByFile.delete(file);
     }
 
     getAllBreakpoints() {
         for (const [tabId, editor] of this.editors.entries()) {
-            if (editor) this.rememberEditorBreakpoints(editor, tabId);
+            if (editor) this.rememberEditorBreakpoints(editor as EditorLike, tabId);
         }
-        const points = [];
-        for (const [file, lines] of this.debugBreakpointsByFile) {
+        const points = [] as unknown[];
+        for (const [file, lines] of this.debugBreakpointsByFile as Map<string, Set<number>>) {
             for (const line of lines) points.push({ file, line });
         }
         return points;
     }
 
-    applyDiagnostics(diagnostics = []) {
+    applyDiagnostics(diagnostics: unknown[] = []) {
         try {
             if (typeof monaco === 'undefined') return;
             const editor = this.getCurrentEditor();
-            const model = editor?.getModel ? editor.getModel() : null;
+            const model = (editor?.getModel ? editor.getModel() : null) as MonacoITextModel | null;
             this.clearCompilerErrorDecorations();
-            const markers = [];
-            const errorLines = new Set();
+            const markers = [] as unknown[];
+            const errorLines = new Set<number>();
             const lineCount = model?.getLineCount?.() || Number.MAX_SAFE_INTEGER;
 
             if (!Array.isArray(diagnostics)) diagnostics = [];
 
             for (const d of diagnostics) {
-                const sev = d?.severity;
+                const dd = d as Record<string, unknown> | undefined;
+                const sev = dd?.severity;
                 const severity = sev === 'warning'
                     ? monaco.MarkerSeverity.Warning
                     : (sev === 'note' ? monaco.MarkerSeverity.Info : monaco.MarkerSeverity.Error);
-                const parsedLine = parseInt(d?.line || 1, 10);
+                const parsedLine = parseInt((dd?.line || 1) as string, 10);
                 const line = Math.min(lineCount, Math.max(1, Number.isFinite(parsedLine) ? parsedLine : 1));
-                const parsedColumn = parseInt(d?.column || 1, 10);
+                const parsedColumn = parseInt((dd?.column || 1) as string, 10);
                 const col = Math.max(1, Number.isFinite(parsedColumn) ? parsedColumn : 1);
                 if (severity === monaco.MarkerSeverity.Error) {
                     errorLines.add(line);
                 }
                 markers.push({
                     severity,
-                    message: d?.message || d?.raw || '',
+                    message: (dd?.message as string) || (dd?.raw as string) || '',
                     startLineNumber: line,
                     startColumn: col,
                     endLineNumber: line,
@@ -3587,10 +3813,10 @@ class MonacoEditorManager {
             }
 
             if (model) {
-                monaco.editor.setModelMarkers(model, this.markerOwner, markers);
+                monaco.editor.setModelMarkers(model, this.markerOwner as unknown[], markers);
                 if (editor?.deltaDecorations && errorLines.size > 0) {
                     const decorations = Array.from(errorLines, (line) => ({
-                        range: new monaco.Range(line, 1, line, 1),
+                        range: new monaco.Range(line as number, 1, line as number, 1),
                         options: {
                             isWholeLine: true,
                             className: 'compiler-error-line'
@@ -3628,21 +3854,21 @@ class MonacoEditorManager {
             const editor = this.getCurrentEditor();
             const model = editor?.getModel ? editor.getModel() : null;
             if (model) {
-                monaco.editor.setModelMarkers(model, this.markerOwner, []);
+                monaco.editor.setModelMarkers(model, this.markerOwner as unknown[], []);
             }
         } catch (err) {
             logWarn('clearDiagnostics 失败:', err);
         }
     }
 
-    applyLspDiagnostics(uri, diagnostics = []) {
+    applyLspDiagnostics(uri: string, diagnostics: unknown[] = []) {
         try {
             if (typeof monaco === 'undefined' || !monaco.editor) return;
             if (!uri || typeof uri !== 'string') return;
             if (!this._syntaxCheckEnabled) return;
 
             const isWin = !!(typeof window !== 'undefined' && window.process && window.process.platform === 'win32');
-            const normalizeFilePath = (rawUri) => {
+            const normalizeFilePath = (rawUri: string) => {
                 try {
                     let pathStr = rawUri;
                     // 去掉 file:// 前缀
@@ -3672,9 +3898,10 @@ class MonacoEditorManager {
             let model = monaco.editor.getModel(monaco.Uri.parse(uri));
 
             if (!model) {
-                const allModels = monaco.editor.getModels();
+                const allModels = monaco.editor.getModels() || [];
                 for (const m of allModels) {
-                    const mFsPath = (m.uri?.fsPath || m.uri?.path || '').replace(/\//g, '\\');
+                    const mUri = m.uri as { fsPath?: string; path?: string } | undefined;
+                    const mFsPath = (mUri?.fsPath || mUri?.path || '').replace(/\//g, '\\');
                     if (mFsPath.toLowerCase() === targetPathLower) {
                         model = m;
                         break;
@@ -3689,9 +3916,9 @@ class MonacoEditorManager {
                         }
                     }
 
-                    const mUri = (m.uri?.toString() || '').toLowerCase();
+                    const mUriStr = ((m.uri as { toString: () => string } | null | undefined)?.toString() || '').toLowerCase();
                     const decodedUri = decodeURIComponent(uri).toLowerCase();
-                    if (mUri === uri.toLowerCase() || mUri === decodedUri) {
+                    if (mUriStr === uri.toLowerCase() || mUriStr === decodedUri) {
                         model = m;
                         break;
                     }
@@ -3703,39 +3930,40 @@ class MonacoEditorManager {
                 return;
             }
 
-            const markers = [];
+            const markers = [] as unknown[];
             let errorCount = 0, warningCount = 0, infoCount = 0;
             for (const d of diagnostics || []) {
-                const range = d.range || {};
-                const start = range.start || { line: 0, character: 0 };
-                const end = range.end || start;
-                const severity = d.severity === 2
+                const dd = d as Record<string, unknown>;
+                const range = (dd.range as Record<string, unknown>) || {};
+                const start = (range.start as Record<string, unknown>) || { line: 0, character: 0 };
+                const end = (range.end as Record<string, unknown>) || start;
+                const severity = dd.severity === 2
                     ? monaco.MarkerSeverity.Warning
-                    : (d.severity === 3
+                    : (dd.severity === 3
                         ? monaco.MarkerSeverity.Info
-                        : (d.severity === 4 ? monaco.MarkerSeverity.Hint : monaco.MarkerSeverity.Error));
+                        : (dd.severity === 4 ? monaco.MarkerSeverity.Hint : monaco.MarkerSeverity.Error));
                 if (severity === monaco.MarkerSeverity.Error) errorCount++;
                 else if (severity === monaco.MarkerSeverity.Warning) warningCount++;
                 else infoCount++;
                 markers.push({
                     severity,
-                    message: d.message || '',
-                    startLineNumber: (start.line || 0) + 1,
-                    startColumn: (start.character || 0) + 1,
-                    endLineNumber: (end.line || 0) + 1,
-                    endColumn: (end.character || 0) + 1,
-                    source: d.source || 'clangd',
-                    code: d.code ? String(d.code) : undefined
+                    message: (dd.message as string) || '',
+                    startLineNumber: ((start.line as number) || 0) + 1,
+                    startColumn: ((start.character as number) || 0) + 1,
+                    endLineNumber: ((end.line as number) || 0) + 1,
+                    endColumn: ((end.character as number) || 0) + 1,
+                    source: (dd.source as string) || 'clangd',
+                    code: dd.code ? String(dd.code) : undefined
                 });
             }
             const fileName = uri.replace(/^file:\/\//, '').split(/[\\/]/).pop() || '';
             logInfo('[LSP] 更新诊断: ' + fileName + ' 错误=' + errorCount + ' 警告=' + warningCount + ' 信息=' + infoCount);
-            monaco.editor.setModelMarkers(model, this.lspMarkerOwner, markers);
+            monaco.editor.setModelMarkers(model, this.lspMarkerOwner as unknown[], markers);
         } catch (err) {
             logWarn('[LSP] applyLspDiagnostics 失败:', err);
         }
     }
-    _installMarkerWidgetInterceptor(editor) {
+    _installMarkerWidgetInterceptor(editor: EditorLike) {
         try {
             if (!editor || editor.__oicppMarkerWidgetInstalled) return;
             const container = editor.getDomNode?.();
@@ -3761,7 +3989,7 @@ class MonacoEditorManager {
                     if (widget && widget.parentElement) {
                         const closeBtn = widget.querySelector('.codicon-close');
                         if (closeBtn) {
-                            closeBtn.click();
+                            (closeBtn as HTMLElement).click();
                         } else {
                             widget.remove();
                         }
@@ -3807,112 +4035,110 @@ class MonacoEditorManager {
         }
     }
 
-    clearLspDiagnostics(model) {
+    clearLspDiagnostics(model: MonacoITextModel | null) {
         try {
             if (typeof monaco === 'undefined' || !monaco.editor) return;
             if (!model) return;
-            monaco.editor.setModelMarkers(model, this.lspMarkerOwner, []);
+            monaco.editor.setModelMarkers(model, this.lspMarkerOwner as unknown[], []);
         } catch (err) {
             logWarn('[LSP] clearLspDiagnostics 失败:', err);
         }
     }
 
-    _initBreakpointSupport(editor, container, tabId) {
+    _initBreakpointSupport(editor: EditorLike, container: HTMLElement, tabId: string) {
         if (!editor || editor.__bpInited) return;
         editor.__bpInited = true;
         editor.__breakpointDecos = [];
         editor.__execDeco = null;
 
-        const decoration = line => ({
+        const decoration = (line: number) => ({
             range: new monaco.Range(line, 1, line, 1),
             options: { isWholeLine: true, glyphMarginClassName: 'breakpoint-glyph', glyphMargin: true }
         });
         const file = this.breakpointFile(editor, tabId);
-        const saved = file && this.debugBreakpointsByFile?.get(file);
+        const saved = file && (this.debugBreakpointsByFile as Map<string, Set<number>> | undefined)?.get(file);
         if (saved) {
-            const count = editor.getModel().getLineCount();
-            editor.__breakpointDecos = editor.deltaDecorations([], [...saved].filter(line => line <= count).map(decoration));
+            const count = (editor.getModel as () => { getLineCount: () => number })().getLineCount();
+            editor.__breakpointDecos = (editor.deltaDecorations as (o: unknown[], n: unknown[]) => unknown[])([], [...saved].filter(line => line <= count).map(decoration));
         }
-        editor.onDidChangeModelContent?.(() => this.rememberEditorBreakpoints(editor, tabId));
+        (editor.onDidChangeModelContent as ((fn: () => void) => unknown) | undefined)?.(() => this.rememberEditorBreakpoints(editor, tabId));
 
-        const toggleAt = line => {
+        const toggleAt = (line: number | undefined) => {
             try {
-                if (!Number.isInteger(line) || line <= 0) return;
-                const model = editor.getModel();
+                if (!Number.isInteger(line) || (line as number) <= 0) return;
+                const model = (editor.getModel as () => MonacoITextModel | null)();
                 if (!model) return;
-                const index = editor.__breakpointDecos.findIndex(id => model.getDecorationRange(id)?.startLineNumber === line);
+                const index = (editor.__breakpointDecos as unknown[]).findIndex(id => (model.getDecorationRange as (id: unknown) => { startLineNumber?: number } | null)(id)?.startLineNumber === line);
                 if (index >= 0) {
-                    editor.deltaDecorations(editor.__breakpointDecos.splice(index, 1), []);
+                    (editor.deltaDecorations as (o: unknown[], n: unknown[]) => unknown[])((editor.__breakpointDecos as unknown[]).splice(index, 1), []);
                 } else {
-                    editor.__breakpointDecos.push(...editor.deltaDecorations([], [decoration(line)]));
+                    (editor.__breakpointDecos as unknown[]).push(...(editor.deltaDecorations as (o: unknown[], n: unknown[]) => unknown[])([], [decoration(line as number)]));
                 }
                 this.rememberEditorBreakpoints(editor, tabId);
                 const filePath = this.breakpointFile(editor, tabId);
-                if (filePath && typeof require !== 'undefined' && (window.oicppApp || window.app)?.isDebugging) {
+                if (filePath && typeof require !== 'undefined' && (((window.oicppApp || window.app) as { isDebugging?: boolean } | undefined)?.isDebugging)) {
                     const { ipcRenderer } = require('electron');
                     ipcRenderer.send(index >= 0 ? 'debug-remove-breakpoint' : 'debug-add-breakpoint', { file: filePath, line });
                 }
-            } catch (error) {
-                logWarn('切换断点失败:', error);
-            }
+            } catch (error) { logWarn('切换断点失败:', error); }
         };
 
-        editor.onMouseDown((e) => {
+        (editor.onMouseDown as (h: (e: MonacoMouseEventLike) => void) => unknown)((e: MonacoMouseEventLike) => {
             try {
                 const t = e?.target;
                 const type = t?.type;
                 const L = monaco.editor.MouseTargetType;
                 if (type !== L.GUTTER_GLYPH_MARGIN) return;
-                if (t?.element?.className && /fold/gi.test(t.element.className)) return;
+                if (t?.element?.className && /fold/gi.test(t.element.className as string)) return;
                 const line = t?.position?.lineNumber;
                 toggleAt(line);
             } catch (_) {}
         });
 
         editor.getBreakpoints = () => {
-            const res = [];
+            const res = [] as unknown[];
             try {
-                const model = editor.getModel();
+                const model = (editor.getModel as () => MonacoITextModel | null)();
                 const file = editor.filePath || editor.fileName;
-                for (const id of editor.__breakpointDecos) {
-                    const r = model.getDecorationRange(id);
+                for (const id of (editor.__breakpointDecos as unknown[])) {
+                    const r = (model as MonacoITextModel).getDecorationRange(id);
                     if (r) res.push({ file, line: r.startLineNumber });
                 }
             } catch (_) {}
             return res;
         };
         editor.getBreakpointLines = () => {
-            const res = [];
+            const res = [] as unknown[];
             try {
-                const model = editor.getModel();
-                for (const id of editor.__breakpointDecos) {
-                    const r = model.getDecorationRange(id);
+                const model = (editor.getModel as () => MonacoITextModel | null)();
+                for (const id of (editor.__breakpointDecos as unknown[])) {
+                    const r = (model as MonacoITextModel).getDecorationRange(id);
                     if (r) res.push(r.startLineNumber);
                 }
             } catch (_) {}
             return res;
         };
 
-        editor.highlightLine = (line) => {
+        editor.highlightLine = (line: number) => {
             try {
                 const remove = editor.__execDeco ? [editor.__execDeco] : [];
                 const add = [{
-                    range: new monaco.Range(line, 1, line, 1),
+                    range: new monaco.Range(line as number, 1, line as number, 1),
                     options: { isWholeLine: true, className: 'debug-exec-line' }
                 }];
-                const [id] = editor.deltaDecorations(remove, add);
+                const [id] = (editor.deltaDecorations as (o: unknown[], n: unknown[]) => unknown[])(remove, add);
                 editor.__execDeco = id;
                 if (typeof editor.revealLineInCenterIfOutsideViewport === 'function') {
-                    editor.revealLineInCenterIfOutsideViewport(line);
+                    (editor.revealLineInCenterIfOutsideViewport as (line: number) => void)(line);
                 } else {
-                    editor.revealLineInCenter(line, monaco.editor.ScrollType.Smooth);
+                    (editor.revealLineInCenter as (line: number, scrollType?: unknown) => void)(line, monaco.editor.ScrollType.Smooth);
                 }
             } catch (e) { logWarn('高亮执行行失败:', e); }
         };
         editor.clearExecHighlight = () => {
             try {
                 if (editor.__execDeco) {
-                    editor.deltaDecorations([editor.__execDeco], []);
+                    (editor.deltaDecorations as (o: unknown[], n: unknown[]) => unknown[])([editor.__execDeco], []);
                     editor.__execDeco = null;
                 }
             } catch (_) {}
@@ -3920,9 +4146,10 @@ class MonacoEditorManager {
     }
 
     getCurrentContent() {
-        if (this.currentEditor) {
+        const editor = this.currentEditor;
+        if (editor) {
             try {
-                return this.currentEditor.getValue();
+                return (editor as { getValue(): string }).getValue();
             } catch (error) {
                 logError('获取编辑器内容失败:', error);
                 return null;
@@ -3931,18 +4158,18 @@ class MonacoEditorManager {
         return null;
     }
 
-    getFileNameFromPath(filePath) {
+    getFileNameFromPath(filePath: string | null | undefined): string {
         if (!filePath) return 'untitled';
         const parts = filePath.split(/[\\/]/);
         return parts[parts.length - 1];
     }
 
-    isMarkdownFile(filePathOrName) {
+    isMarkdownFile(filePathOrName: unknown) {
         if (!filePathOrName || typeof filePathOrName !== 'string') return false;
         return filePathOrName.toLowerCase().endsWith('.md');
     }
 
-    updateMarkdownPreviewContextKey(editor, filePath = null, fileName = null) {
+    updateMarkdownPreviewContextKey(editor: EditorLike | null, filePath: string | null = null, fileName: string | null = null) {
         if (!editor) return;
         const candidate = (typeof filePath === 'string' && filePath)
             ? filePath
@@ -3951,18 +4178,18 @@ class MonacoEditorManager {
         try {
             if (!editor.__markdownPreviewContextKey && typeof editor.createContextKey === 'function') {
                 editor.__markdownPreviewContextKey = editor.createContextKey('oicppIsMarkdown', isMarkdown);
-            } else if (editor.__markdownPreviewContextKey && typeof editor.__markdownPreviewContextKey.set === 'function') {
-                editor.__markdownPreviewContextKey.set(isMarkdown);
+            } else if (editor.__markdownPreviewContextKey && typeof (editor.__markdownPreviewContextKey as { set?: unknown }).set === 'function') {
+                (editor.__markdownPreviewContextKey as { set: (v: boolean) => void }).set(isMarkdown);
             }
         } catch (_) { }
     }
 
-    getLanguageFromFileName(fileName) {
+    getLanguageFromFileName(fileName: unknown) {
         const normalizedFileName = String(fileName || '').trim();
         if (normalizedFileName && !normalizedFileName.includes('.')) {
             return 'cpp';
         }
-        const ext = normalizedFileName.split('.').pop().toLowerCase();
+        const ext = normalizedFileName.split('.').pop()?.toLowerCase() || '';
         switch (ext) {
             case 'cpp':
             case 'cc':
@@ -3997,20 +4224,20 @@ class MonacoEditorManager {
         }
     }
 
-    async switchTab(tabId) {
+    async switchTab(tabId: string) {
         const groupId = this.tabIdToGroupId.get(tabId) || 'group-1';
         const editorArea = this.getGroupContainer(groupId);
         if (!editorArea) return;
 
         const containers = editorArea.querySelectorAll('.monaco-editor-container');
-        containers.forEach(c => this.setEditorContainerVisible(c, false));
+        containers.forEach((c) => this.setEditorContainerVisible(c as HTMLElement, false));
 
         let targetContainer = this.tabIdToContainer.get(tabId) || null;
         if (targetContainer && targetContainer.parentElement !== editorArea) {
             editorArea.appendChild(targetContainer);
         }
         if (!targetContainer) {
-            targetContainer = editorArea.querySelector(`[data-tab-id="${tabId}"]`);
+            targetContainer = (editorArea.querySelector as (selector: string) => Element | null)(`[data-tab-id="${tabId}"]`) as HTMLElement | null;
             if (targetContainer) {
                 this.tabIdToContainer.set(tabId, targetContainer);
             }
@@ -4023,18 +4250,18 @@ class MonacoEditorManager {
                 const isDiff = !!editor.__isDiffEditor;
                 this.currentEditor = (isDiff && editor.getModifiedEditor) ? editor.getModifiedEditor() : editor;
 
-                const filePath = this.tabIdToFilePath.get(tabId) || (isDiff ? (editor.__diffMeta?.modifiedPath || editor.__diffMeta?.originalPath) : null);
+                const filePath = this.tabIdToFilePath.get(tabId) || (isDiff ? ((editor as { __diffMeta?: { modifiedPath?: string | null; originalPath?: string | null; label?: string | null } }).__diffMeta?.modifiedPath || (editor as { __diffMeta?: { modifiedPath?: string | null; originalPath?: string | null; label?: string | null } }).__diffMeta?.originalPath) : null);
                 if (filePath) {
                     this.currentFilePath = filePath;
                     this.currentFileName = this.getFileNameFromPath(filePath);
                 } else {
                     this.currentFilePath = null;
-                    this.currentFileName = isDiff ? (editor.__diffMeta?.label || editor.fileName || 'diff') : (editor.fileName || 'untitled');
+                    this.currentFileName = isDiff ? ((editor as { __diffMeta?: { modifiedPath?: string | null; originalPath?: string | null; label?: string | null } }).__diffMeta?.label || editor.fileName || 'diff') : (editor.fileName || 'untitled');
                 }
 
                 this.updateMarkdownPreviewContextKey(this.currentEditor, this.currentFilePath, this.currentFileName);
 
-                editor.layout();
+                (editor.layout as () => void)();
                 this.groupActiveTab.set(groupId, tabId);
             } else {
                 logError('未在 editors Map 中找到对应的编辑器实例:', tabId);
@@ -4044,7 +4271,7 @@ class MonacoEditorManager {
         }
     }
 
-    generateTabId(fileName, filePath) {
+    generateTabId(fileName: string | null, filePath: string | null): string {
         try {
             if (filePath) {
                 const normalized = filePath.replace(/\\/g, '/');
@@ -4087,27 +4314,27 @@ class MonacoEditorManager {
         } catch (_) { return fileName || 'untitled'; }
     }
 
-    markEditorModified(tabId) {
+    markEditorModified(tabId: string) {
         const manager = window.tabManager;
         // tabId 在移动和重命名后不变，不能使用创建编辑器时捕获的旧文件路径。
         const tab = manager?.getTabDataByTabId?.(tabId);
         if (tab) manager.markTabAsModifiedByUniqueKey(tab.uniqueKey);
     }
 
-    updateTabFilePath(tabId, newPath) {
+    updateTabFilePath(tabId: string, newPath: string) {
         try {
             if (!tabId || !newPath) return;
             const ed = this.editors.get(tabId);
-            const previousFile = ed && this.breakpointFile(ed, tabId);
+            const previousFile = ed && this.breakpointFile(ed as EditorLike, tabId);
             this.tabIdToFilePath.set(tabId, newPath);
             if (ed) {
                 ed.filePath = newPath;
                 ed.fileName = this.getFileNameFromPath(newPath);
                 ed.getFilePath = () => ed.filePath || newPath;
-                if (previousFile && previousFile !== this.breakpointFile(ed, tabId)) {
-                    this.debugBreakpointsByFile?.delete(previousFile);
+                if (previousFile && previousFile !== this.breakpointFile(ed as EditorLike, tabId)) {
+                    (this.debugBreakpointsByFile as Map<string, Set<number>> | undefined)?.delete(previousFile);
                 }
-                this.rememberEditorBreakpoints(ed, tabId);
+                this.rememberEditorBreakpoints(ed as EditorLike, tabId);
                 try {
                     const model = ed.getModel ? ed.getModel() : null;
                     if (model) {
@@ -4126,28 +4353,35 @@ class MonacoEditorManager {
         } catch (e) { logWarn('updateTabFilePath 失败:', e); }
     }
 
-    getSelectedText(fileName) {
-        if (this.currentEditor) {
-            const selection = this.currentEditor.getSelection();
-            return this.currentEditor.getModel().getValueInRange(selection);
+    getSelectedText(fileName: unknown) {
+        const editor = this.currentEditor;
+        if (editor) {
+            const selection = editor.getSelection();
+            const model = editor.getModel();
+            if (selection && model) {
+                return (model as MonacoITextModel).getValueInRange(selection) || '';
+            }
         }
         return '';
     }
 
-    insertText(fileName, text) {
-        if (this.currentEditor) {
-            const position = this.currentEditor.getPosition();
-            this.currentEditor.executeEdits('insert-text', [{
-                range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column),
-                text: text
-            }]);
+    insertText(fileName: unknown, text: string) {
+        const editor = this.currentEditor as EditorLike & { executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown };
+        if (editor) {
+            const position = editor.getPosition();
+            if (position) {
+                editor.executeEdits('insert-text', [{
+                    range: new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column),
+                    text: text
+                }]);
+            }
         }
     }
 
-    async saveFile(fileName) {
-        if (this.currentEditor) {
-            const editor = this.currentEditor;
-            const content = editor.getValue();
+    async saveFile(fileName: unknown) {
+        const editor = this.currentEditor;
+        if (editor) {
+            const content = (editor.getValue as () => string)();
             let filePath = editor.filePath || this.currentFilePath;
             if (filePath && window.electronIPC) {
                 try {
@@ -4164,19 +4398,19 @@ class MonacoEditorManager {
                 filePath = editor.filePath || filePath;
                 return await new Promise((resolve) => {
                     let settled = false;
-                    let offFileSaved = null;
-                    const finish = (result) => {
+                    let offFileSaved: (() => void) | null = null;
+                    const finish = (result: { success: boolean; error?: string; timeout?: boolean }) => {
                         if (settled) return;
                         settled = true;
                         clearTimeout(timer);
                         try { if (typeof offFileSaved === 'function') offFileSaved(); } catch (_) { }
                         resolve(result);
                     };
-                    const handleFileSaved = (event, savedPath, error) => {
+                    const handleFileSaved = (event: unknown, savedPath: unknown, error: unknown) => {
                         if (savedPath !== filePath) return;
                         if (error) {
                             logError('保存失败:', error);
-                            finish({ success: false, error: error?.message || String(error) });
+                            finish({ success: false, error: (error as { message?: string })?.message || String(error) });
                         } else {
                             this.markFileSaved(filePath);
                             finish({ success: true });
@@ -4198,19 +4432,19 @@ class MonacoEditorManager {
         return { success: false, error: 'no-editor' };
     }
 
-    markFileSaved(filePath) {
+    markFileSaved(filePath: unknown) {
         if (window.tabManager) {
             const key = String(filePath || '').replace(/\\/g, '/');
             if (key && typeof window.tabManager.markTabAsSavedByUniqueKey === 'function') {
                 window.tabManager.markTabAsSavedByUniqueKey(key);
                 return;
             }
-            const fileName = this.getFileNameFromPath(filePath);
+            const fileName = this.getFileNameFromPath(filePath as string | null);
             window.tabManager.markTabAsSaved(fileName);
         }
     }
 
-    cleanupEditor(tabId) {
+    cleanupEditor(tabId: string) {
         logInfo('清理编辑器:', tabId);
         
         const editor = this.editors.get(tabId);
@@ -4240,10 +4474,10 @@ class MonacoEditorManager {
 
         const diffEntry = this.diffEditors.get(tabId);
         if (diffEntry) {
-            try { this.closeLspDocument(diffEntry.modifiedModel); } catch (_) { }
-            try { this.closeLspDocument(diffEntry.originalModel); } catch (_) { }
-            try { diffEntry.originalModel?.dispose?.(); } catch (_) { }
-            try { diffEntry.modifiedModel?.dispose?.(); } catch (_) { }
+            try { this.closeLspDocument(diffEntry.modifiedModel as LspModel | null); } catch (_) { }
+            try { this.closeLspDocument(diffEntry.originalModel as LspModel | null); } catch (_) { }
+            try { (diffEntry.originalModel as { dispose?: () => void })?.dispose?.(); } catch (_) { }
+            try { (diffEntry.modifiedModel as { dispose?: () => void })?.dispose?.(); } catch (_) { }
             this.diffEditors.delete(tabId);
         }
         
@@ -4255,30 +4489,30 @@ class MonacoEditorManager {
         }
     }
 
-    async createDiffEditor(tabId, options = {}) {
-        let container = null;
-        let originalModel = null;
-        let modifiedModel = null;
-        let diffEditor = null;
+    async createDiffEditor(tabId: string, options: Record<string, unknown> = {}): Promise<MonacoIDiffEditor | null> {
+        let container: HTMLDivElement | null = null;
+        let originalModel: MonacoITextModel | null = null;
+        let modifiedModel: MonacoITextModel | null = null;
+        let diffEditor: MonacoIDiffEditor | null = null;
         try {
             const existing = this.editors.get(tabId);
             if (existing && existing.__isDiffEditor) {
-                return this.showDiffEditor(tabId, options);
+                return this.showDiffEditor(tabId, options) as Promise<MonacoIDiffEditor | null>;
             }
 
-            const groupId = options.groupId || options.targetGroupId || 'group-1';
+            const groupId = (options.groupId || options.targetGroupId || 'group-1') as string;
             const editorArea = this.getGroupContainer(groupId);
             if (!editorArea) {
                 logError('未找到编辑器区域，无法创建 Diff 视图');
                 return null;
             }
 
-            editorArea.querySelectorAll('.monaco-editor-container').forEach(c => this.setEditorContainerVisible(c, false));
+            editorArea.querySelectorAll('.monaco-editor-container').forEach((c) => this.setEditorContainerVisible(c as HTMLElement, false));
 
             container = document.createElement('div');
             container.className = 'monaco-editor-container diff-editor-container';
-            container.dataset.tabId = tabId;
-            container.dataset.groupId = groupId;
+            (container.dataset).tabId = tabId;
+            (container.dataset).groupId = groupId;
             container.style.width = '100%';
             container.style.height = '100%';
             editorArea.appendChild(container);
@@ -4289,18 +4523,18 @@ class MonacoEditorManager {
             await this.ensureLspReady();
             this.registerCppSemanticHighlightingProviders();
 
-            const originalPath = options.originalPath || '';
-            const modifiedPath = options.modifiedPath || '';
-            const originalFileName = this.getFileNameFromPath(originalPath) || options.label || 'original';
-            const modifiedFileName = this.getFileNameFromPath(modifiedPath) || options.label || 'modified';
+            const originalPath = (options.originalPath as string || '');
+            const modifiedPath = (options.modifiedPath as string || '');
+            const originalFileName = this.getFileNameFromPath(originalPath) || options.label as string || 'original';
+            const modifiedFileName = this.getFileNameFromPath(modifiedPath) || options.label as string || 'modified';
             const originalLanguage = this.getLanguageFromFileName(originalFileName);
             const modifiedLanguage = this.getLanguageFromFileName(modifiedFileName);
 
             const originalUri = monaco.Uri.parse(`inmemory://diff/${tabId}/original`);
             const modifiedUri = monaco.Uri.parse(`inmemory://diff/${tabId}/modified`);
 
-            originalModel = monaco.editor.createModel(options.originalContent || '', originalLanguage, originalUri);
-            modifiedModel = monaco.editor.createModel(options.modifiedContent || '', modifiedLanguage, modifiedUri);
+            originalModel = monaco.editor.createModel((options.originalContent as string || ''), originalLanguage, originalUri);
+            modifiedModel = monaco.editor.createModel((options.modifiedContent as string || ''), modifiedLanguage, modifiedUri);
 
             diffEditor = monaco.editor.createDiffEditor(container, {
                 renderSideBySide: true,
@@ -4330,32 +4564,33 @@ class MonacoEditorManager {
             diffEditor.filePath = modifiedPath || originalPath || null;
             diffEditor.fileName = options.label || `${originalFileName} vs ${modifiedFileName}`;
 
+            const diffEditorForClosure = diffEditor;
             diffEditor.getValue = () => {
                 try {
-                    const model = diffEditor.getModel?.();
+                    const model = diffEditorForClosure.getModel?.();
                     return model?.modified?.getValue?.() || '';
                 } catch (_) { return ''; }
             };
 
-            diffEditor.setValue = (val) => {
+            diffEditor.setValue = (val: string) => {
                 try {
-                    const model = diffEditor.getModel?.();
+                    const model = diffEditorForClosure.getModel?.();
                     if (model?.modified?.setValue) {
                         model.modified.setValue(val);
                     }
                 } catch (_) { }
             };
 
-            this.editors.set(tabId, diffEditor);
-            this.diffEditors.set(tabId, { originalModel, modifiedModel });
+            this.editors.set(tabId, diffEditor as unknown as EditorLike);
+            this.diffEditors.set(tabId, { originalModel, modifiedModel } as unknown as EditorLike);
             this.tabIdToContainer.set(tabId, container);
             this.tabIdToGroupId.set(tabId, groupId);
-            this.tabIdToFilePath.set(tabId, diffEditor.filePath || null);
+            this.tabIdToFilePath.set(tabId, String(diffEditor.filePath || ''));
             this.groupActiveTab.set(groupId, tabId);
 
-            this.currentEditor = diffEditor.getModifiedEditor ? diffEditor.getModifiedEditor() : diffEditor;
-            this.currentFilePath = diffEditor.filePath || null;
-            this.currentFileName = diffEditor.fileName || 'diff';
+            this.currentEditor = (diffEditor.getModifiedEditor ? diffEditor.getModifiedEditor() : diffEditor) as unknown as EditorLike;
+            this.currentFilePath = String(diffEditor.filePath || '');
+            this.currentFileName = String(diffEditor.fileName || 'diff');
 
             return diffEditor;
         } catch (error) {
@@ -4363,13 +4598,13 @@ class MonacoEditorManager {
             // 失败时回滚已创建的容器与模型，避免出现打不开的空白 diff 标签和资源泄漏。
             try { if (diffEditor) diffEditor.dispose(); } catch (_) { }
             try { if (originalModel) originalModel.dispose(); } catch (_) { }
-            try { if (modifiedModel) modifiedModel.dispose(); } catch (_) { }
+            try { if (modifiedModel) modifiedModel.dispose?.(); } catch (_) { }
             try { if (container && container.parentNode) container.parentNode.removeChild(container); } catch (_) { }
             return null;
         }
     }
 
-    async showDiffEditor(tabId, options = {}) {
+    async showDiffEditor(tabId: string, options: Record<string, unknown> = {}): Promise<MonacoIDiffEditor | EditorLike | null> {
         try {
             const editor = this.editors.get(tabId);
             if (!editor || !editor.__isDiffEditor) {
@@ -4379,14 +4614,14 @@ class MonacoEditorManager {
                 return null;
             }
 
-            const groupId = options.groupId || this.tabIdToGroupId.get(tabId) || 'group-1';
+            const groupId = (options.groupId || this.tabIdToGroupId.get(tabId) || 'group-1') as string;
             const editorArea = this.getGroupContainer(groupId);
             if (!editorArea) {
                 logError('未找到目标编辑器区域，无法显示 Diff 视图');
                 return null;
             }
 
-            editorArea.querySelectorAll('.monaco-editor-container').forEach(c => this.setEditorContainerVisible(c, false));
+            editorArea.querySelectorAll('.monaco-editor-container').forEach((c) => this.setEditorContainerVisible(c as HTMLElement, false));
 
             const container = this.tabIdToContainer.get(tabId) || null;
             if (container) {
@@ -4396,9 +4631,9 @@ class MonacoEditorManager {
                 this.setEditorContainerVisible(container, true);
             }
 
-            editor.layout();
+            (editor.layout as () => void)();
             this.currentEditor = editor.getModifiedEditor ? editor.getModifiedEditor() : editor;
-            const diffMeta = editor.__diffMeta || {};
+            const diffMeta = (editor.__diffMeta as { modifiedPath?: string | null; originalPath?: string | null; label?: string | null }) || {};
             this.currentFilePath = diffMeta.modifiedPath || diffMeta.originalPath || this.tabIdToFilePath.get(tabId) || null;
             this.currentFileName = diffMeta.label || this.getFileNameFromPath(this.currentFilePath) || 'diff';
             this.tabIdToGroupId.set(tabId, groupId);
@@ -4410,7 +4645,7 @@ class MonacoEditorManager {
         }
     }
 
-    updateSettings(settings) {
+    updateSettings(settings: Record<string, unknown> | null | undefined) {
         if (settings && Object.prototype.hasOwnProperty.call(settings, 'syntaxColorsByTheme')) {
             this.syntaxColorsByTheme = this.normalizeSyntaxColorsByTheme(settings.syntaxColorsByTheme);
         }
@@ -4421,23 +4656,23 @@ class MonacoEditorManager {
         this.updateClangFormatSettings(settings);
 
         if (this.currentEditor && settings) {
-            const updateOptions = {};
+            const updateOptions: Record<string, unknown> = {};
             updateOptions['semanticHighlighting.enabled'] = true;
-            let targetFontSize = null;
+            let targetFontSize: number | null = null;
             if (settings.fontSize !== undefined) {
-                const fontSize = parseInt(settings.fontSize, 10);
+                const fontSize = parseInt(settings.fontSize as string, 10);
                 if (!Number.isNaN(fontSize)) {
                     updateOptions.fontSize = fontSize;
                     targetFontSize = fontSize;
                 }
             } else {
                 try {
-                    targetFontSize = this.currentEditor.getOptions().get(monaco.editor.EditorOption.fontSize);
+                    targetFontSize = (this.currentEditor.getOptions().get(monaco.editor.EditorOption.fontSize) || null) as number | null;
                 } catch (_) { }
             }
 
             if (settings.lineHeight !== undefined) {
-                const parsedLineHeight = parseInt(settings.lineHeight, 10);
+                const parsedLineHeight = parseInt(settings.lineHeight as string, 10);
                 this.lineHeightSetting = !Number.isNaN(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : 0;
             }
 
@@ -4447,20 +4682,20 @@ class MonacoEditorManager {
             
             if (settings.fontFamily) {
                 if (window.fontDetector) {
-                    updateOptions.fontFamily = window.fontDetector.validateFont(settings.fontFamily);
+                    updateOptions.fontFamily = window.fontDetector.validateFont(settings.fontFamily as string);
                 } else {
                     updateOptions.fontFamily = settings.fontFamily;
                 }
             } else if (settings.font) {
                 if (window.fontDetector) {
-                    updateOptions.fontFamily = window.fontDetector.validateFont(settings.font);
+                    updateOptions.fontFamily = window.fontDetector.validateFont(settings.font as string);
                 } else {
                     updateOptions.fontFamily = settings.font;
                 }
             }
-            
+
             if (settings.tabSize !== undefined) {
-                const parsedTabSize = parseInt(settings.tabSize, 10);
+                const parsedTabSize = parseInt(settings.tabSize as string, 10);
                 if (!Number.isNaN(parsedTabSize) && parsedTabSize > 0) {
                     updateOptions.tabSize = parsedTabSize;
                 }
@@ -4503,20 +4738,21 @@ class MonacoEditorManager {
                 }
             }
             
-            this.currentEditor.updateOptions(updateOptions);
+            this.currentEditor.updateOptions?.(updateOptions);
             setTimeout(() => {
                 if (this.currentEditor && this.currentEditor.layout) {
-                    this.currentEditor.layout();
+                    const editorForZoom = this.currentEditor as EditorLike & { layout(): void; trigger(s: string, a: string, p?: unknown): unknown };
+                    editorForZoom.layout();
                     setTimeout(() => {
-                        this.currentEditor.layout();
-                        this.currentEditor.trigger('source', 'editor.action.fontZoomReset');
+                        editorForZoom.layout();
+                        editorForZoom.trigger('source', 'editor.action.fontZoomReset');
                     }, 50);
                 }
             }, 100);
         }
     }
 
-    updateFormatterSettings(settings = {}) {
+    updateFormatterSettings(settings: Record<string, unknown> | null | undefined = {}) {
         if (!settings || typeof settings !== 'object') {
             return;
         }
@@ -4545,18 +4781,18 @@ class MonacoEditorManager {
         };
     }
 
-    normalizeClangFormatStyle(raw = null) {
+    normalizeClangFormatStyle(raw: Record<string, unknown> | null = null) {
         const defaults = this.getDefaultClangFormatStyle();
         const normalized = { ...defaults };
         if (!raw || typeof raw !== 'object') {
             return normalized;
         }
 
-        const toInt = (value, fallback) => {
-            const parsed = parseInt(value, 10);
+        const toInt = (value: unknown, fallback: number): number => {
+            const parsed = parseInt(value as string, 10);
             return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
         };
-        const toBool = (value, fallback) => {
+        const toBool = (value: unknown, fallback: boolean): boolean => {
             if (typeof value === 'boolean') return value;
             if (typeof value === 'string') {
                 const lowered = value.trim().toLowerCase();
@@ -4565,7 +4801,7 @@ class MonacoEditorManager {
             }
             return fallback;
         };
-        const toEnum = (value, allowed, fallback) => {
+        const toEnum = (value: unknown, allowed: string[], fallback: string): string => {
             const rawValue = String(value || '').trim();
             if (!rawValue) return fallback;
             const matched = allowed.find((item) => item.toLowerCase() === rawValue.toLowerCase());
@@ -4599,12 +4835,12 @@ class MonacoEditorManager {
         return normalized;
     }
 
-    updateClangFormatSettings(settings = {}) {
+    updateClangFormatSettings(settings: Record<string, unknown> | null | undefined = {}) {
         if (!settings || typeof settings !== 'object') {
             return;
         }
 
-        const source = settings.clangFormatStyle || settings.clangFormat || settings.clangFormatSettings || null;
+        const source = (settings.clangFormatStyle || settings.clangFormat || settings.clangFormatSettings || null) as Record<string, unknown> | null;
         if (source && typeof source === 'object') {
             this.clangFormatStyle = this.normalizeClangFormatStyle(source);
             return;
@@ -4625,7 +4861,7 @@ class MonacoEditorManager {
     }
     
     
-    async newFile(fileName) {
+    async newFile(fileName: string | null) {
         logInfo('MonacoEditorManager: 创建新文件:', fileName);
         
         if (!fileName) {
@@ -4638,7 +4874,7 @@ class MonacoEditorManager {
                 if (window.electronAPI && window.electronAPI.getAllSettings) {
                     const settings = await window.electronAPI.getAllSettings();
                     if (settings && settings.cppTemplate) {
-                        defaultContent = settings.cppTemplate;
+                        defaultContent = settings.cppTemplate as string;
                     } else {
                         defaultContent = '';
                     }
@@ -4671,30 +4907,33 @@ class MonacoEditorManager {
         return fileName;
     }
 
-    addWheelZoomListenerToEditorArea(editor) {
-    const editorArea = document.querySelector('.editor-groups');
+    addWheelZoomListenerToEditorArea(editor: unknown) {
+    const editorArea = (document.querySelector as (selector: string) => Element | null)('.editor-groups') as HTMLElement | null;
         if (!editorArea || editorArea.hasGlobalWheelZoomListener) {
             return;
         }
                 
-        editorArea.addEventListener('wheel', (e) => {
+        editorArea.addEventListener('wheel', (e: WheelEvent) => {
             
-            if (e.ctrlKey && this.currentEditor) {
+            if (e.ctrlKey) {
+                const ed = this.currentEditor;
+                if (!ed) return;
                 e.preventDefault();
                 e.stopPropagation();
-                               
+
                 try {
-                    const currentOptions = this.currentEditor.getOptions();
-                    const currentFontSize = currentOptions.get(monaco.editor.EditorOption.fontSize);
+                    const currentOptions = ed.getOptions();
+                    if (!currentOptions) return;
+                    const currentFontSize = Number(currentOptions.get(monaco.editor.EditorOption.fontSize) || 14);
                     let newFontSize = currentFontSize;
                     if (e.deltaY < 0) {
                         newFontSize = Math.min(currentFontSize + 1, 72);
                     } else {
                         newFontSize = Math.max(currentFontSize - 1, 8);
                     }
-                                        
+
                     if (newFontSize !== currentFontSize) {
-                        this.currentEditor.updateOptions({ 
+                        (ed.updateOptions as (o: unknown) => void)({
                             fontSize: newFontSize,
                             lineHeight: this.getLineHeightValue(newFontSize, this.lineHeightSetting)
                         });
@@ -4709,7 +4948,7 @@ class MonacoEditorManager {
                         document.documentElement.style.setProperty('--editor-font-size', newFontSize + 'px');
 
                         setTimeout(() => {
-                            this.currentEditor.layout();
+                            (ed.layout as () => void)();
                         }, 50);
                     } else {
                     }
@@ -4722,7 +4961,7 @@ class MonacoEditorManager {
     editorArea.hasGlobalWheelZoomListener = true;
     }
 
-    addWheelZoomListener(editor, container) {        
+    addWheelZoomListener(editor: EditorLike | null, container: HTMLElement | null) {
         if (!container || container.hasWheelZoomListener) {
             return; // 避免重复添加
         }
@@ -4731,10 +4970,10 @@ class MonacoEditorManager {
         // 并按帧合并，既保证平滑又保留鼠标滚轮的“一格一档”手感。
         const WHEEL_ZOOM_UNIT = 100; // 累积多少 deltaY 缩放一档
         const MAX_STEPS_PER_FRAME = 3; // 单帧最多缩放档数，避免惯性滚动时跳变
-        let wheelRAF = null;
+        let wheelRAF: number | null = null;
         let wheelAccum = 0;
 
-        const persistFontSize = (newFontSize) => {
+        const persistFontSize = (newFontSize: number) => {
             if (this._pendingFontSizeSave) {
                 clearTimeout(this._pendingFontSizeSave);
             }
@@ -4751,7 +4990,7 @@ class MonacoEditorManager {
             }, 400);
         };
 
-        const wheelHandler = (e) => {
+        const wheelHandler = (e: WheelEvent) => {
             if (!e.ctrlKey) {
                 return;
             }
@@ -4779,18 +5018,17 @@ class MonacoEditorManager {
                 const steps = wheelAccum < 0 ? -magnitude : magnitude;
                 wheelAccum -= steps * WHEEL_ZOOM_UNIT;
                 try {
-                    const currentOptions = editor.getOptions();
-                    const currentFontSize = currentOptions.get(monaco.editor.EditorOption.fontSize);
+                    const currentFontSize = ((editor as Required<EditorLike>).getOptions()?.get(monaco.editor.EditorOption.fontSize) || 8) as number;
                     // deltaY > 0（向下/捏合缩小）时降低字号
                     const newFontSize = Math.max(8, Math.min(72, currentFontSize - steps));
                     if (newFontSize !== currentFontSize) {
-                        editor.updateOptions({ 
+                        (editor as Required<EditorLike>).updateOptions({
                             fontSize: newFontSize,
                             lineHeight: this.getLineHeightValue(newFontSize, this.lineHeightSetting)
                         });
                         persistFontSize(newFontSize);
                         document.documentElement.style.setProperty('--editor-font-size', newFontSize + 'px');
-                        editor.layout();
+                        (editor as Required<EditorLike>).layout();
                     }
                 } catch (error) {
                     logError('[字体调整] 调整字体大小时发生错误:', error);
@@ -4800,7 +5038,7 @@ class MonacoEditorManager {
         };
         container.addEventListener('wheel', wheelHandler, { capture: true, passive: false });
         try {
-            const dom = editor.getDomNode && editor.getDomNode();
+            const dom = (editor as Required<EditorLike>).getDomNode && (editor as Required<EditorLike>).getDomNode();
             if (dom && !dom._wheelZoomHooked) {
                 dom.addEventListener('wheel', wheelHandler, { capture: true, passive: false });
                 dom._wheelZoomHooked = true;
@@ -4810,30 +5048,30 @@ class MonacoEditorManager {
     container.hasWheelZoomListener = true;
     }
 
-    updateAllEditorsSettings(settings) {
+    updateAllEditorsSettings(settings: Record<string, unknown>) {
                
         this.updateSettings(settings);
         this.updateFormatterSettings(settings);
         
     this.editors.forEach((editor, fileName) => {
             if (editor && editor !== this.currentEditor) {
-                const updateOptions = {};
+                const updateOptions: Record<string, unknown> = {};
                 updateOptions['semanticHighlighting.enabled'] = true;
-                let targetFontSize = null;
+                let targetFontSize: number | null = null;
                 if (settings.fontSize !== undefined) {
-                    const fontSize = parseInt(settings.fontSize, 10);
+                    const fontSize = parseInt(settings.fontSize as string, 10);
                     if (!Number.isNaN(fontSize)) {
                         updateOptions.fontSize = fontSize;
                         targetFontSize = fontSize;
                     }
                 } else {
                     try {
-                        targetFontSize = editor.getOptions().get(monaco.editor.EditorOption.fontSize);
+                        targetFontSize = (editor.getOptions()?.get(monaco.editor.EditorOption.fontSize) || null) as number | null;
                     } catch (_) { }
                 }
 
                 if (settings.lineHeight !== undefined) {
-                    const parsedLineHeight = parseInt(settings.lineHeight, 10);
+                    const parsedLineHeight = parseInt(settings.lineHeight as string, 10);
                     this.lineHeightSetting = !Number.isNaN(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : 0;
                 }
 
@@ -4843,13 +5081,13 @@ class MonacoEditorManager {
                 if (settings.fontFamily || settings.font) {
                     const fontToValidate = settings.fontFamily || settings.font;
                     if (window.fontDetector) {
-                        updateOptions.fontFamily = window.fontDetector.validateFont(fontToValidate);
+                        updateOptions.fontFamily = window.fontDetector.validateFont(fontToValidate as string);
                     } else {
                         updateOptions.fontFamily = fontToValidate;
                     }
                 }
                 if (settings.tabSize !== undefined) {
-                    const parsedTabSize = parseInt(settings.tabSize, 10);
+                    const parsedTabSize = parseInt(settings.tabSize as string, 10);
                     if (!Number.isNaN(parsedTabSize) && parsedTabSize > 0) {
                         updateOptions.tabSize = parsedTabSize;
                     }
@@ -4884,10 +5122,10 @@ class MonacoEditorManager {
 
                 
                 try {
-                    editor.updateOptions(updateOptions); 
-                    const editorContainer = document.querySelector(`[data-tab-id="${fileName}"]`);
+                    (editor.updateOptions as (o: unknown) => void)(updateOptions);
+                    const editorContainer = (document.querySelector as (selector: string) => Element | null)(`[data-tab-id="${fileName}"]`);
                     if (editorContainer) {
-                        this.addWheelZoomListener(editor, editorContainer);
+                        this.addWheelZoomListener(editor, editorContainer as HTMLElement);
                     }
                     
                     setTimeout(() => {
@@ -4895,8 +5133,8 @@ class MonacoEditorManager {
                             editor.layout();
                                                         
                             setTimeout(() => {
-                                editor.layout();
-                                editor.trigger('source', 'editor.action.fontZoomReset');
+                                (editor.layout as () => void)();
+                                (editor.trigger as (source: string, kind: unknown) => void)('source', 'editor.action.fontZoomReset');
                             }, 50);
                         }
                     }, 100);
@@ -4954,7 +5192,7 @@ class MonacoEditorManager {
         }
     }
 
-    setSyntaxCheckEnabled(enabled) {
+    setSyntaxCheckEnabled(enabled: unknown) {
         const nextEnabled = enabled !== false;
         const changed = this._syntaxCheckEnabled !== nextEnabled;
         this._syntaxCheckEnabled = nextEnabled;
@@ -4975,11 +5213,11 @@ class MonacoEditorManager {
             const models = monaco.editor.getModels ? monaco.editor.getModels() : [];
             for (const model of models) {
                 try {
-                    monaco.editor.setModelMarkers(model, this.lspMarkerOwner, []);
+                    monaco.editor.setModelMarkers(model, this.lspMarkerOwner as unknown[], []);
                 } catch (_) { }
             }
         } catch (err) {
-            logWarn('[LSP] 清理语法检查标记失败:', err?.message || err);
+            logWarn('[LSP] 清理语法检查标记失败:', (err as { message?: string })?.message || err);
         }
     }
 
@@ -4987,11 +5225,11 @@ class MonacoEditorManager {
         try {
             for (const model of this._lspDocuments.keys()) {
                 if (model) {
-                    this.sendLspDidChange(model);
+                    this.sendLspDidChange(model as LspModel);
                 }
             }
         } catch (err) {
-            logWarn('[LSP] 刷新语法检查失败:', err?.message || err);
+            logWarn('[LSP] 刷新语法检查失败:', (err as { message?: string })?.message || err);
         }
     }
 
@@ -5014,7 +5252,7 @@ class MonacoEditorManager {
         }
     }
 
-    async copyToClipboard(text) {
+    async copyToClipboard(text: string) {
         let success = false;
         
         if (!success && window.electronAPI && typeof window.electronAPI.clipboardWriteText === 'function') {
@@ -5077,16 +5315,17 @@ class MonacoEditorManager {
     }
     
     async readFromClipboard() {
-        let text = null;
+        let text: string | null = null;
         
         if (!text && window.electronAPI && typeof window.electronAPI.clipboardReadText === 'function') {
             try {
                 const result = await window.electronAPI.clipboardReadText();
-                if (result && result.success && result.text) {
+                const r = result as { success?: boolean; text?: string; error?: string } | undefined;
+                if (r && r.success && r.text) {
                     logInfo('使用IPC API读取剪贴板成功');
-                    return result.text;
+                    return r.text;
                 } else {
-                    logWarn('IPC API读取失败:', result ? result.error : '未知错误');
+                    logWarn('IPC API读取失败:', r ? r.error : '未知错误');
                 }
             } catch (ipcErr) {
                 logWarn('IPC剪贴板读取失败:', ipcErr);
@@ -5133,25 +5372,26 @@ class MonacoEditorManager {
         return text || '';
     }
 
-    async formatCode() {
-        if (this.currentEditor && this.currentEditor.getModel) {
+    async formatCode(): Promise<boolean | void> {
+        if (this.currentEditor && (this.currentEditor as unknown as { getModel?: unknown }).getModel) {
             try {
                 logInfo('开始格式化代码...');
                 
-                const model = this.currentEditor.getModel();
-                const language = model.getLanguageId();
+                const model = (this.currentEditor.getModel as () => MonacoITextModel)();
+                const language = (model.getLanguageId as () => string)();
                 logInfo('当前文件语言:', language);
                 
                 if (language === 'cpp' || language === 'c') {
                     return await this.formatCppCode();
                 }
                 
-                const formatAction = this.currentEditor.getAction('editor.action.formatDocument');
+                const formatAction = ((this.currentEditor as MonacoIStandaloneCodeEditor).getAction as (id: string) => { run: () => Promise<void> } | undefined)('editor.action.formatDocument');
                 if (formatAction) {
                     await formatAction.run();
                     logInfo('代码格式化完成');
                     return true;
                 } 
+                return false;
             } catch (error) {
                 logError('代码格式化失败:', error);
             }
@@ -5163,10 +5403,10 @@ class MonacoEditorManager {
 
     async formatCppCode() {
         try {
-            const model = this.currentEditor.getModel();
-            const content = model.getValue();
+            const model = (this.currentEditor as unknown as { getModel: () => MonacoITextModel }).getModel();
+            const content = (model.getValue as () => string)();
 
-            const opts = this.currentEditor.getOptions();
+            const opts = (this.currentEditor as unknown as { getOptions: () => { get: (k: unknown) => number | undefined } }).getOptions();
             const editorTabSize = opts.get(monaco.editor.EditorOption.tabSize) || 4;
             const style = this.normalizeClangFormatStyle(this.clangFormatStyle);
             const tabSize = style.IndentWidth || editorTabSize;
@@ -5174,7 +5414,7 @@ class MonacoEditorManager {
 
             let formattedContent = content;
             if (window.cppFormatter && typeof window.cppFormatter.format === 'function') {
-                formattedContent = window.cppFormatter.format(content, {
+                formattedContent = (window.cppFormatter.format as unknown as (text: string, opts: unknown) => string)(content, {
                     tabSize,
                     insertSpaces: !!insertSpaces,
                     clangFormatStyle: style
@@ -5188,13 +5428,13 @@ class MonacoEditorManager {
             formattedContent = formattedContent.replace(/[\t ]+(?=\r?\n|$)/g, '');
             
             if (formattedContent !== content) {
-                const range = model.getFullModelRange();
+                const range = (model as { getFullModelRange: () => unknown }).getFullModelRange();
                 const edit = {
                     range: range,
                     text: formattedContent
                 };
                 
-                this.currentEditor.executeEdits('format', [edit]);
+                ((this.currentEditor as unknown) as { executeEdits: (s: string, e: unknown[]) => void }).executeEdits('format', [edit]);
                 return true;
             } else {
                 return true;
@@ -5206,11 +5446,11 @@ class MonacoEditorManager {
     }
 
     
-    registerEnhancedCompletionProvider(editor) {
+    registerEnhancedCompletionProvider(editor: EditorLike | null) {
         this.registerAllLspProviders();
     }
-    
-    isInComment(model, position) {
+
+    isInComment(model: MonacoITextModel, position: { lineNumber: number; column: number }): boolean {
         const lineContent = model.getLineContent(position.lineNumber);
         const beforeCursor = lineContent.substring(0, position.column - 1);
         
@@ -5239,10 +5479,10 @@ class MonacoEditorManager {
         return inMultiLineComment;
     }
 
-    parseFunctionsWithLocations(model) {
+    parseFunctionsWithLocations(model: MonacoITextModel) {
         const text = model.getValue();
         const regex = /(^|\n)\s*([\w:\<\>\~\*&\s]+?)\s+([A-Za-z_~][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:const\s*)?(?:\{|;)/gm;
-        const list = [];
+        const list = [] as unknown[];
         let m;
         while ((m = regex.exec(text)) !== null) {
             const signatureRet = (m[2] || '').trim();
@@ -5314,7 +5554,8 @@ class MonacoEditorManager {
                 overlay._input = input;
                 overlay._list = listEl;
 
-                let active = 0, filtered = [];
+                let active = 0;
+                let filtered: { name: string; detail: string; position: { lineNumber: number; column: number } }[] = [];
                 const render = () => {
                     listEl.innerHTML = '';
                     filtered.forEach((f, idx) => {
@@ -5328,45 +5569,45 @@ class MonacoEditorManager {
                         row.textContent = `${f.name}  —  ${f.detail}`;
                         row.addEventListener('mouseenter', () => { active = idx; render(); });
                         row.addEventListener('click', () => choose(idx));
-                        listEl.appendChild(row);
+                        listEl?.appendChild(row);
                     });
                 };
-                const choose = (idx) => {
+                const choose = (idx: number) => {
                     const item = filtered[idx];
                     if (!item) return;
                     this.goToFunctionPosition(item.position);
                     close();
                 };
                 const close = () => {
-                    if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+                    if (overlay?.parentNode) overlay.parentNode.removeChild(overlay);
                     document.removeEventListener('keydown', keyHandler, true);
                 };
-                const keyHandler = (e) => {
+                const keyHandler = (e: KeyboardEvent) => {
                     if (!document.body.contains(overlay)) return;
                     if (e.key === 'Escape') { e.preventDefault(); close(); }
                     if (e.key === 'Enter') { e.preventDefault(); choose(active); }
-                    if (e.key === 'ArrowDown') { e.preventDefault(); active = Math.min(active + 1, filtered.length - 1); render(); listEl.children[active]?.scrollIntoView({ block: 'nearest' }); }
-                    if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(active - 1, 0); render(); listEl.children[active]?.scrollIntoView({ block: 'nearest' }); }
+                    if (e.key === 'ArrowDown') { e.preventDefault(); active = Math.min(active + 1, filtered.length - 1); render(); const listElDiv = listEl as HTMLDivElement | null; const children = listElDiv?.children; const el = children ? (children[active] as HTMLElement | undefined) : undefined; el?.scrollIntoView({ block: 'nearest' }); }
+                    if (e.key === 'ArrowUp') { e.preventDefault(); active = Math.max(active - 1, 0); render(); const listElDiv = listEl as HTMLDivElement | null; const children = listElDiv?.children; const el = children ? (children[active] as HTMLElement | undefined) : undefined; el?.scrollIntoView({ block: 'nearest' }); }
                 };
                 document.addEventListener('keydown', keyHandler, true);
 
                 input.addEventListener('input', () => {
                     const q = input.value.trim().toLowerCase();
-                    filtered = q ? funcs.filter(f => f.name.toLowerCase().includes(q)) : funcs.slice();
+                    filtered = q ? (funcs as { name: string; detail: string; position: { lineNumber: number; column: number } }[]).filter(f => f.name.toLowerCase().includes(q)) : (funcs as { name: string; detail: string; position: { lineNumber: number; column: number } }[]).slice();
                     active = filtered.length ? 0 : -1;
                     render();
                 });
 
-                filtered = funcs.slice();
+                filtered = (funcs as { name: string; detail: string; position: { lineNumber: number; column: number } }[]).slice();
                 render();
                 setTimeout(() => input.focus(), 0);
             } else {
-                const input = overlay._input;
-                const listEl = overlay._list;
+                const input = (overlay as HTMLDivElement)._input as HTMLInputElement | null;
+                const listEl = (overlay as HTMLDivElement)._list as HTMLDivElement | null;
                 let active = 0;
-                let filtered = funcs.slice();
+                let filtered: { name: string; detail: string; position: { lineNumber: number; column: number } }[] = (funcs as { name: string; detail: string; position: { lineNumber: number; column: number } }[]).slice();
                 const render = () => {
-                    listEl.innerHTML = '';
+                    if (listEl) listEl.innerHTML = '';
                     filtered.forEach((f, idx) => {
                         const row = document.createElement('div');
                         row.style.padding = '6px 12px';
@@ -5378,30 +5619,30 @@ class MonacoEditorManager {
                         row.textContent = `${f.name}  —  ${f.detail}`;
                         row.addEventListener('mouseenter', () => { active = idx; render(); });
                         row.addEventListener('click', () => choose(idx));
-                        listEl.appendChild(row);
+                        listEl?.appendChild(row);
                     });
                 };
-                const choose = (idx) => {
+                const choose = (idx: number) => {
                     const item = filtered[idx];
                     if (!item) return;
                     this.goToFunctionPosition(item.position);
-                    if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+                    if (overlay?.parentNode) overlay.parentNode.removeChild(overlay);
                 };
-                input.value = '';
+                if (input) input.value = '';
                 render();
-                document.body.appendChild(overlay);
-                setTimeout(() => input.focus(), 0);
+                if (overlay) document.body.appendChild(overlay);
+                setTimeout(() => (input as HTMLElement).focus(), 0);
             }
         } catch (e) {
             logWarn('显示函数跳转面板失败:', e);
         }
     }
 
-    goToFunctionPosition(position) {
+    goToFunctionPosition(position: { lineNumber: number; column: number }) {
         try {
-            const editor = this.currentEditor;
+            const editor = this.currentEditor as EditorLike & { setPosition(position: { lineNumber: number; column: number }): void; focus(): void; };
             if (!editor) return;
-            editor.revealPositionInCenter(position, monaco.editor.ScrollType.Smooth);
+            editor.revealPositionInCenter?.(position, monaco.editor.ScrollType.Smooth);
             editor.setPosition(position);
             editor.focus();
         } catch (e) { logWarn('跳转函数失败:', e); }
@@ -5409,18 +5650,19 @@ class MonacoEditorManager {
 
     async renameIdentifierAtCursor() {
         try {
-            const editor = this.currentEditor;
+            const editor = this.currentEditor as EditorLike & { executeEdits(source: string, edits: unknown[], endOfLine?: unknown): unknown };
             const model = editor?.getModel?.();
             if (!editor || !model) return;
             const pos = editor.getPosition();
-            const word = model.getWordAtPosition(pos);
+            if (!pos) return;
+            const word = ((model as { getWordAtPosition?: (pos: { lineNumber: number; column: number }) => { word: string; startColumn: number; endColumn: number } | null }).getWordAtPosition?.(pos));
             const name = word?.word || '';
             if (!name) return;
 
-            let newName = null;
+            let newName: string | null = null;
             try {
                 if (window.dialogManager?.showInputDialog) {
-                    newName = await window.dialogManager.showInputDialog('重命名标识符', name, '输入新的名称');
+                    newName = await (window.dialogManager.showInputDialog('重命名标识符', name, '输入新的名称') as Promise<string | null>);
                 } else {
                     newName = window.prompt('重命名为:', name);
                 }
@@ -5433,12 +5675,13 @@ class MonacoEditorManager {
             }
 
             const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const matches = model.findMatches(`\\b${escaped}\\b`, true, true, true, null, true);
-            const edits = [];
+            const matches = (((model as MonacoITextModel).findMatches as (...a: unknown[]) => unknown[])?.(`\\b${escaped}\\b`, true, true, true, null, true)) || [];
+            const edits = [] as unknown[];
             for (const m of matches) {
-                const centerPos = m.range.getStartPosition();
-                if (this.isInComment(model, centerPos)) continue;
-                edits.push({ range: m.range, text: newName });
+                const range = (m as { range?: { getStartPosition?: () => { lineNumber: number; column: number } } }).range;
+                const centerPos = range?.getStartPosition?.();
+                if (!centerPos || this.isInComment(model, centerPos)) continue;
+                edits.push({ range, text: newName });
             }
             if (!edits.length) return;
             editor.executeEdits('rename-identifier', edits);
@@ -5447,27 +5690,27 @@ class MonacoEditorManager {
         }
     }
 
-    hasTextSelection(editor) {
+    hasTextSelection(editor: EditorLike | null | undefined) {
         try {
             const selection = editor?.getSelection?.();
-            return !!selection && !selection.isEmpty();
+            return !!selection && !(selection.isEmpty as () => boolean)();
         } catch (_) {
             return false;
         }
     }
 
-    setupSelectionGuards(editor) {
+    setupSelectionGuards(editor: EditorLike) {
         try {
             if (!editor || editor.__oicppSelectionGuardsBound) return;
             editor.__oicppSelectionGuardsBound = true;
 
             const updateTabCompletion = () => {
                 const hasSelection = this.hasTextSelection(editor);
-                editor.updateOptions?.({
+                (editor.updateOptions as (o: unknown) => void)({
                     tabCompletion: hasSelection || this._lspCompletionEnabled === false ? 'off' : 'on'
                 });
                 if (hasSelection) {
-                    editor.trigger?.('oicpp-selection', 'hideSuggestWidget', null);
+                    (editor.trigger as (source: string, kind: unknown, position: unknown) => void)('oicpp-selection', 'hideSuggestWidget', null);
                 }
             };
 
@@ -5478,19 +5721,19 @@ class MonacoEditorManager {
         }
     }
 
-    setupCtrlClickNavigation(editor) {
+    setupCtrlClickNavigation(editor: EditorLike) {
         try {
             if (!editor || editor.__oicppCtrlNavBound) return;
             editor.__oicppCtrlNavBound = true;
             const domNode = typeof editor.getDomNode === 'function' ? editor.getDomNode() : null;
             const MouseTargetType = monaco?.editor?.MouseTargetType;
-            let hoverDecorations = [];
-            let hoverKey = null;
+            let hoverDecorations = [] as unknown[];
+            let hoverKey: string | null = null;
 
             const clearHover = () => {
                 try {
                     if (hoverDecorations.length) {
-                        hoverDecorations = editor.deltaDecorations(hoverDecorations, []);
+                        hoverDecorations = (editor.deltaDecorations as (o: unknown[], n: unknown[]) => unknown[])(hoverDecorations, []);
                     }
                 } catch (_) {}
                 if (domNode) {
@@ -5499,7 +5742,7 @@ class MonacoEditorManager {
                 hoverKey = null;
             };
 
-            editor.onMouseMove((e) => {
+            (editor.onMouseMove as (h: (e: MonacoMouseEventLike) => void) => unknown)((e: MonacoMouseEventLike) => {
                 try {
                     if (!e || !e.event) {
                         clearHover();
@@ -5509,7 +5752,7 @@ class MonacoEditorManager {
                         clearHover();
                         return;
                     }
-                    if (MouseTargetType && e.target && ![MouseTargetType.CONTENT_TEXT, MouseTargetType.CONTENT_EMPTY].includes(e.target.type)) {
+                    if (MouseTargetType && e.target && ![MouseTargetType.CONTENT_TEXT, MouseTargetType.CONTENT_EMPTY].includes(e.target.type as number)) {
                         clearHover();
                         return;
                     }
@@ -5524,8 +5767,8 @@ class MonacoEditorManager {
                     const range = candidate.range;
                     const key = `${range.startLineNumber}:${range.startColumn}:${range.endLineNumber}:${range.endColumn}`;
                     if (hoverKey !== key) {
-                        hoverDecorations = editor.deltaDecorations(hoverDecorations, [{
-                            range,
+                        hoverDecorations = (editor.deltaDecorations as (o: unknown[], n: unknown[]) => unknown[])(hoverDecorations, [{
+                            range: range as MonacoRange,
                             options: { inlineClassName: 'oicpp-ctrl-link' }
                         }]);
                         hoverKey = key;
@@ -5535,8 +5778,8 @@ class MonacoEditorManager {
                 }
             });
 
-            editor.onMouseLeave(() => clearHover());
-            editor.onDidBlurEditorWidget(() => clearHover());
+            (editor.onMouseLeave as (l: () => void) => void)(() => clearHover());
+            (editor.onDidBlurEditorWidget as (l: () => void) => void)(() => clearHover());
             if (typeof editor.onKeyUp === 'function') {
                 editor.onKeyUp((e) => {
                     if (!e.ctrlKey && !e.metaKey) {
@@ -5544,9 +5787,9 @@ class MonacoEditorManager {
                     }
                 });
             }
-            editor.onDidDispose(() => clearHover());
+            (editor.onDidDispose as (l: () => void) => void)(() => clearHover());
 
-            editor.onMouseDown((e) => {
+            (editor.onMouseDown as (h: (e: MonacoMouseEventLike) => void) => unknown)((e: MonacoMouseEventLike) => {
                 try {
                     if (!e || !e.event) return;
                     if (!(e.event.ctrlKey || e.event.metaKey)) return;
@@ -5554,8 +5797,8 @@ class MonacoEditorManager {
                     if (this.hasTextSelection(editor)) return;
                     const pos = e.target?.position;
                     if (!pos) return;
-                    e.event.preventDefault?.();
-                    e.event.stopPropagation?.();
+                    (e.event as { preventDefault?: () => void }).preventDefault?.();
+                    (e.event as { stopPropagation?: () => void }).stopPropagation?.();
                     setTimeout(() => {
                         Promise.resolve(this.handleCtrlClickNavigation(editor, pos))
                             .catch(() => {})
@@ -5568,7 +5811,7 @@ class MonacoEditorManager {
         }
     }
 
-    getCtrlClickCandidate(editor, position) {
+    getCtrlClickCandidate(editor: EditorLike | null, position: { lineNumber: number; column: number } | null | undefined) {
         try {
             if (!editor || !position) return null;
             const model = editor.getModel ? editor.getModel() : null;
@@ -5582,7 +5825,7 @@ class MonacoEditorManager {
         }
     }
 
-    identifySymbolAtPosition(model, position) {
+    identifySymbolAtPosition(model: MonacoITextModel | null, position: { lineNumber: number; column: number } | null): SymbolInfo {
         try {
             if (!model || !position) return null;
             const lineText = model.getLineContent(position.lineNumber) || '';
@@ -5603,7 +5846,7 @@ class MonacoEditorManager {
                     }
                     if (this.getPreprocessorKeywordSet().has(directiveLower)) {
                         const wordRange = new monaco.Range(position.lineNumber, directiveStartColumn, position.lineNumber, directiveEndColumn);
-                        if (wordRange.containsPosition(position)) {
+                        if (wordRange.containsPosition?.(position)) {
                             return null;
                         }
                     }
@@ -5643,7 +5886,7 @@ class MonacoEditorManager {
         }
     }
 
-    identifyUrlAtPosition(lineText, position) {
+    identifyUrlAtPosition(lineText: string, position: { lineNumber: number; column: number }): SymbolInfo | null {
         try {
             if (!lineText || !position || !Number.isFinite(position.column)) return null;
             const urlPattern = /\b(?:https?:\/\/|www\.)[^\s<>"'()\[\]{}]+/gi;
@@ -5674,7 +5917,7 @@ class MonacoEditorManager {
         return null;
     }
 
-    normalizeExternalUrl(value) {
+    normalizeExternalUrl(value: unknown): string {
         const text = String(value || '').trim();
         if (!text) return '';
 
@@ -5697,7 +5940,7 @@ class MonacoEditorManager {
         return '';
     }
 
-    async openExternalUrl(url) {
+    async openExternalUrl(url: string) {
         const targetUrl = String(url || '').trim();
         if (!targetUrl) return;
 
@@ -5714,7 +5957,7 @@ class MonacoEditorManager {
         }
     }
 
-    findDefinitionInModel(model, word, options = {}) {
+    findDefinitionInModel(model: MonacoITextModel | null, word: string | null, options: Record<string, unknown> = {}) {
         try {
             if (!model || !word) return null;
             const lines = model.getLinesContent();
@@ -5737,7 +5980,7 @@ class MonacoEditorManager {
         }
     }
 
-    findDefinitionInLines(lines, word, options = {}) {
+    findDefinitionInLines(lines: string[], word: string, options: Record<string, unknown> = {}) {
         try {
             if (!Array.isArray(lines) || !word) return null;
 
@@ -5757,7 +6000,7 @@ class MonacoEditorManager {
             const masked = this.maskCommentsAndStrings(content);
             const lineOffsets = this.buildLineOffsets(lines);
             const wordLength = word.length;
-            const occurrences = [];
+            const occurrences = [] as { index: number; lineNumber: number; column: number; kind: string; priority: number }[];
 
             let index = masked.indexOf(word);
             while (index !== -1) {
@@ -5798,7 +6041,7 @@ class MonacoEditorManager {
         }
     }
 
-    findFallbackOccurrence(model, word, options = {}) {
+    findFallbackOccurrence(model: MonacoITextModel | null, word: string | null, options: Record<string, unknown> = {}) {
         try {
             if (!model || !word) return null;
             const escaped = this.escapeRegExp(word);
@@ -5823,10 +6066,10 @@ class MonacoEditorManager {
             }
 
             for (const match of matches) {
-                if (!match || !match.range) {
+                if (!match || !(match as { range?: unknown }).range) {
                     continue;
                 }
-                const range = match.range;
+                const range = (match as { range: MonacoRange & { getStartPosition?: () => { lineNumber: number; column: number } } }).range;
                 const line = range.startLineNumber;
                 if (skipSet.has(line)) {
                     continue;
@@ -5849,12 +6092,12 @@ class MonacoEditorManager {
         }
     }
 
-    maskCommentsAndStrings(text) {
+    maskCommentsAndStrings(text: unknown): string {
         if (typeof text !== 'string' || !text.length) return '';
         const chars = Array.from(text);
         let i = 0;
         let inBlockComment = false;
-        let stringDelimiter = null;
+        let stringDelimiter: string | null = null;
 
         while (i < chars.length) {
             const ch = chars[i];
@@ -5876,7 +6119,7 @@ class MonacoEditorManager {
 
             if (stringDelimiter) {
                 if (ch === '\\') {
-                    if (ch !== '\n') chars[i] = ' ';
+                    if ((ch as string) !== '\n') chars[i] = ' ';
                     if (i + 1 < chars.length && chars[i + 1] !== '\n') chars[i + 1] = ' ';
                     i += 2;
                     continue;
@@ -5926,8 +6169,8 @@ class MonacoEditorManager {
         return chars.join('');
     }
 
-    buildLineOffsets(lines) {
-        const offsets = [];
+    buildLineOffsets(lines: string[]): number[] {
+        const offsets = [] as number[];
         if (!Array.isArray(lines)) return offsets;
         let total = 0;
         for (const line of lines) {
@@ -5937,7 +6180,7 @@ class MonacoEditorManager {
         return offsets;
     }
 
-    indexToLineColumn(index, offsets) {
+    indexToLineColumn(index: number, offsets: number[]) {
         if (!Array.isArray(offsets) || index < 0) return null;
         let low = 0;
         let high = offsets.length - 1;
@@ -5961,18 +6204,18 @@ class MonacoEditorManager {
         };
     }
 
-    isIdentifierChar(ch) {
+    isIdentifierChar(ch: string) {
         if (!ch) return false;
         return /[0-9A-Za-z_]/.test(ch);
     }
 
-    isWordBoundary(text, index, length) {
+    isWordBoundary(text: string, index: number, length: number) {
         const prev = index > 0 ? text[index - 1] : '';
         const next = text[index + length] || '';
         return !this.isIdentifierChar(prev) && !this.isIdentifierChar(next);
     }
 
-    skipWhitespace(text, index) {
+    skipWhitespace(text: string, index: number) {
         let i = index || 0;
         while (i < text.length) {
             const ch = text[i];
@@ -5985,7 +6228,7 @@ class MonacoEditorManager {
         return i;
     }
 
-    findMatchingParen(text, openIndex) {
+    findMatchingParen(text: string, openIndex: number) {
         if (!text || openIndex < 0 || text[openIndex] !== '(') return -1;
         let depth = 0;
         for (let i = openIndex; i < text.length; i++) {
@@ -6001,7 +6244,7 @@ class MonacoEditorManager {
         return -1;
     }
 
-    findMatchingAngles(text, openIndex) {
+    findMatchingAngles(text: string, openIndex: number) {
         if (!text || openIndex < 0 || text[openIndex] !== '<') return -1;
         let depth = 0;
         for (let i = openIndex; i < text.length; i++) {
@@ -6017,7 +6260,7 @@ class MonacoEditorManager {
         return -1;
     }
 
-    skipAttributes(text, index) {
+    skipAttributes(text: string, index: number) {
         if (!text || index < 0 || text[index] !== '[' || text[index + 1] !== '[') return index;
         let i = index + 2;
         while (i < text.length) {
@@ -6033,7 +6276,7 @@ class MonacoEditorManager {
         return i;
     }
 
-    skipArrowReturnType(text, index) {
+    skipArrowReturnType(text: string, index: number) {
         let i = this.skipWhitespace(text, index);
         while (i < text.length) {
             const ch = text[i];
@@ -6057,7 +6300,7 @@ class MonacoEditorManager {
         return i;
     }
 
-    skipTrailingQualifiers(text, index) {
+    skipTrailingQualifiers(text: string, index: number) {
         let i = this.skipWhitespace(text, index);
         while (i < text.length) {
             if (this.startsWithWord(text, i, 'const')) {
@@ -6122,7 +6365,7 @@ class MonacoEditorManager {
         return i;
     }
 
-    startsWithWord(text, index, word) {
+    startsWithWord(text: string, index: number, word: string) {
         if (!text || typeof word !== 'string' || !word.length) return false;
         if (!text.startsWith(word, index)) return false;
         const before = index > 0 ? text[index - 1] : '';
@@ -6156,7 +6399,7 @@ class MonacoEditorManager {
         return this._typeKeywordRegex;
     }
 
-    extractBeforeSegment(text, index) {
+    extractBeforeSegment(text: string, index: number) {
         const windowStart = Math.max(0, index - 400);
         const snippet = text.slice(windowStart, index);
         let delimiter = -1;
@@ -6167,7 +6410,7 @@ class MonacoEditorManager {
         return snippet.slice(delimiter + 1).trim();
     }
 
-    hasTypeBefore(text, index) {
+    hasTypeBefore(text: string, index: number) {
         const segment = this.extractBeforeSegment(text, index);
         if (!segment) return false;
 
@@ -6214,7 +6457,7 @@ class MonacoEditorManager {
         return false;
     }
 
-    prefixIndicatesCall(prefix, hasTypeContext) {
+    prefixIndicatesCall(prefix: string, hasTypeContext: boolean) {
         const trimmed = (prefix || '').trim();
         if (!trimmed) {
             return !hasTypeContext;
@@ -6231,7 +6474,7 @@ class MonacoEditorManager {
         return false;
     }
 
-    classifyOccurrence(masked, index, wordLength, options = {}) {
+    classifyOccurrence(masked: string, index: number, wordLength: number, options: Record<string, unknown> = {}) {
         const lineStart = masked.lastIndexOf('\n', index - 1) + 1;
         const lineEndRaw = masked.indexOf('\n', index);
         const lineEnd = lineEndRaw === -1 ? masked.length : lineEndRaw;
@@ -6344,11 +6587,11 @@ class MonacoEditorManager {
         return null;
     }
 
-    escapeRegExp(text) {
+    escapeRegExp(text: unknown): string {
         return typeof text === 'string' ? text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
     }
 
-    async getIncludedFilePaths(model) {
+    async getIncludedFilePaths(model: MonacoITextModel | null): Promise<string[]> {
         try {
             if (!model) return [];
             const versionId = typeof model.getVersionId === 'function' ? model.getVersionId() : null;
@@ -6363,7 +6606,7 @@ class MonacoEditorManager {
                 return [];
             }
 
-            const includePaths = new Set();
+            const includePaths = new Set<string>();
             const modelFilePath = this.getModelFilePath(model);
             const modelDir = modelFilePath ? await this.safeDirname(modelFilePath) : null;
             for (const line of lines) {
@@ -6374,7 +6617,7 @@ class MonacoEditorManager {
                     const delimiter = match[1];
                     const header = (match[2] || '').trim();
                     if (!header) continue;
-                    let resolved = null;
+                    let resolved: string | null = null;
                     if (delimiter === '"') {
                         resolved = await this.resolveIncludeTarget(
                             { path: header, isAngle: false },
@@ -6402,7 +6645,7 @@ class MonacoEditorManager {
         }
     }
 
-    getTabIdByFilePath(filePath) {
+    getTabIdByFilePath(filePath: unknown): string | null {
         if (!filePath || typeof filePath !== 'string') return null;
         try {
             for (const [tabId, storedPath] of this.tabIdToFilePath.entries()) {
@@ -6414,7 +6657,7 @@ class MonacoEditorManager {
         return null;
     }
 
-    async findDefinitionInFile(word, filePath) {
+    async findDefinitionInFile(word: string | null, filePath: string | null) {
         try {
             if (!word || !filePath) return null;
             const tabId = this.getTabIdByFilePath(filePath);
@@ -6422,7 +6665,7 @@ class MonacoEditorManager {
                 const editor = this.editors.get(tabId);
                 const model = editor?.getModel?.();
                 if (model) {
-                    const def = this.findDefinitionInModel(model, word);
+                    const def = this.findDefinitionInModel(model, word, {});
                     if (def?.position) {
                         return { filePath, position: def.position };
                     }
@@ -6447,7 +6690,7 @@ class MonacoEditorManager {
         }
     }
 
-    async findDefinitionInIncludes(symbol, model, includePaths) {
+    async findDefinitionInIncludes(symbol: { kind: string; word: string }, model: MonacoITextModel | null, includePaths: Record<string, unknown> = {}) {
         try {
             if (!symbol || symbol.kind !== 'symbol') return null;
             const word = symbol.word;
@@ -6457,8 +6700,8 @@ class MonacoEditorManager {
                 : await this.getIncludedFilePaths(model);
             if (!initialPaths || !initialPaths.length) return null;
 
-            const visited = new Set();
-            const queue = [];
+            const visited = new Set<string>();
+            const queue: { filePath: string; depth: number }[] = [];
             const maxDepth = 5;
 
             for (const filePath of initialPaths) {
@@ -6467,7 +6710,7 @@ class MonacoEditorManager {
             }
 
             while (queue.length) {
-                const { filePath, depth } = queue.shift();
+                const { filePath, depth } = queue.shift() as { filePath: string; depth: number };
                 if (!filePath || visited.has(filePath)) continue;
                 visited.add(filePath);
 
@@ -6482,7 +6725,7 @@ class MonacoEditorManager {
 
                 const baseDir = await this.safeDirname(filePath);
                 for (const inc of includes) {
-                    let resolved = null;
+                    let resolved: string | null = null;
                     if (inc.isAngle) {
                         resolved = await this.resolveSystemHeader(inc.path);
                     } else {
@@ -6508,7 +6751,7 @@ class MonacoEditorManager {
         }
     }
 
-    async handleCtrlClickNavigation(editor, position) {
+    async handleCtrlClickNavigation(editor: EditorLike | null, position: { lineNumber: number; column: number } | null) {
         try {
             if (!editor || (typeof editor.isDisposed === 'function' && editor.isDisposed())) {
                 return;
@@ -6528,7 +6771,7 @@ class MonacoEditorManager {
             const modelDir = modelFilePath ? await this.safeDirname(modelFilePath) : null;
 
             if (symbol.kind === 'include') {
-                let targetPath = null;
+                let targetPath: string | null = null;
                 if (symbol.isAngle) {
                     targetPath = await this.resolveSystemHeader(symbol.path);
                 } else {
@@ -6545,7 +6788,7 @@ class MonacoEditorManager {
                 return;
             }
 
-            const local = this.findDefinitionInModel(model, symbol.word, { skipLine: position.lineNumber });
+            const local = this.findDefinitionInModel(model, symbol.word, { skipLine: (position as { lineNumber: number }).lineNumber });
             if (local) {
                 this.goToMonacoPosition(editor, local.position);
                 return;
@@ -6563,7 +6806,7 @@ class MonacoEditorManager {
         }
     }
 
-    async resolveSystemHeader(header) {
+    async resolveSystemHeader(header: string): Promise<string | null> {
         try {
             if (!header) return null;
             if (!(this._includePathCache instanceof Map)) {
@@ -6571,7 +6814,7 @@ class MonacoEditorManager {
             }
             const cacheKey = `sys::${header}`;
             if (this._includePathCache.has(cacheKey)) {
-                return this._includePathCache.get(cacheKey);
+                return this._includePathCache.get(cacheKey) || null;
             }
 
             const includeDirs = await this.getCompilerIncludeDirs();
@@ -6591,7 +6834,7 @@ class MonacoEditorManager {
                 return null;
             }
 
-            const candidateRoots = new Set();
+            const candidateRoots = new Set<string>();
             for (const dir of includeDirs) {
                 if (!dir) continue;
                 const roots = await this.getIncludeSearchRoots(dir);
@@ -6641,8 +6884,8 @@ class MonacoEditorManager {
             }
 
             const promise = this.buildCompilerIncludeDirs(compilerPath, compilerArgs)
-                .then((dirs) => {
-                    const unique = Array.from(new Set((dirs || []).filter(Boolean)));
+                .then((dirs: string[]) => {
+                    const unique = Array.from(new Set(dirs.filter(Boolean)));
                     this._compilerIncludeDirsCache = { compilerPath, dirs: unique };
                     this._compilerIncludeDirsPromise = null;
                     return unique;
@@ -6661,11 +6904,11 @@ class MonacoEditorManager {
         }
     }
 
-    async buildCompilerIncludeDirs(compilerPath, compilerArgs) {
+    async buildCompilerIncludeDirs(compilerPath: string, compilerArgs: string): Promise<string[]> {
         try {
-            const dirs = new Set();
+            const dirs = new Set<string>();
             const visited = new Set();
-            const addDir = async (dir) => {
+            const addDir = async (dir: string | null) => {
                 if (!dir || typeof dir !== 'string') return;
                 if (visited.has(dir)) return;
                 visited.add(dir);
@@ -6676,7 +6919,8 @@ class MonacoEditorManager {
 
             const compilerDir = await this.safeDirname(compilerPath);
             const rootDir = compilerDir ? await this.safeDirname(compilerDir) : null;
-            const workspaceRoot = window.sidebarManager?.panels?.files?.workspacePath || '';
+            const filesPanel = window.sidebarManager?.panels?.files as { workspacePath?: string | null; currentPath?: string | null } | undefined;
+            const workspaceRoot = filesPanel?.workspacePath || '';
 
             const includeArgDirs = await this.extractIncludeDirsFromArgs(compilerArgs, compilerDir, rootDir, workspaceRoot);
             for (const dir of includeArgDirs) {
@@ -6695,7 +6939,7 @@ class MonacoEditorManager {
                 await addDir(workspaceRoot);
             }
 
-            const gccRoots = [];
+            const gccRoots = [] as (string | null)[];
             if (rootDir) {
                 gccRoots.push(await this.joinPath(rootDir, 'lib', 'gcc'));
             }
@@ -6706,7 +6950,7 @@ class MonacoEditorManager {
                 await this.collectGccIncludeDirs(gccRoot, addDir);
             }
 
-            const clangRoots = [];
+            const clangRoots = [] as (string | null)[];
             if (rootDir) {
                 clangRoots.push(await this.joinPath(rootDir, 'lib', 'clang'));
             }
@@ -6731,7 +6975,7 @@ class MonacoEditorManager {
                         await addDir(await this.joinPath(triplet, 'include'));
                         const tripletCxxRoot = await this.joinPath(triplet, 'include', 'c++');
                         await addDir(tripletCxxRoot);
-                        const cxxDirs = await this.listSubdirectories(tripletCxxRoot);
+                        const cxxDirs = await this.listSubdirectories(tripletCxxRoot as string);
                         for (const cxxDir of cxxDirs) {
                             await addDir(cxxDir);
                         }
@@ -6756,11 +7000,11 @@ class MonacoEditorManager {
         }
     }
 
-    async collectGccIncludeDirs(gccRoot, addDir) {
+    async collectGccIncludeDirs(gccRoot: unknown, addDir: (dir: string | null) => unknown) {
         try {
             if (!gccRoot || typeof addDir !== 'function') return;
-            if (!(await this.pathExists(gccRoot))) return;
-            const targetDirs = await this.listSubdirectories(gccRoot);
+            if (!(await this.pathExists(gccRoot as string))) return;
+            const targetDirs = await this.listSubdirectories(gccRoot as string);
             for (const targetDir of targetDirs) {
                 const versionDirs = await this.listSubdirectories(targetDir);
                 for (const versionDir of versionDirs) {
@@ -6768,7 +7012,7 @@ class MonacoEditorManager {
                     await addDir(await this.joinPath(versionDir, 'include-fixed'));
                     const cxxRoot = await this.joinPath(versionDir, 'include', 'c++');
                     await addDir(cxxRoot);
-                    const cxxVersionDirs = await this.listSubdirectories(cxxRoot);
+                    const cxxVersionDirs = await this.listSubdirectories(cxxRoot as string);
                     for (const cxxDir of cxxVersionDirs) {
                         await addDir(cxxDir);
                     }
@@ -6779,15 +7023,15 @@ class MonacoEditorManager {
         }
     }
 
-    async extractIncludeDirsFromArgs(compilerArgs, compilerDir, rootDir, workspaceRoot) {
+    async extractIncludeDirsFromArgs(compilerArgs: unknown, compilerDir: string | null, rootDir: string | null, workspaceRoot: string | null): Promise<string[]> {
         try {
             if (!compilerArgs || typeof compilerArgs !== 'string') return [];
             const tokens = this.tokenizeCompilerArgs(compilerArgs);
             if (!tokens.length) return [];
-            const result = [];
-            const baseCandidates = [compilerDir, rootDir, workspaceRoot].filter(Boolean);
+            const result = [] as string[];
+            const baseCandidates = [compilerDir, rootDir, workspaceRoot].filter(Boolean) as string[];
 
-            const pushPath = async (rawPath) => {
+            const pushPath = async (rawPath: string) => {
                 const trimmed = this.stripQuotes(rawPath);
                 if (!trimmed) return;
                 if (this.isAbsolutePath(trimmed)) {
@@ -6831,14 +7075,14 @@ class MonacoEditorManager {
         }
     }
 
-    tokenizeCompilerArgs(argString) {
+    tokenizeCompilerArgs(argString: unknown): string[] {
         if (typeof argString !== 'string' || !argString.trim()) return [];
         const matches = argString.match(/"[^"]+"|\S+/g);
         if (!Array.isArray(matches)) return [];
         return matches.map(token => token.trim()).filter(Boolean);
     }
 
-    stripQuotes(value) {
+    stripQuotes(value: string): string {
         if (typeof value !== 'string') return '';
         const trimmed = value.trim();
         if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
@@ -6847,19 +7091,19 @@ class MonacoEditorManager {
         return trimmed;
     }
 
-    isAbsolutePath(p) {
+    isAbsolutePath(p: string): boolean {
         if (typeof p !== 'string' || !p) return false;
         if (p.startsWith('/') || p.startsWith('\\')) return true;
         return /^[a-zA-Z]:[\\/]/.test(p);
     }
 
-    async joinPath(...segments) {
+    async joinPath(...segments: string[]): Promise<string | null> {
         try {
             if (!Array.isArray(segments)) return null;
             const filtered = segments.filter(seg => typeof seg === 'string' && seg.length);
             if (!filtered.length) return null;
             if (window.electronAPI?.pathJoin) {
-                return await window.electronAPI.pathJoin(...filtered);
+                return (await window.electronAPI.pathJoin(...filtered)) as string;
             }
             return filtered.join('/');
         } catch (_) {
@@ -6867,7 +7111,7 @@ class MonacoEditorManager {
         }
     }
 
-    async safeDirname(filePath) {
+    async safeDirname(filePath: string): Promise<string | null> {
         try {
             if (!filePath || typeof filePath !== 'string' || !window.electronAPI?.pathDirname) return null;
             return await window.electronAPI.pathDirname(filePath);
@@ -6876,7 +7120,7 @@ class MonacoEditorManager {
         }
     }
 
-    getModelFilePath(model) {
+    getModelFilePath(model: { __oicppFilePath?: string | null; getValue?: () => string } | null | undefined): string | null {
         try {
             if (!model) return null;
             if (typeof model.__oicppFilePath === 'string' && model.__oicppFilePath.length) {
@@ -6886,7 +7130,7 @@ class MonacoEditorManager {
             for (const [tabId, editor] of this.editors.entries()) {
                 if (!editor || typeof editor.getModel !== 'function') continue;
                 const editorModel = editor.getModel();
-                if (editorModel !== model) continue;
+                if (!editorModel || editorModel !== model) continue;
                 const filePath = editor.filePath || this.tabIdToFilePath.get(tabId) || null;
                 if (filePath) {
                     try {
@@ -6901,7 +7145,7 @@ class MonacoEditorManager {
         }
     }
 
-    async pathExists(filePath) {
+    async pathExists(filePath: string): Promise<boolean> {
         try {
             if (!filePath || typeof filePath !== 'string' || !window.electronAPI?.checkFileExists) return false;
             return !!(await window.electronAPI.checkFileExists(filePath));
@@ -6910,28 +7154,28 @@ class MonacoEditorManager {
         }
     }
 
-    async readDirectorySafe(dirPath) {
+    async readDirectorySafe(dirPath: string): Promise<DirEntry[]> {
         try {
             if (!dirPath || typeof dirPath !== 'string' || !window.electronAPI?.readDirectory) return [];
             if (!(await this.pathExists(dirPath))) return [];
             const entries = await window.electronAPI.readDirectory(dirPath);
-            return Array.isArray(entries) ? entries : [];
+            return Array.isArray(entries) ? (entries as DirEntry[]) : [];
         } catch (_) {
             return [];
         }
     }
 
-    async listSubdirectories(dirPath) {
+    async listSubdirectories(dirPath: string): Promise<string[]> {
         try {
             const entries = await this.readDirectorySafe(dirPath);
             if (!Array.isArray(entries) || !entries.length) return [];
-            return entries.filter(item => item && item.type === 'folder' && typeof item.path === 'string').map(item => item.path);
+            return entries.filter(item => item && item.type === 'folder' && typeof item.path === 'string').map(item => String(item.path));
         } catch (_) {
             return [];
         }
     }
 
-    async tryResolveHeaderInDir(baseDir, parts) {
+    async tryResolveHeaderInDir(baseDir: string, parts: string[]) {
         try {
             if (!baseDir || !Array.isArray(parts) || !parts.length) return null;
             let current = baseDir;
@@ -6957,7 +7201,7 @@ class MonacoEditorManager {
         }
     }
 
-    async getIncludeSearchRoots(baseDir) {
+    async getIncludeSearchRoots(baseDir: string | null): Promise<string[]> {
         try {
             if (!baseDir || typeof baseDir !== 'string') return [];
             if (!(this._includeRootsCache instanceof Map)) {
@@ -6968,7 +7212,7 @@ class MonacoEditorManager {
                 return cached.roots;
             }
 
-            const roots = new Set();
+            const roots = new Set<string>();
             if (await this.pathExists(baseDir)) {
                 roots.add(baseDir);
                 const immediate = await this.listSubdirectories(baseDir);
@@ -6991,7 +7235,7 @@ class MonacoEditorManager {
             }
 
             const result = Array.from(roots);
-            this._includeRootsCache.set(baseDir, { token: this._includeCacheToken, roots: result });
+            this._includeRootsCache.set(baseDir, { token: this._includeCacheToken, roots: result } as unknown as EditorLike);
             return result;
         } catch (err) {
             logWarn('getIncludeSearchRoots 失败:', err);
@@ -6999,18 +7243,18 @@ class MonacoEditorManager {
         }
     }
 
-    async searchHeaderByFileName(root, targetName, parts) {
+    async searchHeaderByFileName(root: string, targetName: string, parts: string[]) {
         try {
             if (!root || !targetName) return null;
             const normalizedTarget = targetName.toLowerCase();
             const maxDepth = 4;
             const maxVisited = 200;
             const visited = new Set();
-            const queue = [{ dir: root, depth: 0 }];
+            const queue: { dir: string; depth: number }[] = [{ dir: root, depth: 0 }];
             let processed = 0;
 
             while (queue.length) {
-                const { dir, depth } = queue.shift();
+                const { dir, depth } = queue.shift() as { dir: string; depth: number };
                 if (!dir || visited.has(dir)) continue;
                 visited.add(dir);
                 processed += 1;
@@ -7051,7 +7295,7 @@ class MonacoEditorManager {
         }
     }
 
-    async getIncludesFromFile(filePath) {
+    async getIncludesFromFile(filePath: unknown): Promise<{ path: string; isAngle: boolean }[]> {
         try {
             if (!filePath || typeof filePath !== 'string' || !window.electronAPI?.readFileContent) return [];
             if (!(this._fileIncludeCache instanceof Map)) {
@@ -7064,11 +7308,11 @@ class MonacoEditorManager {
 
             const content = await window.electronAPI.readFileContent(filePath);
             if (typeof content !== 'string' || !content.includes('#include')) {
-                this._fileIncludeCache.set(filePath, { token: this._includeCacheToken, includes: [] });
+                this._fileIncludeCache.set(filePath, { token: this._includeCacheToken || 0, includes: [] });
                 return [];
             }
 
-            const includes = [];
+            const includes: { path: string; isAngle: boolean }[] = [];
             const regex = /^\s*#\s*include\s*([<"])([^>"]+)[>"]/gm;
             let match;
             while ((match = regex.exec(content)) !== null) {
@@ -7077,7 +7321,7 @@ class MonacoEditorManager {
                 includes.push({ path: includePath, isAngle: match[1] === '<' });
             }
 
-            this._fileIncludeCache.set(filePath, { token: this._includeCacheToken, includes });
+            this._fileIncludeCache.set(filePath, { token: this._includeCacheToken || 0, includes });
             return includes;
         } catch (err) {
             logWarn('getIncludesFromFile 失败:', err);
@@ -7090,8 +7334,8 @@ class MonacoEditorManager {
         try {
             if (window.electronAPI?.getAllSettings) {
                 const all = await window.electronAPI.getAllSettings();
-                result.compilerPath = all?.compilerPath || '';
-                result.compilerArgs = all?.compilerArgs || '';
+                result.compilerPath = (all?.compilerPath as string) || '';
+                result.compilerArgs = (all?.compilerArgs as string) || '';
             }
         } catch (_) {}
 
@@ -7117,7 +7361,7 @@ class MonacoEditorManager {
         return result;
     }
 
-    async resolveIncludeTarget(symbol, options = {}) {
+    async resolveIncludeTarget(symbol: { path: string; isAngle: boolean }, options: Record<string, unknown> = {}): Promise<string | null> {
         try {
             if (!symbol || !symbol.path || symbol.isAngle) return null;
             const header = String(symbol.path || '').trim();
@@ -7131,7 +7375,7 @@ class MonacoEditorManager {
             const filePathHint = typeof options.filePath === 'string' && options.filePath.length
                 ? options.filePath
                 : (this.currentEditor?.filePath || this.currentFilePath || null);
-            const cacheKey = options.cacheKey || (baseDir ? `local::${baseDir}::${header}` : `local::${header}`);
+            const cacheKey = typeof options.cacheKey === 'string' ? options.cacheKey : (baseDir ? `local::${baseDir}::${header}` : `local::${header}`);
             if (options.useCache !== false && this._includePathCache.has(cacheKey)) {
                 const cached = this._includePathCache.get(cacheKey);
                 if (cached) {
@@ -7139,14 +7383,15 @@ class MonacoEditorManager {
                 }
             }
 
-            const candidates = new Set();
+            const candidates = new Set<string>();
             const preferredDir = baseDir || (filePathHint ? await this.safeDirname(filePathHint) : null);
             if (preferredDir) {
                 const direct = await this.joinPath(preferredDir, header);
                 if (direct) candidates.add(direct);
             }
 
-            const root = window.sidebarManager?.panels?.files?.workspacePath || '';
+            const filesPanelForRoot = window.sidebarManager?.panels?.files as { workspacePath?: string | null; currentPath?: string | null } | undefined;
+            const root = filesPanelForRoot?.workspacePath || '';
             if (root) {
                 const workspaceCandidate = await this.joinPath(root, header);
                 if (workspaceCandidate) candidates.add(workspaceCandidate);
@@ -7174,7 +7419,7 @@ class MonacoEditorManager {
                 try {
                     const walkKey = `${root}::${header}`;
                     if (this._includePathCache.has(walkKey)) {
-                        return this._includePathCache.get(walkKey);
+                        return this._includePathCache.get(walkKey) || null;
                     }
                     const res = await window.electronAPI.walkDirectory(root, {
                         includeExts: ['.h', '.hpp', '.hh', '.hxx', '.c', '.cc', '.cpp', '.cxx'],
@@ -7207,7 +7452,7 @@ class MonacoEditorManager {
         }
     }
 
-    async openFileAtPosition(filePath, position) {
+    async openFileAtPosition(filePath: string | null, position: { lineNumber: number; column: number } | null) {
         try {
             if (!filePath) return;
             const fileName = this.getFileNameFromPath(filePath);
@@ -7230,7 +7475,7 @@ class MonacoEditorManager {
 
             if (!targetEditor) return;
 
-            let normalizedKey = null;
+            let normalizedKey: string | null = null;
             if (filePath && typeof filePath === 'string') {
                 normalizedKey = filePath.replace(/\\/g, '/');
             }
@@ -7239,7 +7484,7 @@ class MonacoEditorManager {
             if (normalizedKey && window.tabManager?.activateTabByUniqueKey) {
                 try {
                     const activated = await window.tabManager.activateTabByUniqueKey(normalizedKey);
-                    activatedViaTabManager = activated === true;
+                    activatedViaTabManager = (activated as unknown) === true;
                     targetEditor = this.editors.get(tabId) || targetEditor;
                 } catch (activationError) {
                     logWarn('TabManager.activateTabByUniqueKey 失败:', activationError);
@@ -7254,30 +7499,30 @@ class MonacoEditorManager {
             if (position && destinationEditor) {
                 this.goToMonacoPosition(destinationEditor, position);
             } else if (destinationEditor) {
-                destinationEditor.focus();
+                (destinationEditor as { focus(): void }).focus();
             }
         } catch (err) {
             logWarn('openFileAtPosition 失败:', err);
         }
     }
 
-    goToMonacoPosition(editor, position) {
+    goToMonacoPosition(editor: EditorLike | null, position: { lineNumber: number; column: number } | null) {
         try {
             if (!editor || !position) return;
-            editor.setPosition(position);
+            (editor.setPosition as (p: { lineNumber: number; column: number }) => void)(position);
             if (typeof editor.revealPositionInCenter === 'function') {
                 editor.revealPositionInCenter(position, monaco.editor.ScrollType.Smooth);
             } else {
-                editor.revealPosition(position);
+                (editor.revealPosition as (p: unknown) => void)(position);
             }
-            editor.focus();
+            (editor.focus as () => void)();
         } catch (err) {
             logWarn('goToMonacoPosition 失败:', err);
         }
     }
     
-    parseFunctions(code) {
-        const functions = [];
+    parseFunctions(code: unknown) {
+        const functions = [] as unknown[];
         const cleanCode = this.removeComments(code);
         
         const functionRegex = /(?:^|\n)\s*([\w:]+(?:\s*\*|\s*&)?)\s+([\w~]+)\s*\(([^)]*)\)\s*(?:const\s*)?(?:;|\{)/gm;
@@ -7301,8 +7546,8 @@ class MonacoEditorManager {
         return functions;
     }
     
-    parseStructsAndClasses(code) {
-        const structs = [];
+    parseStructsAndClasses(code: unknown) {
+        const structs = [] as unknown[];
         const cleanCode = this.removeComments(code);
         
         const structRegex = /(struct|class)\s+([\w]+)\s*(?:[^{]*)?\{([^}]*)\}/gm;
@@ -7313,7 +7558,7 @@ class MonacoEditorManager {
             const name = match[2];
             const body = match[3];
             
-            const members = [];
+            const members = [] as unknown[];
             const memberLines = body.split(';');
             memberLines.forEach(line => {
                 const trimmed = line.trim();
@@ -7333,8 +7578,8 @@ class MonacoEditorManager {
         return structs;
     }
     
-    removeComments(code) {
-        let result = code.replace(/\/\/.*$/gm, '');
+    removeComments(code: unknown): string {
+        let result = (code as string).replace(/\/\/.*$/gm, '');
         result = result.replace(/\/\*[\s\S]*?\*\//g, '');
         return result;
     }

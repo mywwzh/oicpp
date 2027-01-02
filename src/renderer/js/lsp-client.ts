@@ -1,4 +1,15 @@
+function isUnknownArray(value: unknown): value is unknown[] {
+    return Array.isArray(value);
+}
+
 class LspClientBridge {
+    _ready: boolean;
+    _readyPromise: Promise<unknown> | null;
+    _serverCapabilities: unknown | null;
+    _semanticTokensLegend: unknown | null;
+    _readyListeners: Set<(client?: unknown) => void>;
+    _diagnosticListeners: Set<(uri: string, diagnostics: unknown[]) => void>;
+    _notificationListeners: Set<(payload: unknown) => void>;
     constructor() {
         this._ready = false;
         this._readyPromise = null;
@@ -19,8 +30,8 @@ class LspClientBridge {
                 return;
             }
             if (payload.method === 'textDocument/publishDiagnostics') {
-                const params = payload.params || {};
-                const uri = params.uri || '';
+                const params = (payload.params || {}) as { uri?: string; diagnostics?: unknown[] };
+                const uri = (params.uri as string | undefined) || '';
                 const diagnostics = Array.isArray(params.diagnostics) ? params.diagnostics : [];
                 this._diagnosticListeners.forEach((listener) => {
                     try { listener(uri, diagnostics); } catch (_) {}
@@ -32,7 +43,7 @@ class LspClientBridge {
         });
     }
 
-    async start(options = {}) {
+    async start(options: { workspaceRoot?: string; clangdArgs?: unknown[]; fallbackFlags?: unknown[]; compilerPath?: string; rootUri?: string } = {}) {
         if (this._readyPromise) {
             return this._readyPromise;
         }
@@ -44,7 +55,7 @@ class LspClientBridge {
         return this._readyPromise;
     }
 
-    async restart(options = {}) {
+    async restart(options: { workspaceRoot?: string; clangdArgs?: unknown[]; fallbackFlags?: unknown[]; compilerPath?: string; rootUri?: string } = {}) {
         this._ready = false;
         this._readyPromise = null;
         this._readyPromise = this._restartInternal(options).catch((err) => {
@@ -54,7 +65,7 @@ class LspClientBridge {
         return this._readyPromise;
     }
 
-    async _restartInternal(options = {}) {
+    async _restartInternal(options: { workspaceRoot?: string; clangdArgs?: unknown[]; fallbackFlags?: unknown[]; compilerPath?: string; rootUri?: string } = {}) {
         const api = window.electronAPI;
         if (!api) {
             throw new Error('LSP API unavailable');
@@ -90,7 +101,7 @@ class LspClientBridge {
         return await this._startInternal(options);
     }
 
-    async _startInternal(options = {}) {
+    async _startInternal(options: { workspaceRoot?: string; clangdArgs?: unknown[]; fallbackFlags?: unknown[]; compilerPath?: string; rootUri?: string; workspaceName?: string } = {}) {
         const api = window.electronAPI;
         if (!api || typeof api.lspStart !== 'function') {
             logError('[LSP] LSP API 不可用，无法启动');
@@ -141,17 +152,17 @@ class LspClientBridge {
         return await this._finishStartup(startResult, options, api, effectiveFallbackFlags);
     }
 
-    async _finishStartup(startResult, options = {}, api = window.electronAPI, effectiveFallbackFlags = null) {
+    async _finishStartup(startResult: unknown, options: { rootUri?: string; workspaceName?: string; fallbackFlags?: unknown[] } = {}, api = window.electronAPI, effectiveFallbackFlags: unknown[] | null = null): Promise<unknown> {
         const rootUri = options.rootUri || '';
         const workspaceFolders = rootUri
             ? [{ uri: rootUri, name: options.workspaceName || 'workspace' }]
             : [];
 
+        const sr = startResult && typeof startResult === 'object' ? startResult : {};
+        const srFallback: unknown = sr && typeof sr === 'object' && 'fallbackFlags' in sr ? sr.fallbackFlags : undefined;
         const fallbackFlags = Array.isArray(effectiveFallbackFlags)
             ? effectiveFallbackFlags
-            : (Array.isArray(startResult?.fallbackFlags)
-                ? startResult.fallbackFlags
-                : (Array.isArray(options.fallbackFlags) ? options.fallbackFlags : []));
+            : (isUnknownArray(srFallback) ? srFallback : (Array.isArray(options.fallbackFlags) ? options.fallbackFlags : []));
 
         logInfo('[LSP] 发送 initialize 请求...');
 
@@ -214,14 +225,15 @@ class LspClientBridge {
             }
         };
 
-        const initResult = await api.lspRequest('initialize', initializeParams);
+        const initResult = await api.lspRequest<{ capabilities?: unknown; serverInfo?: { name?: string; version?: string } }>('initialize', initializeParams);
         this._serverCapabilities = initResult && initResult.capabilities ? initResult.capabilities : null;
-        this._semanticTokensLegend = this._serverCapabilities?.semanticTokensProvider?.legend || null;
+        this._semanticTokensLegend = (this._serverCapabilities as { semanticTokensProvider?: { legend?: unknown } } | null)?.semanticTokensProvider?.legend || null;
 
         const serverInfo = initResult?.serverInfo || {};
         logInfo('[LSP] 初始化完成, 服务器:', serverInfo.name || 'clangd', '版本:', serverInfo.version || '?');
         if (this._semanticTokensLegend) {
-            logInfo('[LSP] 语义令牌支持: ' + (this._semanticTokensLegend.tokenTypes?.length || 0) + ' 种类型, ' + (this._semanticTokensLegend.tokenModifiers?.length || 0) + ' 种修饰符');
+            const legend = this._semanticTokensLegend as { tokenTypes?: unknown; tokenModifiers?: unknown };
+            logInfo('[LSP] 语义令牌支持: ' + ((legend.tokenTypes as { length?: number } | undefined)?.length || 0) + ' 种类型, ' + ((legend.tokenModifiers as { length?: number } | undefined)?.length || 0) + ' 种修饰符');
         }
 
         await api.lspNotify('initialized', {});
@@ -234,7 +246,7 @@ class LspClientBridge {
         return initResult;
     }
 
-    async request(method, params) {
+    async request(method: string, params: unknown): Promise<unknown> {
         const api = window.electronAPI;
         if (!api || typeof api.lspRequest !== 'function') {
             throw new Error('LSP request API unavailable');
@@ -242,12 +254,12 @@ class LspClientBridge {
         return await api.lspRequest(method, params);
     }
 
-    async notify(method, params) {
+    async notify(method: string, params: unknown): Promise<{ ok?: boolean; error?: string } | undefined> {
         const api = window.electronAPI;
         if (!api || typeof api.lspNotify !== 'function') {
             throw new Error('LSP notify API unavailable');
         }
-        const result = await api.lspNotify(method, params);
+        const result = (await api.lspNotify(method, params)) as { ok?: boolean; error?: string } | undefined;
         // 检查通知是否发送成功（进程可能已停止）
         if (result && result.ok === false) {
             logWarn('[LSP] 通知发送失败 (' + method + '):', result.error || '未知错误');
@@ -255,7 +267,7 @@ class LspClientBridge {
         return result;
     }
 
-    onReady(listener) {
+    onReady(listener: (client?: unknown) => void): () => void {
         if (typeof listener !== 'function') return () => {};
         this._readyListeners.add(listener);
         if (this._ready) {
@@ -264,13 +276,13 @@ class LspClientBridge {
         return () => this._readyListeners.delete(listener);
     }
 
-    onDiagnostics(listener) {
+    onDiagnostics(listener: (uri: string, diagnostics: unknown[]) => void): () => void {
         if (typeof listener !== 'function') return () => {};
         this._diagnosticListeners.add(listener);
         return () => this._diagnosticListeners.delete(listener);
     }
 
-    onNotification(listener) {
+    onNotification(listener: (payload: unknown) => void): () => void {
         if (typeof listener !== 'function') return () => {};
         this._notificationListeners.add(listener);
         return () => this._notificationListeners.delete(listener);
@@ -283,6 +295,12 @@ class LspClientBridge {
     getServerCapabilities() {
         return this._serverCapabilities;
     }
+}
+
+// 向 Window 接口合并 lspClient 与 LspClientBridge 类型，供 monaco-editor-manager.ts 等文件使用 window.lspClient
+interface Window {
+    LspClientBridge: typeof LspClientBridge;
+    lspClient: LspClientBridge;
 }
 
 window.LspClientBridge = LspClientBridge;
